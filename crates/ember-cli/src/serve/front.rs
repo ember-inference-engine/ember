@@ -158,6 +158,9 @@ pub(super) struct MetricsSnapshot {
     rendered: std::sync::RwLock<Option<SnapshotEntry>>,
     next_generation: AtomicU64,
     vmm_tier: std::sync::OnceLock<Arc<crate::session::vmm_controller::VmmTierMetrics>>,
+    host_tier: std::sync::OnceLock<Arc<super::host_tier::HostTierMetrics>>,
+    host_cache: std::sync::OnceLock<super::host_cache_metrics::HostCacheMetricsHandles>,
+    telemetry: std::sync::OnceLock<Arc<super::replies::HealthTelemetry>>,
 }
 
 impl MetricsSnapshot {
@@ -168,6 +171,39 @@ impl MetricsSnapshot {
         metrics: Arc<crate::session::vmm_controller::VmmTierMetrics>,
     ) {
         let _ = self.vmm_tier.set(metrics);
+    }
+    /// Attach the live `HostTier` telemetry handle once at boot so `/metrics`
+    /// scrapes include `ember_host_tier_*` gauges and counters lock-free.
+    pub(super) fn attach_host_tier_metrics(&self, metrics: Arc<super::host_tier::HostTierMetrics>) {
+        let _ = self.host_tier.set(metrics);
+    }
+    /// Attach the live host-cache telemetry handles once at boot so `/metrics`
+    /// scrapes include `ember_{prompt_token,raw_prefix}_cache_*` gauges without
+    /// retaining multi-GiB caches in a process-wide static.
+    pub(super) fn attach_host_cache_metrics(
+        &self,
+        handles: super::host_cache_metrics::HostCacheMetricsHandles,
+    ) {
+        let _ = self.host_cache.set(handles);
+    }
+    /// Attach the live area-02 telemetry handles once at boot so `/health`
+    /// reports the shared counters without a dispatch-thread round trip.
+    pub(super) fn attach_telemetry(&self, telemetry: Arc<super::replies::HealthTelemetry>) {
+        let _ = self.telemetry.set(telemetry);
+    }
+    fn telemetry_snapshot(&self) -> super::replies::HealthTelemetrySnapshot {
+        self.telemetry
+            .get()
+            .map(|telemetry| telemetry.snapshot())
+            .unwrap_or_default()
+    }
+    /// Refresh the read-only TTL-filtered continuation anchor gauge before a
+    /// scrape so the telemetry signature observes a gauge decrease without
+    /// mutating stored continuation records or waiting for a dispatch wave.
+    fn refresh_telemetry_expiry(&self) {
+        if let Some(telemetry) = self.telemetry.get() {
+            let _ = telemetry.snapshot();
+        }
     }
     /// Replace the snapshot with pre-rendered documents (used by tests and
     /// fault-injection probes).
@@ -206,6 +242,7 @@ impl MetricsSnapshot {
     /// demand, or `None` before the first publication.
     #[allow(dead_code)]
     pub(super) fn load(&self) -> Option<RenderedMetrics> {
+        self.refresh_telemetry_expiry();
         let missing = {
             let guard = match self.rendered.read() {
                 Ok(slot) => slot,
@@ -295,7 +332,16 @@ impl MetricsSnapshot {
         resident: crate::engram_resident::EngramResidentCounters,
         live_pending: usize,
     ) -> Option<std::result::Result<String, String>> {
+        self.refresh_telemetry_expiry();
         let vmm_snap = self.vmm_tier.get().map(|m| m.snapshot());
+        let host_tier_snap = self.host_tier.get().map(|m| m.snapshot());
+        // Snapshot host-cache live bytes once before acquiring `rendered.read()`
+        // so locking `prompt_tokens` never nests under the snapshot RwLock and
+        // pre-rendered text cannot sample twice.
+        let host_snap = self
+            .host_cache
+            .get()
+            .map(super::host_cache_metrics::HostCacheMetricsHandles::snapshot);
         let miss = {
             let guard = match self.rendered.read() {
                 Ok(slot) => slot,
@@ -304,7 +350,12 @@ impl MetricsSnapshot {
             match guard.as_ref()? {
                 SnapshotEntry::PreRendered(rendered) => {
                     return Some(render_prerendered_scrape(
-                        rendered, json, resident, vmm_snap,
+                        rendered,
+                        json,
+                        resident,
+                        vmm_snap,
+                        host_tier_snap,
+                        host_snap,
                     ));
                 }
                 SnapshotEntry::Deferred {
@@ -320,13 +371,25 @@ impl MetricsSnapshot {
                             .as_ref()
                             .filter(|(p, sig, _)| *p == live_pending && *sig == live_sig)
                         {
-                            return Some(Ok(append_live_json_str(base, resident, vmm_snap)));
+                            return Some(Ok(append_live_json_str(
+                                base,
+                                resident,
+                                vmm_snap,
+                                host_tier_snap,
+                                host_snap,
+                            )));
                         }
                     } else if let Some((_, _, base)) = text
                         .as_ref()
                         .filter(|(p, sig, _)| *p == live_pending && *sig == live_sig)
                     {
-                        return Some(Ok(append_live_text_str(base, resident, vmm_snap)));
+                        return Some(Ok(append_live_text_str(
+                            base,
+                            resident,
+                            vmm_snap,
+                            host_tier_snap,
+                            host_snap,
+                        )));
                     }
                     (*generation, live_sig, Arc::clone(input))
                 }
@@ -360,9 +423,21 @@ impl MetricsSnapshot {
             }
         }
         if json {
-            Some(Ok(append_live_json_owned(base, resident, vmm_snap)))
+            Some(Ok(append_live_json_owned(
+                base,
+                resident,
+                vmm_snap,
+                host_tier_snap,
+                host_snap,
+            )))
         } else {
-            Some(Ok(append_live_text_owned(base, resident, vmm_snap)))
+            Some(Ok(append_live_text_owned(
+                base,
+                resident,
+                vmm_snap,
+                host_tier_snap,
+                host_snap,
+            )))
         }
     }
 }
@@ -372,9 +447,12 @@ fn render_prerendered_scrape(
     json: bool,
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
+    host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
+    host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
 ) -> std::result::Result<String, String> {
     if json {
-        if !resident.active && vmm_snap.is_none() {
+        if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none()
+        {
             // Validate the pre-rendered JSON without allocating a Value tree
             // when no live append rewrites it: a broken snapshot must still
             // answer 500 instead of returning 200 with an unparseable body.
@@ -390,11 +468,27 @@ fn render_prerendered_scrape(
         if let Some(vmm) = vmm_snap {
             super::cache_boot::vmm_tier_live::insert_vmm_metrics_json(&mut value, vmm);
         }
+        if let Some(host_tier) = host_tier_snap {
+            super::host_tier::insert_host_tier_metrics_json(&mut value, host_tier);
+        }
+        if let Some(host) = host_snap {
+            super::host_cache_metrics::insert_host_cache_metrics_json(&mut value, host);
+        }
         Ok(value.to_string())
-    } else if !resident.active && vmm_snap.is_none() {
+    } else if !resident.active
+        && vmm_snap.is_none()
+        && host_tier_snap.is_none()
+        && host_snap.is_none()
+    {
         Ok(rendered.text.clone())
     } else {
-        Ok(append_live_text_str(&rendered.text, resident, vmm_snap))
+        Ok(append_live_text_str(
+            &rendered.text,
+            resident,
+            vmm_snap,
+            host_tier_snap,
+            host_snap,
+        ))
     }
 }
 
@@ -402,17 +496,25 @@ fn append_live_text_str(
     base: &str,
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
+    host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
+    host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() {
+    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
         return base.to_owned();
     }
-    let mut text = String::with_capacity(base.len() + 1536);
+    let mut text = String::with_capacity(base.len() + 2560);
     text.push_str(base);
     if resident.active {
         crate::engram_resident::append_text(&mut text, resident);
     }
     if let Some(vmm) = vmm_snap {
         super::cache_boot::vmm_tier_live::append_vmm_metrics_text(&mut text, vmm);
+    }
+    if let Some(host_tier) = host_tier_snap {
+        super::host_tier::append_host_tier_metrics_text(&mut text, host_tier);
+    }
+    if let Some(host) = host_snap {
+        super::host_cache_metrics::append_host_cache_metrics_text(&mut text, host);
     }
     text
 }
@@ -421,12 +523,20 @@ fn append_live_text_owned(
     mut base: String,
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
+    host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
+    host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
 ) -> String {
     if resident.active {
         crate::engram_resident::append_text(&mut base, resident);
     }
     if let Some(vmm) = vmm_snap {
         super::cache_boot::vmm_tier_live::append_vmm_metrics_text(&mut base, vmm);
+    }
+    if let Some(host_tier) = host_tier_snap {
+        super::host_tier::append_host_tier_metrics_text(&mut base, host_tier);
+    }
+    if let Some(host) = host_snap {
+        super::host_cache_metrics::append_host_cache_metrics_text(&mut base, host);
     }
     base
 }
@@ -435,12 +545,14 @@ fn append_live_json_str(
     base: &str,
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
+    host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
+    host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() {
+    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
         return base.to_owned();
     }
     if let Some(prefix) = base.strip_suffix('}') {
-        let mut out = String::with_capacity(base.len() + 768);
+        let mut out = String::with_capacity(base.len() + 1280);
         out.push_str(prefix);
         let mut has_existing = prefix.len() > 1;
         if resident.active {
@@ -453,6 +565,22 @@ fn append_live_json_str(
                 has_existing,
                 vmm,
             );
+            has_existing = true;
+        }
+        if let Some(host_tier) = host_tier_snap {
+            super::host_tier::append_host_tier_metrics_json_fields(
+                &mut out,
+                has_existing,
+                host_tier,
+            );
+            has_existing = true;
+        }
+        if let Some(host) = host_snap {
+            super::host_cache_metrics::append_host_cache_metrics_json_fields(
+                &mut out,
+                has_existing,
+                host,
+            );
         }
         out.push('}');
         return out;
@@ -464,8 +592,10 @@ fn append_live_json_owned(
     mut base: String,
     resident: crate::engram_resident::EngramResidentCounters,
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
+    host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
+    host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() {
+    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
         return base;
     }
     if base.ends_with('}') {
@@ -480,6 +610,22 @@ fn append_live_json_owned(
                 &mut base,
                 has_existing,
                 vmm,
+            );
+            has_existing = true;
+        }
+        if let Some(host_tier) = host_tier_snap {
+            super::host_tier::append_host_tier_metrics_json_fields(
+                &mut base,
+                has_existing,
+                host_tier,
+            );
+            has_existing = true;
+        }
+        if let Some(host) = host_snap {
+            super::host_cache_metrics::append_host_cache_metrics_json_fields(
+                &mut base,
+                has_existing,
+                host,
             );
         }
         base.push('}');
@@ -3003,13 +3149,21 @@ fn health_response_with(
         response[..end].to_string()
     };
     let context_dead = config.context_dead.load(Ordering::Acquire);
+    let telemetry = config.metrics_snapshot.telemetry_snapshot();
     let ok_body = || {
         let graphs = config.graphs_ready.report();
         match resident {
-            Some(resident) => {
-                super::health_ok_body_with_self_test(resident, graphs, config.self_test.as_deref())
-            }
-            None => super::health_ok_body_self_test(graphs, config.self_test.as_deref()),
+            Some(resident) => super::health_ok_body_with_self_test_and_telemetry(
+                resident,
+                graphs,
+                config.self_test.as_deref(),
+                telemetry,
+            ),
+            None => super::health_ok_body_self_test_with_telemetry(
+                graphs,
+                config.self_test.as_deref(),
+                telemetry,
+            ),
         }
     };
     // A readiness poll must not see `200 status:ok` while the self-test gate
@@ -3279,11 +3433,15 @@ fn hand_off_inner(
         refuse_stopped_handoff(&mut stream, &request, config);
         return false;
     }
+    let mut permit = permit;
+    permit.continuation = crate::rank_group::installed_ref()
+        .and_then(|world| world.continuation_clock.reads.acquire(&request.3));
     let mut pre_prep_task = config
         .dp_ep_pre_prep
         .as_ref()
         .and_then(|prep| prep.make_task(&request.0, &request.1, &request.2, &request.3));
     if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task.as_mut()) {
+        task._continuation.clone_from(&permit.continuation);
         prep.claim_inflight(task);
     }
     let sent = jobs.try_send(Job {
@@ -3564,11 +3722,15 @@ fn hand_off_pipelined_inner(
         refuse_stopped_handoff(&mut stream, &request, config);
         return false;
     }
+    let mut permit = permit;
+    permit.continuation = crate::rank_group::installed_ref()
+        .and_then(|world| world.continuation_clock.reads.acquire(&request.3));
     let mut pre_prep_task = config
         .dp_ep_pre_prep
         .as_ref()
         .and_then(|prep| prep.make_task(&request.0, &request.1, &request.2, &request.3));
     if let (Some(prep), Some(task)) = (config.dp_ep_pre_prep.as_ref(), pre_prep_task.as_mut()) {
+        task._continuation.clone_from(&permit.continuation);
         prep.claim_inflight(task);
     }
     let sent = jobs.try_send(Job {

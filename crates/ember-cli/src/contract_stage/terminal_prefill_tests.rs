@@ -1,9 +1,10 @@
 //! The prefill ladder of a package that declares `TERMINAL_PREFILL` graphs.
 use super::prefill_chunk_tests::{graph, package};
 use super::{
-    capacity_of, default_ladder_split, fit_prefill_windows, is_ladder_prefill, kind,
-    prefill_buckets, terminal_39dbfb93_contract, with_prefill_chunk_cap, with_prefill_chunk_caps,
-    CompiledContractCache, PackageContracts, TERMINAL_PREFILL_MIN_TOKENS,
+    capacity_of, default_ladder_split, fit_prefill_windows, is_ladder_prefill,
+    is_narrow_ladder_prefill, kind, prefill_buckets, terminal_39dbfb93_contract,
+    with_prefill_chunk_cap, with_prefill_chunk_caps, CompiledContractCache, PackageContracts,
+    TERMINAL_PREFILL_MIN_TOKENS,
 };
 use ember_core::{GraphContract, LoadPlan};
 
@@ -43,6 +44,35 @@ fn a_terminal_prefill_name_declares_its_capacity() {
     assert_eq!(capacity_of("terminal_prefill256-no-mtp"), Some(256));
     assert_eq!(capacity_of("prefill1024"), Some(1024));
     assert_eq!(capacity_of("terminal_decode1"), None);
+}
+
+#[test]
+fn cp4_terminals_alone_do_not_enable_serial_deferral_or_displace_a_piped_rung() {
+    let pkg = package(
+        vec![
+            graph("prefill128", kind::PREFILL),
+            graph("prefill8192-pipe", kind::PREFILL),
+            graph("cp4_terminal_prefill2048", kind::TERMINAL_PREFILL),
+            graph("cp4_terminal_prefill4096-no-mtp", kind::TERMINAL_PREFILL),
+        ],
+        8192,
+    );
+    let graphs = &pkg.model.graphs;
+    let mut cache = CompiledContractCache::default();
+    cache.ensure_ready(&pkg, &named_plan());
+    assert!(!cache.has_terminals());
+    assert!(is_ladder_prefill(graphs, &graphs[1]));
+    let expected = [
+        (128, "prefill128".to_owned()),
+        (8192, "prefill8192-pipe".to_owned()),
+    ];
+    assert_eq!(prefill_buckets(graphs), expected);
+    assert_eq!(cache.buckets(false), expected);
+    for (idx, capacity) in [(2, 2048), (3, 4096)] {
+        assert_eq!(cache.prefill_capacity_by_idx(idx), Some(capacity));
+        assert!(!is_ladder_prefill(graphs, &graphs[idx]));
+        assert!(super::is_sampling_prefill(graphs, &graphs[idx]));
+    }
 }
 
 /// Every bucket wider than 128 is the terminal twin; the encoder-only graphs
@@ -455,10 +485,8 @@ fn single_lane_fallback_buckets_never_pick_packed_prefill_graphs() {
     assert_eq!(fitted.names[0], "terminal_prefill4096");
 }
 
-/// Wide `coexec_prefill{T}` graphs (`recipes#196`) declare `kind = PREFILL`
-/// with no `terminal_coexec_prefill{T}` twin and `sample = false`. They must
-/// NEVER qualify as `is_ladder_prefill`, enter `prefill_buckets`, or outrank
-/// `prefill{T}` / `terminal_prefill{T}` in single-lane fallback or deferral.
+/// Neither co-execution family can replace ordinary single-lane captures in
+/// the ladder, fallback or deferral, including the sampling terminal family.
 #[test]
 fn coexec_prefill_graphs_are_excluded_from_ladder_and_terminal_selection() {
     let mut pkg = package(
@@ -468,10 +496,17 @@ fn coexec_prefill_graphs_are_excluded_from_ladder_and_terminal_selection() {
             graph("coexec_prefill512", kind::PREFILL),
             graph("coexec_prefill2048", kind::PREFILL),
             graph("coexec_prefill2048-no-mtp", kind::PREFILL),
+            graph("coexec_terminal_prefill512", kind::TERMINAL_PREFILL),
+            graph("coexec_terminal_prefill1024-no-mtp", kind::TERMINAL_PREFILL),
             graph("cp4_prefill4096", kind::PREFILL),
             graph("cp4_prefill16384", kind::PREFILL),
+            graph("cp4_terminal_prefill2048", kind::TERMINAL_PREFILL),
+            graph("cp4_terminal_prefill4096-no-mtp", kind::TERMINAL_PREFILL),
             graph("cp2_prefill8192", kind::PREFILL),
             graph("cp2_prefill8192-no-mtp", kind::PREFILL),
+            graph("coexec_cp2_prefill2048", kind::PREFILL),
+            graph("coexec_cp2_prefill2048-no-mtp", kind::PREFILL),
+            graph("narrow-coexec_cp2_prefill2048", kind::PREFILL),
             graph("prefill512", kind::PREFILL),
             graph("terminal_prefill512", kind::TERMINAL_PREFILL),
             graph("prefill2048", kind::PREFILL),
@@ -503,16 +538,24 @@ fn coexec_prefill_graphs_are_excluded_from_ladder_and_terminal_selection() {
         "coexec_prefill512",
         "coexec_prefill2048",
         "coexec_prefill2048-no-mtp",
+        "coexec_terminal_prefill512",
+        "coexec_terminal_prefill1024-no-mtp",
         "cp4_prefill4096",
         "cp4_prefill16384",
+        "cp4_terminal_prefill2048",
+        "cp4_terminal_prefill4096-no-mtp",
         "cp2_prefill8192",
         "cp2_prefill8192-no-mtp",
+        "coexec_cp2_prefill2048",
+        "coexec_cp2_prefill2048-no-mtp",
+        "narrow-coexec_cp2_prefill2048",
     ] {
         let g = graphs.iter().find(|g| g.name == coexec).unwrap();
         assert!(
             !is_ladder_prefill(graphs, g),
             "{coexec} must never qualify as is_ladder_prefill"
         );
+        assert!(!is_narrow_ladder_prefill(graphs, g), "{coexec}");
     }
     let buckets = prefill_buckets(graphs);
     assert!(
@@ -560,6 +603,26 @@ fn coexec_prefill_graphs_are_excluded_from_ladder_and_terminal_selection() {
         fitted.names,
         vec!["terminal_prefill2048"],
         "coexec_prefill* must never outrank terminal_prefill* in fallback selection"
+    );
+}
+
+#[test]
+fn coexec_terminal_prefill_alone_does_not_make_legacy_piped_rungs_encoder_only() {
+    let pkg = package(
+        vec![
+            graph("prefill8192-pipe", kind::PREFILL),
+            graph("coexec_terminal_prefill512", kind::TERMINAL_PREFILL),
+        ],
+        8192,
+    );
+    let graphs = &pkg.model.graphs;
+    assert!(is_ladder_prefill(graphs, &graphs[0]));
+    let mut cache = CompiledContractCache::default();
+    cache.ensure_ready(&pkg, &named_plan());
+    assert!(!cache.has_terminals());
+    assert_eq!(
+        cache.named_prefill_buckets(),
+        &[(8192, "prefill8192-pipe".to_string())]
     );
 }
 

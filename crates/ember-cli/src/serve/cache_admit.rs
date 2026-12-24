@@ -226,9 +226,15 @@ impl Serving {
         self.demote_for_room();
         let mut released = Vec::new();
         let mut victims = Vec::new();
-        let (slot, removed) = self
-            .snapshot_ring(&mut released, &mut victims)
-            .fresh_slot(lives, lane, ids, budget, page_base);
+        let pins = self.pinned_anchor_protected_slots();
+        let (slot, removed) = self.snapshot_ring(&mut released, &mut victims).fresh_slot(
+            lives,
+            lane,
+            ids,
+            budget,
+            page_base,
+            pins.as_deref(),
+        );
         if slot.is_some_and(|row| (self.slot_lo..=self.slot_hi).contains(&row)) {
             // One ring row handed out: the row account's allocation clock.
             self.ring_alloc_clock += 1;
@@ -1534,9 +1540,14 @@ impl Serving {
         self.demote_for_room();
         let mut released = Vec::new();
         let mut victims = Vec::new();
-        let (slot, removed) = self
-            .snapshot_ring(&mut released, &mut victims)
-            .alloc_for(lives, ids, budget, page_base);
+        let pins = self.pinned_anchor_protected_slots();
+        let (slot, removed) = self.snapshot_ring(&mut released, &mut victims).alloc_for(
+            lives,
+            ids,
+            budget,
+            page_base,
+            pins.as_deref(),
+        );
         if slot.is_some_and(|row| (self.slot_lo..=self.slot_hi).contains(&row)) {
             // One ring row handed out: the row account's allocation clock.
             self.ring_alloc_clock += 1;
@@ -2027,6 +2038,32 @@ impl Serving {
         self.strict_release_alias(snapshot_slot);
     }
 
+    /// Abandon an admission owned by `lane_slot` BEFORE any GPU launch has
+    /// touched its destination snapshot row (e.g. a fail-fast `prefix_cache_miss`
+    /// guard right after `prefix_admit`). Because no split snapshot ever ran,
+    /// an in-place `row_reuse_inflight` flag clears cleanly instead of
+    /// poisoning and destroying the healthy cached prefix entry.
+    pub(super) fn prefix_abandon_prelaunch_lane(
+        &mut self,
+        lane_slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        if prefix_slot == HOST_RETURN_PENDING_SLOT {
+            self.host_restore_abort_for(lane_slot);
+            return;
+        }
+        if prefix_slot > 0 && prefix_slot == snapshot_slot {
+            self.cached.mutate_metadata_for_slot_matches(
+                prefix_slot,
+                &mut self.resident_chain_index,
+                |entry| entry.row_reuse_inflight = false,
+            );
+        }
+        self.prefix_abandon(ticket, prefix_slot, snapshot_slot);
+    }
+
     /// Abandon an admission owned by `lane_slot` without executing it. A
     /// deferred host return aborts only `lane_slot`'s pending ticket, leaving
     /// sibling lanes' tickets intact.
@@ -2180,6 +2217,9 @@ impl Serving {
         let Some(snapshot) = self.metrics_snapshot.as_ref() else {
             return;
         };
+        // Refresh the pinned-anchor gauge before the snapshot is captured so
+        // TTL expiry is reflected read-only even when no continuation route runs.
+        let _ = self.continuations.anchors_active_at(self.cache_now_ms());
         let prefix = self.prefix_metrics_view();
         let hygiene = self.hygiene_counters();
         // The Engram residency series is left out of the published snapshot:

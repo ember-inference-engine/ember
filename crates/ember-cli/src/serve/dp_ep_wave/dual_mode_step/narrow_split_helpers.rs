@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
+use super::super::NarrowGraphMenu;
 use super::{
     narrow_first_draft_floor, narrow_reachable_verifiers, NamedSpecGraph, NarrowStageMeta, Serving,
 };
@@ -38,6 +39,44 @@ pub(super) fn narrow_pre_launch_forced_verify(
         Some(first.graph.packed)
     } else {
         None
+    }
+}
+
+/// Number of physical request-slot rows required to cover every active narrow
+/// lane's `completion_speculative_survival` entry.
+#[inline]
+pub(super) fn narrow_feedback_survival_rows(stage_meta: &[NarrowStageMeta]) -> usize {
+    stage_meta
+        .iter()
+        .map(|row| row.narrow_slot.saturating_add(1))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Enqueue Phase-2 completion and optional bounded survival readbacks for a
+/// narrow split verify launch.
+#[inline]
+pub(super) fn enqueue_narrow_split_verify_reads(
+    serving: &mut Serving,
+    report_frame: usize,
+    owned_completion_rows: Option<crate::session::CompletionRows>,
+    survival_rows: Option<usize>,
+) -> bool {
+    match owned_completion_rows {
+        Some(rows) => serving
+            .enqueue_split_verify_reads_bounded(
+                report_frame,
+                rows,
+                survival_rows.is_some(),
+                survival_rows.unwrap_or(1),
+            )
+            .is_ok(),
+        None => survival_rows.is_some_and(|n| {
+            serving
+                .enqueue_split_survival_reads_rows(report_frame, n)
+                .is_ok()
+        }),
     }
 }
 
@@ -125,6 +164,36 @@ impl Serving {
             Err(err) => Err((err, sync_unproven.get())),
         }
     }
+}
+
+/// Whether a Narrow split proposal (`narrow-packed-proposal{B}x{W_p}-drafts{D}`)
+/// pairs with a Narrow split verifier (`narrow-packed-verify{B}x{W_v}-drafts{D}-tokens{P}`),
+/// including zero-`DraftProbs` point-mass SA-extended verifiers where `W_p == D + 1`
+/// and `W_v > W_p`.
+#[inline]
+pub(in crate::serve) fn narrow_split_proposal_matches_verify(
+    proposal: ember_core::mtp::SpecGraph,
+    verify: ember_core::mtp::SpecGraph,
+) -> bool {
+    proposal.batch == verify.batch
+        && proposal.drafts == verify.drafts
+        && (proposal.width == verify.width
+            || (verify.width > proposal.width && proposal.width == verify.drafts.saturating_add(1)))
+}
+
+/// Per-lane pre-launch KV lookahead priced for Narrow follower mirror page
+/// headroom: covers the wider of `policy_draft_tokens + 1` and the widest
+/// SA-extended Narrow split verifier declared in `menu`.
+#[inline]
+pub(in crate::serve) fn narrow_lookahead_tokens(
+    policy_draft_tokens: usize,
+    menu: &NarrowGraphMenu,
+) -> usize {
+    let narrow_sa_verify_width = menu.split_pairs.iter().map(|e| e.width).max().unwrap_or(0);
+    policy_draft_tokens
+        .saturating_add(1)
+        .max(narrow_sa_verify_width)
+        .max(1)
 }
 
 #[cfg(test)]

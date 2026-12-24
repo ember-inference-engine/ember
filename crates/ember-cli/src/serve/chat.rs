@@ -369,10 +369,15 @@ pub(super) fn native_parser_config_take_schemas(
     );
     let mut config = ember_core::tool_parser::ParserConfig::new(format);
     config.reject_duplicate_parameters = true;
-    config.declared_tools = Some(plan.tools.iter().map(|decl| decl.name.clone()).collect());
+    config.declared_tools = Some(if plan.enforces_allowed_subset() {
+        plan.callable().map(|decl| decl.name.clone()).collect()
+    } else {
+        plan.tools.iter().map(|decl| decl.name.clone()).collect()
+    });
     config.selected_tool = plan.selected_name().map(str::to_string);
     config.require_call =
         (plan.required && frame != ChoiceFrame::RequiredAsAuto) || plan.selected_name().is_some();
+    config.enforce_declared_tools = plan.enforces_allowed_subset();
     config.allow_parallel = plan.parallel.unwrap_or(true);
     config.schemas = Some(plan.take_parser_schemas());
     config.starts_in_tool_calls = frame == ChoiceFrame::CallBlock && dsml;
@@ -1219,6 +1224,9 @@ pub(crate) struct ChatInput {
     pub logprobs: Option<ChatLogprobRequest>,
     /// A grammar request's live state; `None` is unconstrained.
     pub grammar: Option<crate::grammar_serve::GrammarLane>,
+    /// Speculative packed-mask structured output request (`response_format`),
+    /// compiled at admission when attested packed grammar masks are active.
+    pub packed_grammar: Option<ember_core::grammar::GrammarRequest>,
     /// Whether a tool call is grammar-constrained: content deltas are
     /// suppressed and the reply is the call, never streamed as text.
     pub tool: bool,
@@ -1285,6 +1293,9 @@ pub(crate) struct ChatInput {
     /// `X-Ember-Cache-Salt`). `None` keeps the boot's default serving namespace
     /// byte-for-byte.
     pub cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    /// Optional fail-fast prefix-cache admission guard
+    /// (`X-Ember-Require-Exact-Prefix` / `X-Ember-Min-Cached-Tokens` or JSON).
+    pub prefix_requirement: PrefixRequirement,
     /// Requested choice count (`n`, validated in `1..=MAX_CHAT_CHOICES`; `1` by default).
     pub n: usize,
 }
@@ -1293,7 +1304,7 @@ impl ChatInput {
     /// Clones this input when unconstrained (`grammar.is_none()`), returning `None`
     /// for grammar-constrained requests whose state cannot be shared across ranks.
     pub(crate) fn try_clone_without_grammar(&self) -> Option<Self> {
-        if self.grammar.is_some() {
+        if self.grammar.is_some() || self.packed_grammar.is_some() {
             return None;
         }
         Some(Self {
@@ -1304,6 +1315,7 @@ impl ChatInput {
             sampling: self.sampling.clone(),
             logprobs: self.logprobs.clone(),
             grammar: None,
+            packed_grammar: None,
             tool: self.tool,
             native: self.native.clone(),
             reasoning_expected: self.reasoning_expected,
@@ -1322,6 +1334,7 @@ impl ChatInput {
             continuous_usage_stats: self.continuous_usage_stats,
             test: self.test,
             cache_salt: self.cache_salt,
+            prefix_requirement: self.prefix_requirement,
             n: self.n,
         })
     }
@@ -2132,15 +2145,28 @@ pub(crate) fn chat_input_logprobs_with_claim(
 /// The pre-admission structured-output refusals: template replay, then a package
 /// with no validated grammar claim. Unconstrained requests on that package still
 /// serve; only the grammar request is refused.
+#[cfg(test)]
 pub(crate) fn grammar_request_refusal(
     contract: bool,
     has_grammar_engine: bool,
+    speculation: Speculation,
+) -> Option<crate::grammar_serve::GrammarRefusal> {
+    grammar_request_refusal_for(contract, has_grammar_engine, false, speculation)
+}
+
+pub(crate) fn grammar_request_refusal_for(
+    contract: bool,
+    has_grammar_engine: bool,
+    has_packed_grammar: bool,
     speculation: Speculation,
 ) -> Option<crate::grammar_serve::GrammarRefusal> {
     if !contract {
         return Some(crate::grammar_serve::GrammarRefusal::invalid(
             "structured output requires contract serving; restart ember serve with --contract",
         ));
+    }
+    if has_packed_grammar && matches!(speculation, Speculation::On | Speculation::Only) {
+        return None;
     }
     if !has_grammar_engine {
         return Some(crate::grammar_serve::GrammarRefusal::unsupported(
@@ -2720,10 +2746,18 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
     validate_stop_surface(req, grammar_schema.is_some())?;
     // Structural tool validation precedes every capability check: a malformed
     // `tools` body names its offender even on a package that cannot serve tools.
+    let allow_tools_with_response_format = serving.chat().is_dsml()
+        && serving.packed_grammar_engine().is_some()
+        && matches!(
+            serving.speculation_mode(),
+            super::speculative_only::Speculation::On | super::speculative_only::Speculation::Only
+        );
     let tool_plan = if let Some(cached_tools) = pm_tools {
-        cached_tools.plan_from_controls(req)
+        cached_tools.plan_from_controls_for(req, allow_tools_with_response_format)
     } else if serving.chat().is_native() {
-        serving.native_schemas().plan(req)
+        serving
+            .native_schemas()
+            .plan_for(req, allow_tools_with_response_format)
     } else {
         crate::grammar_serve::tool_plan(req)
     }
@@ -2852,22 +2886,36 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
         Some(plan) => Some(crate::grammar_serve::tool_grammar(plan)),
         None => grammar_schema,
     };
-    let grammar = match schema {
+    let (grammar, packed_grammar) = match schema {
         Some(schema) => {
-            if let Some(refusal) = grammar_request_refusal(
+            let use_packed = legacy_tool.is_none()
+                && serving.packed_grammar_engine().is_some()
+                && matches!(
+                    serving.speculation_mode(),
+                    super::speculative_only::Speculation::On
+                        | super::speculative_only::Speculation::Only
+                );
+            if let Some(refusal) = grammar_request_refusal_for(
                 serving.contract(),
                 serving.grammar().is_some(),
+                use_packed,
                 serving.speculation_mode(),
             ) {
                 return Err(anyhow::Error::new(refusal));
             }
-            let boot = serving.grammar().expect("checked above");
-            Some(
-                crate::grammar_serve::GrammarLane::new(&boot.engine, schema)
-                    .map_err(anyhow::Error::new)?,
-            )
+            if use_packed {
+                let engine = serving.packed_grammar_engine().expect("checked above");
+                let req = crate::grammar_serve::compile_speculative_grammar(engine, schema)
+                    .map_err(anyhow::Error::new)?;
+                (None, Some(req))
+            } else {
+                let boot = serving.grammar().expect("checked above");
+                let lane = crate::grammar_serve::GrammarLane::new(&boot.engine, schema)
+                    .map_err(anyhow::Error::new)?;
+                (Some(lane), None)
+            }
         }
-        None => None,
+        None => (None, None),
     };
     let dsml_frontend = serving.chat().is_dsml();
     let base_path = path.split('?').next().unwrap_or(path);
@@ -2931,6 +2979,13 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
             .and_then(serde_json::Value::as_u64)
             .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
     );
+    if packed_grammar.is_some() && (eos.ignore_eos || eos.min_tokens > 0) {
+        return Err(anyhow::Error::new(
+            crate::grammar_serve::GrammarRefusal::invalid(
+                "ignore_eos and min_tokens cannot be combined with speculative response_format",
+            ),
+        ));
+    }
     require_completion_prompt(req, path)?;
     // A raw-token prompt: `prompt: [id, id, ...]`, or the batched
     // `[[id, ...]]` shape OpenAI clients send. This is the only way to ask for
@@ -3172,12 +3227,14 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
             serving.audio_silence_rms(),
         )?
     };
-    if native_plan.is_some() && audio.is_some() {
+    if (native_plan.is_some() || packed_grammar.is_some()) && audio.is_some() {
         return Err(anyhow::Error::new(
-            crate::grammar_serve::GrammarRefusal::invalid(
+            crate::grammar_serve::GrammarRefusal::invalid(if packed_grammar.is_some() {
+                "structured output on the speculative path is not supported with audio input"
+            } else {
                 "native tool calls are not supported with audio input; the audio lane is not a \
-                 tool-parser lane",
-            ),
+                 tool-parser lane"
+            }),
         ));
     }
     if audio.is_some() && !serving.contract() {
@@ -3188,15 +3245,20 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
             "audio input requires template-rendered chat; raw prompt ids and /v1/completions are refused"
         );
     }
-    if serving.packed_masks_enabled()
-        && matches!(
-            native_format,
-            Some(ember_core::tool_parser::NativeToolFormat::Dsml { .. })
-        )
+    if (packed_grammar.is_some()
+        || (serving.packed_masks_enabled()
+            && matches!(
+                native_format,
+                Some(ember_core::tool_parser::NativeToolFormat::Dsml { .. })
+            )))
         && !serving.mtp_request_eligible(request_images.len(), logprobs.is_some(), test, &sampling)
     {
         return Err(anyhow::Error::new(crate::serve::SamplingRefusal::new(
-            "packed DSML verification cannot run the requested dense-only controls",
+            if packed_grammar.is_some() {
+                "speculative structured output cannot run the requested dense-only controls"
+            } else {
+                "packed DSML verification cannot run the requested dense-only controls"
+            },
         )));
     }
     // A request only the dense ladder could serve is refused here on a
@@ -4011,6 +4073,7 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
             sampling,
             logprobs,
             grammar,
+            packed_grammar,
             tool: tool_constrained,
             native,
             reasoning_expected,
@@ -4029,6 +4092,7 @@ pub(crate) fn chat_input_with_raw<C: super::dp_ep_prep::ChatInputContext>(
             continuous_usage_stats: request_continuous_usage(req),
             test,
             cache_salt: parse_cache_salt_json(req).map_err(anyhow::Error::msg)?,
+            prefix_requirement: parse_prefix_requirement_json(req).map_err(anyhow::Error::msg)?,
             n: request_chat_n(req),
         },
         raw_hint,

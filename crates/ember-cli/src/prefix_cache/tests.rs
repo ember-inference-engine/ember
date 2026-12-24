@@ -821,7 +821,7 @@ fn repeated_tokens_restore_only_the_cached_span() {
     );
     // Spans that differ only in length are different identities.
     let span = |n: usize| PrefixIdentity {
-        tokens: vec![42u32; n],
+        tokens: vec![42u32; n].into(),
         render: RENDER,
         images: Vec::new(),
         page_tokens: PAGE,
@@ -1806,7 +1806,7 @@ fn cache_salt_combine_namespace_and_domain_identity() {
 
     // PackageIdentity: unsalted digest is unchanged; distinct salts fail on Namespace.
     let prefix = PrefixIdentity {
-        tokens: vec![1, 2, 3, 4],
+        tokens: vec![1, 2, 3, 4].into(),
         render: RENDER,
         images: Vec::new(),
         page_tokens: PAGE,

@@ -78,6 +78,7 @@ fn deterministic_empty_wave_requeues_held_jobs_instead_of_spinning() {
         &mut queue,
         &work,
         &std::collections::BTreeSet::new(),
+        None,
     );
     assert_eq!(held.len(), 1, "the channel job is held");
     assert!(
@@ -108,6 +109,7 @@ fn deterministic_empty_wave_requeues_held_jobs_instead_of_spinning() {
         &mut queue,
         &work,
         &std::collections::BTreeSet::new(),
+        None,
     );
     assert_eq!(held.len(), 1, "the channel job is held");
     assert!(
@@ -717,6 +719,64 @@ fn a_job_keeps_its_enqueue_time_through_the_queue() {
     }
 }
 
+#[test]
+fn continuous_control_turns_run_before_idle_in_queue_then_channel_order() {
+    let mut serving = replay_serving(false, &[1], true);
+    let mut queue = crate::admission::Queue::new();
+    let now = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let control = |method: &str, path: &str, body: Vec<u8>| {
+        let (server, client) = pair();
+        let job = Job {
+            stream: server.stream,
+            request: Some((method.into(), path.into(), body, String::new())),
+            enqueued_at: now,
+            wave: None,
+            wave_checked: false,
+            permit: None,
+        };
+        (job, client)
+    };
+    let (create, created) = control(
+        "POST",
+        "/v1/continuations",
+        br#"{"name":"queued-root","messages":[{"role":"system","content":"context"}]}"#.to_vec(),
+    );
+    queue.push(now, create);
+    let wave = WaveTag {
+        id: 5,
+        lane: 0,
+        lanes: 1,
+    };
+    queued_test_job(&mut queue, now, "/v1/chat/completions", Some(wave));
+    queued_test_job(&mut queue, now, "/v1/chat/completions", None);
+    let (digest_job, digest_reply) = control("GET", "/v1/ember/digest", Vec::new());
+    queue.push(now, digest_job);
+    let (lookup, found) = control("GET", "/v1/continuations/queued-root?probe=1", Vec::new());
+    tx.send(lookup).unwrap();
+    let mut held = std::collections::VecDeque::new();
+    let mut controls = Vec::new();
+    pull_held_jobs(
+        &mut held,
+        &mut queue,
+        &rx,
+        &std::collections::BTreeSet::from([5]),
+        Some(&mut controls),
+    );
+    assert_eq!(controls.len(), 3);
+    for job in controls {
+        serving.dispatch_control_job(job);
+    }
+    assert!(read_reply(created).starts_with("HTTP/1.1 201 Created"));
+    assert!(read_reply(digest_reply).starts_with("HTTP/1.1 200 OK"));
+    let reply = read_reply(found);
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    assert!(reply.contains("queued-root"), "{reply}");
+    assert_eq!(queue.pop_front().unwrap().1.wave, Some(wave));
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].request.as_ref().unwrap().1, "/v1/chat/completions");
+}
+
 /// A cohort the front announced as an initial wave is not the running
 /// wave's membership. Pulling its lanes into `held` let the running wave
 /// answer them on failure (its abort owns every held job) and left the
@@ -757,6 +817,7 @@ fn a_running_wave_does_not_pull_the_next_initial_cohort() {
         &mut queue,
         &rx,
         &std::collections::BTreeSet::from([5, 6]),
+        None,
     );
     assert_eq!(
         held.iter()
@@ -795,6 +856,7 @@ fn a_running_wave_does_not_pull_the_next_initial_cohort() {
         &mut queue,
         &rx,
         &std::collections::BTreeSet::new(),
+        None,
     );
     assert_eq!(held.len(), 1);
     assert!(queue.is_empty());

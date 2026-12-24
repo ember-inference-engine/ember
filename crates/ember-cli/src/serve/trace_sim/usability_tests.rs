@@ -856,7 +856,7 @@ fn kv_headroom_2189_populates_step_reports_pins_ancestors_and_publishes_router_w
             let lease = p.lease(pages).expect("lease pages");
             let ids: Vec<i32> = lease.pages().iter().map(|&id| id as i32).collect();
             let key = PackageIdentity::new(PrefixIdentity {
-                tokens: vec![slot as u32; 128],
+                tokens: vec![slot as u32; 128].into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -903,7 +903,7 @@ fn kv_headroom_2189_populates_step_reports_pins_ancestors_and_publishes_router_w
     cached.push_back(make_entry(20, None, false, 15, &mut pool));
     cached.push_back(make_entry(21, Some(20), false, 8, &mut pool));
     assert_eq!(
-        crate::serve::dp_ep_wave::reclaimable_idle_prefix_pages(&cached),
+        crate::serve::cache::idle_cached_reclaimable_pages_fast(&cached),
         23,
         "only unpinned idle entries (15 + 8) may count as reclaimable; pinned root (30) must be excluded"
     );

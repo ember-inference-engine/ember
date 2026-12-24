@@ -155,7 +155,10 @@ pub(in crate::serve) struct DualModeEpochState {
     pub(super) reclaimable_sig: Vec<(i64, bool, Option<i64>, usize)>,
     pub(super) reclaimable_cached: usize,
     pub(super) reclaimable_valid: bool,
-    /// Last `(CachedRing::ring_id(), CachedRing::epoch(), vmm_page_swap_epoch, vram_limit)`
+    /// Pin changes and TTL expiry do not mutate the cached ring.
+    reclaimable_pins:
+        Option<Arc<std::collections::HashSet<crate::serve::continuations::AnchorPinKey>>>,
+    /// Last `(ring_id, reclaim or full generation, vmm_page_swap_epoch, vram_limit)`
     /// verified by `cached_idle_reclaimable_pages`, enabling an O(1) steady-step skip
     /// without scanning `self.cached`.
     pub(super) reclaimable_ring_key: Option<(u64, u64, u64, Option<u32>)>,
@@ -230,6 +233,7 @@ impl DualModeEpochState {
             reclaimable_sig: Vec::new(),
             reclaimable_cached: 0,
             reclaimable_valid: false,
+            reclaimable_pins: None,
             reclaimable_ring_key: None,
             last_synced_vmm_parked_epoch: 0,
             narrow_max_split_width,
@@ -298,7 +302,11 @@ pub(super) fn sampling_has_active_penalties(sampling: &ember_core::stage::Sampli
 /// (`0` when `ignore_eos` or `min_tokens > generated`, else `default_eos_count`).
 pub(in crate::serve) fn lane_device_eos_count(lane: &Live, default_eos_count: usize) -> usize {
     if let Some(sidecar) = lane.mtp.as_ref() {
-        ember_core::mtp::device_eos_count(&sidecar.limits)
+        if sidecar.limits.eos.ignore_eos || sidecar.limits.eos.min_tokens > sidecar.lane.generated {
+            0
+        } else {
+            sidecar.limits.eos_ids.len()
+        }
     } else if lane.eos.ignore_eos || lane.eos.min_tokens > lane.generated {
         0
     } else {
@@ -502,7 +510,7 @@ impl Serving {
         let vmm_limit = self.vmm_vram_page_limit();
         let vmm_page_epoch = self.vmm_page_swap_epoch();
         let vmm_parked_epoch = self.vmm_migration_epoch();
-        let ring_key = (self.cached.ring_id(), self.cached.epoch());
+        let ring_key = (self.cached.ring_id(), self.cached.digest_epoch());
         epoch.digests.sync_vmm_tier_state(vmm_limit, vmm_page_epoch);
         if refresh_epoch_digests {
             let _ = epoch
@@ -527,22 +535,14 @@ impl Serving {
             );
         epoch.last_synced_cached_sig = Some(sig);
         epoch.last_synced_vmm_parked_epoch = vmm_parked_epoch;
-        // Lazily pre-index live physical `self.cached` slots once on the first
-        // non-virtual published-head check: zero work when `published` is empty,
-        // O(cached.len() + heads) otherwise.
-        let mut live_index: Option<LivePhysicalSlotIndex> = None;
+        // O(1) residency lookups via `ResidentChainIndex`; the lazy
+        // `LivePhysicalSlotIndex` fallback is built only when the index is
+        // unsynced or has duplicate slots.
+        let mut fallback_index: Option<LivePhysicalSlotIndex> = None;
         epoch
             .dual_mode
             .prune_narrow_published_heads(self.rank, |slot| {
-                if self.overflow_virtual(slot) {
-                    return false;
-                }
-                let index = live_index.get_or_insert_with(|| {
-                    LivePhysicalSlotIndex::build(&self.cached, self.slot_lo, self.slot_hi, |s| {
-                        self.overflow_virtual(s)
-                    })
-                });
-                index.contains(slot)
+                self.narrow_published_head_resident(slot, &mut fallback_index)
             });
     }
 
@@ -734,6 +734,18 @@ impl Serving {
         epoch: &mut DualModeEpochState,
         lives: &mut [Live],
     ) {
+        // No pioneer means no possible live claim. Still reconcile an
+        // empty set so a departed lane cannot strand its owner's bit.
+        let Some(first) = lives
+            .iter()
+            .position(|lane| lane.shared_head_pioneer.is_some())
+        else {
+            epoch
+                .dual_mode
+                .sync_rank_narrow_pioneers(self.rank, std::iter::empty());
+            return;
+        };
+        let lives = &mut lives[first..];
         let any_ready = lives.iter().any(|lane| {
             lane.shared_head_pioneer.is_some()
                 && (lane.early_prefix_slot.is_some()
@@ -748,11 +760,7 @@ impl Serving {
                     if let Some(key) = lane.shared_head_pioneer.take() {
                         if let Some(slot) = lane.early_prefix_slot {
                             if !self.overflow_virtual(slot)
-                                && self.cached.iter().any(|entry| {
-                                    entry.slot == slot
-                                        && !entry.poisoned
-                                        && entry.key.span() >= key.boundary
-                                })
+                                && self.cached_slot_covers(slot, key.boundary)
                             {
                                 epoch.dual_mode.note_narrow_published_head(
                                     self.rank,
@@ -924,7 +932,7 @@ impl Serving {
         let old_slot = lane.slot;
         let old_gen = lane.resume.generation;
         let ns = narrow_slot as i64;
-        if let Some(mask) = lane.native.as_mut().and_then(|n| n.mask.as_deref_mut()) {
+        if let Some(mask) = lane.packed_mask_mut() {
             mask.move_slot_with_generation(old_slot, old_gen, ns, narrow_generation)?;
         }
         lane.slot = ns;
@@ -992,6 +1000,20 @@ impl Serving {
         Ok(())
     }
 
+    /// Rank-local INIT uses the final capacity, not the ladder's twin key.
+    pub(in crate::serve) fn rank_local_init_graph_name(&self) -> Option<&str> {
+        self.contracts
+            .model
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.kind == crate::contract_stage::kind::INIT
+                    && !ember_core::is_narrow_graph_name(&g.name)
+            })
+            .min_by_key(|g| (parse_prefill_capacity(&g.name), g.name.as_str()))
+            .map(|g| g.name.as_str())
+    }
+
     /// Smallest declared non-narrow `snapshot*` graph name, if any.
     pub(in crate::serve) fn rank_local_snapshot_graph_name(&self) -> Option<String> {
         self.contracts
@@ -1048,13 +1070,14 @@ impl Serving {
             let mut cursor = ring_lo;
             let mut released = Vec::new();
             let mut victims = Vec::new();
+            let pins = self.pinned_anchor_protected_slots();
             let reclaimed = crate::serve::pages::allocate_snapshot_slot_where_releasing(
                 ring_lo,
                 ring_hi,
                 &mut cursor,
                 &mut self.cached,
                 &mut self.reserved_snapshots,
-                is_usable,
+                |row| !pins.as_ref().is_some_and(|set| set.contains(&row)) && is_usable(row),
                 &mut released,
                 &mut victims,
             );
@@ -1316,17 +1339,9 @@ impl Serving {
         eos_count: usize,
     ) -> Result<()> {
         let init_name = self
-            .contracts
-            .model
-            .graphs
-            .iter()
-            .filter(|g| {
-                g.kind == crate::contract_stage::kind::INIT
-                    && !ember_core::is_narrow_graph_name(&g.name)
-            })
-            .min_by_key(|g| (parse_prefill_capacity(&g.name), g.name.as_str()))
-            .map(|g| g.name.clone())
-            .context("dual-mode rank-local init requires a declared init* graph")?;
+            .rank_local_init_graph_name()
+            .context("dual-mode rank-local init requires a declared init* graph")?
+            .to_owned();
         #[cfg(test)]
         if self.s.session.is_none() {
             self.submission = self.submission.saturating_add(1);
@@ -1529,8 +1544,8 @@ impl Serving {
                 bail!(
                     "dual-mode Phase-2a {snap_name} refused slot {slot} \
                      (src_state_slot={src_state_slot}, dst_snapshot_slot={dst_snapshot_slot}, \
-                     consumed={consumed}): device status 3, error {}",
-                    header.error
+                     consumed={consumed}): device status 3, {}",
+                    header.error_detail()
                 );
             }
             if let Some(refusal) = state_transfer_refusal(
@@ -1677,14 +1692,11 @@ impl Serving {
                 && (l.cache_bypass()
                     || l.had_images
                     || !self.narrow_mtp_lane_sampling_supported(l)
-                    || l.native
-                        .as_ref()
-                        .and_then(|n| n.mask.as_deref())
-                        .is_some_and(|mask| {
-                            narrow_split_empty
-                                || lane_is_dense_ready(l)
-                                || (!lane_is_spec_ready(l) && mask.needs_prefill_overlay())
-                        }))
+                    || l.packed_mask().is_some_and(|mask| {
+                        narrow_split_empty
+                            || lane_is_dense_ready(l)
+                            || (!lane_is_spec_ready(l) && mask.needs_prefill_overlay())
+                    }))
             {
                 mask_requires_wide = true;
             }
@@ -1776,20 +1788,6 @@ impl Serving {
                     let graph_index = narrow_graph_index
                         .as_deref()
                         .expect("narrow mode holds graph index");
-                    let prompt_blocks = epoch.digests.lane_block_digests_seeded_with_salt(
-                        lane_id,
-                        &lane.ids,
-                        &[],
-                        lane.ids.len() / page_tokens,
-                        page_tokens,
-                        &self.cached,
-                        lane.resume.prefix_slot,
-                        lane.cache_salt,
-                    );
-                    let grammar_mask = lane
-                        .grammar
-                        .as_ref()
-                        .map(|g| Arc::from(g.launch_mask().to_vec().into_boxed_slice()));
                     let owner_local_prefix_len = lane.resume.prefix_len;
                     let owner_exact_resume = owner_local_prefix_len > 0
                         && owner_local_prefix_len >= lane.ids.len()
@@ -1858,6 +1856,22 @@ impl Serving {
                     {
                         owner_overflow_failed = true;
                     }
+                    // Start the asynchronous restore before hashing the prompt
+                    // and copying its mask. Neither reads the destination row.
+                    let prompt_blocks = epoch.digests.lane_block_digests_seeded_with_salt(
+                        lane_id,
+                        &lane.ids,
+                        &[],
+                        lane.ids.len() / page_tokens,
+                        page_tokens,
+                        &self.cached,
+                        lane.resume.prefix_slot,
+                        lane.cache_salt,
+                    );
+                    let grammar_mask = lane
+                        .grammar
+                        .as_ref()
+                        .map(|g| Arc::from(g.launch_mask().to_vec().into_boxed_slice()));
                     let owner_local_prefix_pages =
                         if owner_local_prefix_len > 0 && !owner_overflow_failed {
                             let whole = owner_local_prefix_len / page_tokens;
@@ -2095,9 +2109,6 @@ impl Serving {
                 });
             }
         }
-        if needs_overflow_sync && self.s.session.is_some() {
-            self.s.cuda.stream_sync(self.stream)?;
-        }
 
         let (free_pages, reclaimable_pages, pages_per_rank, host_vmm_in_use) =
             match self.kv_pool.as_ref() {
@@ -2141,6 +2152,12 @@ impl Serving {
         {
             active_pages = unique_active_lane_pages(lives);
         }
+        // KV headroom and page-ID dedup above use host metadata, not snapshot
+        // bytes. Fence all successful row copies together before sampling phase
+        // readiness or making the physical rows visible to peers via agree_step.
+        if needs_overflow_sync && self.s.session.is_some() {
+            self.s.cuda.stream_sync(self.stream)?;
+        }
         let phase1_ready = match epoch.phase1.as_ref() {
             Some(p1) if p1.event_recorded => match (self.s.session.is_some(), epoch.phase1_event) {
                 (true, Some(ev)) => self.s.cuda.event_query(ev).unwrap_or(false),
@@ -2152,7 +2169,7 @@ impl Serving {
             self.sync_epoch_digests_vmm_state(epoch);
             epoch.digests.refresh_cached_with_peer_versioned(
                 &self.cached,
-                (self.cached.ring_id(), self.cached.epoch()),
+                (self.cached.ring_id(), self.cached.digest_epoch()),
                 &self.peer_block_cache,
                 page_tokens,
             )
@@ -2456,7 +2473,7 @@ impl Serving {
             self.sync_epoch_digests_vmm_state(epoch);
             let _ = epoch.digests.refresh_cached_with_peer_versioned(
                 &self.cached,
-                (self.cached.ring_id(), self.cached.epoch()),
+                (self.cached.ring_id(), self.cached.digest_epoch()),
                 &self.peer_block_cache,
                 self.page_tokens.max(1),
             );
@@ -2778,9 +2795,10 @@ impl Serving {
                     if let Some(&idx) = live_idx_by_lane_id.get(&mv.lane_id) {
                         let lane = &mut lives[idx];
                         let to_i64 = mv.to_slot as i64;
-                        if let Some(mask) = lane.native.as_mut().and_then(|n| n.mask.as_deref_mut())
-                        {
-                            mask.move_slot(lane.slot, to_i64, lane.resume.generation)?;
+                        let old_slot = lane.slot;
+                        let old_gen = lane.resume.generation;
+                        if let Some(mask) = lane.packed_mask_mut() {
+                            mask.move_slot(old_slot, to_i64, old_gen)?;
                         }
                         lane.slot = to_i64;
                         lane.state_slot = self.live_state_slot(to_i64);
@@ -2815,9 +2833,10 @@ impl Serving {
                     if let Some(&idx) = live_idx_by_lane_id.get(&mv.lane_id) {
                         let lane = &mut lives[idx];
                         let to_i64 = mv.to_slot as i64;
-                        if let Some(mask) = lane.native.as_mut().and_then(|n| n.mask.as_deref_mut())
-                        {
-                            mask.move_slot(lane.slot, to_i64, lane.resume.generation)?;
+                        let old_slot = lane.slot;
+                        let old_gen = lane.resume.generation;
+                        if let Some(mask) = lane.packed_mask_mut() {
+                            mask.move_slot(old_slot, to_i64, old_gen)?;
                         }
                         lane.slot = to_i64;
                         lane.state_slot = self.live_state_slot(to_i64);
@@ -2876,7 +2895,7 @@ impl Serving {
                 self.sync_epoch_digests_vmm_state(epoch);
                 let _ = epoch.digests.refresh_cached_with_peer_versioned(
                     &self.cached,
-                    (self.cached.ring_id(), self.cached.epoch()),
+                    (self.cached.ring_id(), self.cached.digest_epoch()),
                     &self.peer_block_cache,
                     page_tokens,
                 );
@@ -3268,11 +3287,10 @@ impl Serving {
                                         dm.alloc_slot_epoch(narrow_slot as i64, old_gen)
                                     });
                                 let remaining_budget = lane_remaining_budget(lane);
-                                if let Some(mask) =
-                                    lane.native.as_mut().and_then(|n| n.mask.as_deref_mut())
-                                {
+                                let old_slot = lane.slot;
+                                if let Some(mask) = lane.packed_mask_mut() {
                                     mask.move_slot_with_generation(
-                                        lane.slot,
+                                        old_slot,
                                         old_gen,
                                         narrow_slot as i64,
                                         restored_gen,
@@ -3285,10 +3303,11 @@ impl Serving {
                                         remaining_budget as usize,
                                         restored_gen,
                                     );
-                                } else {
-                                    lane.eos.min_tokens =
-                                        lane.eos.min_tokens.saturating_sub(lane.generated);
                                 }
+                                // Non-MTP dense lanes keep cumulative `lane.generated` unchanged
+                                // across restore, so `lane.eos.min_tokens` stays cumulative too
+                                // (matching `wide_rebalance.rs` and avoiding double-subtraction
+                                // in `lane_device_eos_count` and `dense.rs` host EOS gating).
                                 let eos_count = lane_device_eos_count(lane, self.eos.len());
                                 let pending_tok = lane
                                     .mtp
@@ -3485,7 +3504,7 @@ impl Serving {
         self.sync_epoch_digests_vmm_state(epoch);
         let _ = epoch.digests.refresh_cached_with_peer_versioned(
             &self.cached,
-            (self.cached.ring_id(), self.cached.epoch()),
+            (self.cached.ring_id(), self.cached.digest_epoch()),
             &self.peer_block_cache,
             page_tokens,
         );
@@ -4949,38 +4968,14 @@ pub(in crate::serve) fn can_skip_steady_wide_dual_mode_turn(
     )
 }
 
-/// Whether a Narrow split proposal (`narrow-packed-proposal{B}x{W_p}-drafts{D}`)
-/// pairs with a Narrow split verifier (`narrow-packed-verify{B}x{W_v}-drafts{D}-tokens{P}`),
-/// including zero-`DraftProbs` point-mass SA-extended verifiers where `W_p == D + 1`
-/// and `W_v > W_p`.
-#[inline]
-pub(in crate::serve) fn narrow_split_proposal_matches_verify(
-    proposal: ember_core::mtp::SpecGraph,
-    verify: ember_core::mtp::SpecGraph,
-) -> bool {
-    proposal.batch == verify.batch
-        && proposal.drafts == verify.drafts
-        && (proposal.width == verify.width
-            || (verify.width > proposal.width && proposal.width == verify.drafts.saturating_add(1)))
-}
-
-/// Per-lane pre-launch KV lookahead priced for Narrow follower mirror page
-/// headroom: covers the wider of `policy_draft_tokens + 1` and the widest
-/// SA-extended Narrow split verifier declared in `menu`.
-#[inline]
-pub(in crate::serve) fn narrow_lookahead_tokens(
-    policy_draft_tokens: usize,
-    menu: &NarrowGraphMenu,
-) -> usize {
-    let narrow_sa_verify_width = menu.split_pairs.iter().map(|e| e.width).max().unwrap_or(0);
-    policy_draft_tokens
-        .saturating_add(1)
-        .max(narrow_sa_verify_width)
-        .max(1)
-}
+pub(in crate::serve) use narrow_split::narrow_split_helpers::{
+    narrow_lookahead_tokens, narrow_split_proposal_matches_verify,
+};
 
 #[cfg(test)]
 mod dual_mode_step_tests;
+#[cfg(test)]
+mod eos_count_tests;
 #[cfg(test)]
 mod pending_seed_tests;
 #[cfg(test)]

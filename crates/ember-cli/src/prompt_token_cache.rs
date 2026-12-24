@@ -101,13 +101,17 @@ const ENTRIES: usize = 4096;
 /// the process-wide shared token cache (2 GiB for C1024/C2048 wide fleets).
 /// Each entry retains structural segment edges across the whole prompt plus
 /// piece edges only for the final plain segment before its generation header.
-const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Approximate host bytes for the process-wide shared rendered-prefix ring
 /// (1 GiB for C1024/C2048 wide fleets). Identical `RenderKey` / tool-schema
 /// trees are interned via `Arc<RenderKey>` so concurrent coding agents sharing
 /// one tool specification charge the schema once.
-const RENDER_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const RENDER_BYTES: usize = 1024 * 1024 * 1024;
+/// Worst-case bounded host heap of the process-wide shared token cache
+/// (`MAX_BYTES` ids/structural entries + `RENDER_BYTES` rendered prefixes).
+/// Charged once per world by the auto Host-NUMA VMM sizer headroom.
+pub(crate) const HOST_CACHE_CEILING_BYTES: usize = MAX_BYTES + RENDER_BYTES;
 
 /// Admission-time reuse counters, for tests and the `EMBER_TRACE_BATCH` line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +129,18 @@ pub struct TokenReuseStats {
     pub render_hits: u64,
     /// Rendered prefix bytes those continuations covered.
     pub render_reused_bytes: u64,
+}
+
+/// Live host-byte accounting for one shared [`PromptTokenCache`].
+///
+/// Exposed so `/metrics` can report the bounded host-cache ceilings alongside
+/// the two-tier VMM pool gauges. `total_bytes` covers resident token/render
+/// entries plus interned render keys; `limit_bytes` is the configured byte
+/// budget the cache evicts against.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromptTokenCacheBytes {
+    pub(crate) total_bytes: u64,
+    pub(crate) limit_bytes: u64,
 }
 
 /// The render inputs a cached prefix is reused under.
@@ -1001,6 +1017,19 @@ impl PromptTokenCache {
             encoded_tokens: self.encoded_tokens,
             render_hits: self.render_hits,
             render_reused_bytes: self.render_reused_bytes,
+        }
+    }
+
+    /// Current live host bytes and configured byte ceiling for this cache.
+    #[must_use]
+    pub(crate) fn live_bytes(&self) -> PromptTokenCacheBytes {
+        let total_bytes = (self.entries_bytes as u64)
+            .saturating_add(self.render_bytes as u64)
+            .saturating_add(self.interned_key_bytes as u64);
+        let limit_bytes = (self.max_bytes as u64).saturating_add(self.render_max_bytes as u64);
+        PromptTokenCacheBytes {
+            total_bytes,
+            limit_bytes,
         }
     }
 

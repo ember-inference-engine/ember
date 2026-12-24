@@ -120,8 +120,8 @@ struct MirrorChainSnapshot {
 
 /// Map every executed [`NarrowPrefillChainRung`] in `steps` onto its exact
 /// contiguous slice of owner `reports[cursor..end_cursor]`, validating that
-/// any multi-report coalesced `CP4-EP4` rung covers strictly non-terminal,
-/// non-state-transfer, non-boundary reports.
+/// interior reports never sample, transfer state or cross a boundary.
+/// Only a signed CP4 terminal may consume the final sampling report.
 ///
 /// Returns `(per_step_spans, after_cursor)` where each entry is
 /// `(consumed_reports, max_boundary)`.
@@ -177,17 +177,37 @@ fn resolve_owner_chain_spans(
             step.prompt_start,
             step.prompt_end,
         );
-        if consumed > 1 {
+        let cp_terminal =
+            crate::prefill_policy::cp4_terminal_prefill_capacity(&step.graph).is_some();
+        if cp_terminal {
+            let closing = &reports[end_cursor - 1];
             anyhow::ensure!(
-                !step.sample,
-                "coalesced narrow prefill step {step_idx} ({}) spanning {consumed} reports must \
-                 be non-sampling",
+                step.sample
+                    && step_idx + 1 == steps.len()
+                    && closing.sample
+                    && !closing.pending_input
+                    && !graph_index.is_state_transfer(&closing.graph)
+                    && last_prefill.is_none_or(|last| last == end_cursor - 1)
+                    && graph_index.cp4_terminal_for(
+                        step.prompt_end - step.prompt_start,
+                        usize::MAX,
+                        !step.is_mtp && closing.graph.ends_with("-no-mtp"),
+                    ) == Some(step.graph.as_str()),
+                "invalid CP4 terminal step {step_idx} ({})",
                 step.graph,
             );
-            for (offset, rep) in reports[cursor..end_cursor].iter().enumerate() {
+        }
+        if consumed > 1 {
+            anyhow::ensure!(
+                !step.sample || cp_terminal,
+                "only a CP4 terminal may coalesce a sampling narrow prefill step"
+            );
+            let interior_end = end_cursor - usize::from(cp_terminal);
+            for (offset, rep) in reports[cursor..interior_end].iter().enumerate() {
                 let idx = cursor + offset;
                 anyhow::ensure!(
                     !rep.sample
+                        && !rep.pending_input
                         && rep.boundary.is_none()
                         && !graph_index.is_state_transfer(&rep.graph)
                         && !graph_index
@@ -204,6 +224,20 @@ fn resolve_owner_chain_spans(
         cursor = end_cursor;
     }
     Ok((spans, cursor))
+}
+
+/// A coalesced terminal must retire at the original sampling report, not
+/// the first encoder report: MTP admission keys off `next == last_prefill`.
+fn position_terminal_report(lane: &mut Live, step: &NarrowPrefillChainRung, consumed: usize) {
+    let (next, reports) = if step.is_mtp {
+        let st = lane.mtp_prefill.as_mut().expect("validated MTP chain");
+        (&mut st.next, &mut st.reports)
+    } else {
+        let st = lane.prefill.as_mut().expect("validated dense chain");
+        (&mut st.next, &mut st.reports)
+    };
+    *next += consumed - 1;
+    reports[*next].prompt_start = step.prompt_start;
 }
 
 /// Advance `lane`'s prefill ladder cursor past the remaining `consumed_reports - 1`
@@ -384,8 +418,8 @@ impl Serving {
                                 graph: span.graph.to_owned(),
                                 prompt_start: span.prompt_start,
                                 prompt_end: span.prompt_end,
-                                complete: false,
-                                sample: false,
+                                complete: span.prompt_end == lane.ids.len(),
+                                sample: span.prompt_end == lane.ids.len(),
                                 is_mtp,
                                 packable: false,
                                 chain_tail,
@@ -515,6 +549,13 @@ impl Serving {
                     .min(cap.saturating_mul(4));
                 if let Some(max_cap) = cp4_max_tokens_cap {
                     effective_max = effective_max.min(max_cap);
+                }
+                if parallelism.supports_cp_group(4) {
+                    if let Some(graph) =
+                        graph_index.cp4_terminal_for(remaining, effective_max, !is_mtp)
+                    {
+                        return Some((graph.to_owned(), hydrated_tokens, ids_len));
+                    }
                 }
                 let partial_tail = select_partial_cp4_tail(
                     &parallelism,
@@ -820,9 +861,12 @@ impl Serving {
                         graph: span.graph.to_owned(),
                         prompt_start: span.prompt_start,
                         prompt_end: span.prompt_end,
-                        sample: false,
+                        sample: span.prompt_end == lane.ids.len(),
                         is_mtp,
                     });
+                    if span.prompt_end == lane.ids.len() {
+                        break;
+                    }
                     if let Some((term_graph, term_start, term_end)) = span.closing_terminal {
                         if tail.len() < collect_cap {
                             tail.push(NarrowPrefillChainRung {
@@ -958,6 +1002,9 @@ impl Serving {
                             tokens,
                             fingerprint,
                         ));
+                        if step.sample && consumed_reports > 1 {
+                            position_terminal_report(&mut lives[lane_idx], step, consumed_reports);
+                        }
                         if let Some(st) = lives[lane_idx].mtp_prefill.as_mut() {
                             if let Some(rep) = st.reports.get_mut(st.next) {
                                 rep.graph = step.graph.clone();
@@ -971,7 +1018,7 @@ impl Serving {
                         }
                         let mut tmp = lives.remove(lane_idx);
                         let res = self.prefill_step(&mut tmp);
-                        if res.is_ok() && consumed_reports > 1 {
+                        if res.is_ok() && !step.sample && consumed_reports > 1 {
                             let extra = consumed_reports - 1;
                             if is_mtp {
                                 if let Some(st) = tmp.mtp_prefill.as_mut() {
@@ -1747,6 +1794,9 @@ impl Serving {
             if let Some(boundary) = boundary {
                 lane.cache_boundary = lane.cache_boundary.max(boundary);
             }
+            if step.sample && consumed_reports > 1 {
+                position_terminal_report(lane, step, consumed_reports);
+            }
             self.finish_packed_lane_post_launch(
                 lane,
                 &step.graph,
@@ -1756,13 +1806,15 @@ impl Serving {
                 rung_report.frame,
                 completion_frames,
             )?;
-            advance_coalesced_owner_reports(
-                lane,
-                step.is_mtp,
-                consumed_reports,
-                cohort_seq,
-                completion_frames,
-            );
+            if !step.sample {
+                advance_coalesced_owner_reports(
+                    lane,
+                    step.is_mtp,
+                    consumed_reports,
+                    cohort_seq,
+                    completion_frames,
+                );
+            }
         }
         Ok(())
     }
@@ -3438,8 +3490,139 @@ mod tests {
             .contains("terminal, boundary, or state-transfer"));
     }
 
+    fn add_cp4_terminals(serving: &mut Serving) {
+        for name in [
+            "cp4_terminal_prefill4096",
+            "cp4_terminal_prefill2048",
+            "cp4_terminal_prefill4096-no-mtp",
+            "cp4_terminal_prefill2048-no-mtp",
+        ] {
+            serving
+                .contracts
+                .model
+                .graphs
+                .push(ember_core::GraphContract {
+                    name: name.into(),
+                    kind: crate::contract_stage::kind::TERMINAL_PREFILL,
+                    state_rows_per_request: 2,
+                    draft_cursor_lag: None,
+                    pending_token: None,
+                    inputs: Vec::new(),
+                });
+        }
+    }
+
+    #[test]
+    fn narrow_cp4_terminal_matches_mirror_preserves_last_prefill_and_fences() {
+        let world = cp4_test_world(true);
+        let mut serving = cp4_test_serving(&world, 0);
+        let legacy = serving.predict_mirror_first_narrow_rung(4096, 0, true, true);
+        assert_eq!(legacy, Some(("cp4_prefill4096".into(), 0, 3966)));
+        add_cp4_terminals(&mut serving);
+        let index = serving.dp_ep_graph_index();
+        for (tokens, mtp, graph) in [
+            (2048, true, "cp4_terminal_prefill2048"),
+            (2049, true, "cp4_terminal_prefill4096"),
+            (4096, true, "cp4_terminal_prefill4096"),
+            (3967, false, "cp4_terminal_prefill4096-no-mtp"),
+        ] {
+            let lane = make_cp4_test_live(tokens, if mtp { 2048 } else { 4096 }, mtp, !mtp);
+            let rep = if mtp {
+                &lane.mtp_prefill.as_ref().unwrap().reports[0]
+            } else {
+                &lane.prefill.as_ref().unwrap().reports[0]
+            };
+            let rung = serving
+                .build_next_narrow_prefill_rung(&index, &lane, mtp, rep)
+                .0
+                .unwrap();
+            assert_eq!(rung.graph, graph);
+            assert!(rung.complete && rung.sample && !rung.packable && rung.chain_tail.is_empty());
+            assert_eq!(
+                serving.predict_mirror_first_narrow_rung(tokens, 0, false, mtp),
+                Some((graph.to_owned(), 0, tokens))
+            );
+            let meta = index.resolve(graph);
+            assert!(meta.is_complete_prefill && meta.is_sampling_launch);
+        }
+        assert_eq!(index.cp4_terminal_for(1024, 4096, false), None);
+        assert_eq!(index.cp4_terminal_for(4096, 2048, false), None);
+        assert_eq!(index.cp4_terminal_for(4097, 4096, false), None);
+        assert_eq!(
+            index.widest_non_terminal_cp_prefill_for(4, 4097, false, 4096, &BTreeSet::new()),
+            Some(("cp4_prefill4096", 4096))
+        );
+
+        let mut lane = make_cp4_test_live(4096, 2048, true, false);
+        let st = lane.mtp_prefill.as_mut().unwrap();
+        let step = sample_chain_rung("cp4_terminal_prefill4096", 0, 4096, true);
+        st.reports[1].boundary = Some(4096);
+        let resolve = |reports: &[crate::contract_stage::Report]| {
+            resolve_owner_chain_spans(reports, 0, Some(1), std::slice::from_ref(&step), &index)
+        };
+        assert_eq!(resolve(&st.reports).unwrap(), (vec![(2, Some(4096))], 2));
+        st.reports[0].boundary = Some(2048);
+        assert!(resolve(&st.reports).is_err());
+        assert!(Serving::narrow_cp4_coalesce_span(
+            &world.parallelism(),
+            &index,
+            &st.reports,
+            0,
+            4096,
+            true,
+            false,
+            false,
+            None
+        )
+        .is_none());
+        st.reports[0].boundary = None;
+        position_terminal_report(&mut lane, &step, 2);
+        let st = lane.mtp_prefill.as_ref().unwrap();
+        assert_eq!(st.next, st.last_prefill);
+        assert_eq!(st.reports[st.next].prompt_start, 0);
+        assert!(st.reports[st.next].sample);
+
+        let lane = make_cp4_test_live(16_384, 4096, true, false);
+        let rep = &lane.mtp_prefill.as_ref().unwrap().reports[0];
+        let rung = serving
+            .build_next_narrow_prefill_rung_with_cp4_cap(&index, &lane, true, rep, Some(4096))
+            .0
+            .unwrap();
+        assert_eq!(rung.chain_tail.len(), 3);
+        assert_eq!(rung.chain_tail[2].graph, "cp4_terminal_prefill4096");
+        assert!(rung.chain_tail[2].sample);
+    }
+
     #[test]
     fn narrow_cp4_live_step_executes_coalesced_chain_advances_cursor_and_records_telemetry() {
+        check_cp4_chain(
+            32_768,
+            4096,
+            false,
+            &["cp4_prefill16384", "cp4_prefill16384", "narrow-prefill256"],
+            32_638,
+        );
+    }
+
+    #[test]
+    fn narrow_cp4_terminal_sim4_samples_once_and_advances_all_mirrors() {
+        check_cp4_chain(4096, 2048, true, &["cp4_terminal_prefill4096"], 4096);
+        check_cp4_chain(
+            20_480,
+            4096,
+            true,
+            &["cp4_prefill16384", "cp4_terminal_prefill4096"],
+            20_480,
+        );
+    }
+
+    fn check_cp4_chain(
+        total: usize,
+        chunk: usize,
+        terminal: bool,
+        expected: &[&str],
+        cp_tokens: u64,
+    ) {
         use crate::dual_mode::live::narrow_step_fingerprint;
         use crate::dual_mode::runtime::DualModeWorldState;
         use crate::dual_mode::DualModePolicy;
@@ -3449,26 +3632,33 @@ mod tests {
             4, 32,
         )));
 
-        // Build a 32k prompt on rank 0 (`8 x 4096` reports -> 3 coalesced steps:
-        // cp4_prefill16384(0..16384), partial cp4_prefill16384(16384..32638),
-        // narrow-prefill256(32638..32768)).
         let (decision_rung, chain, lane_uid) = {
-            let lane = make_cp4_test_live(32_768, 4096, false, false);
+            let lane = make_cp4_test_live(total, chunk, false, false);
             let uid = lane.lane_uid;
-            let s0 = cp4_test_serving(&world, 0);
+            let mut s0 = cp4_test_serving(&world, 0);
+            if terminal {
+                add_cp4_terminals(&mut s0);
+            }
             let gidx = s0.dp_ep_graph_index();
             let rep0 = &lane.prefill.as_ref().unwrap().reports[0];
             let (rung_opt, _, _) = s0.build_next_narrow_prefill_rung(&gidx, &lane, false, rep0);
-            let rung = rung_opt.expect("32k CP4 leading rung");
-            assert_eq!(rung.graph, "cp4_prefill16384");
-            assert_eq!(rung.chain_tail.len(), 2);
+            let rung = rung_opt.expect("CP4 leading rung");
+            assert_eq!(rung.graph, expected[0]);
+            assert_eq!(rung.chain_tail.len(), expected.len() - 1);
+            assert_eq!(rung.sample, expected.len() == 1);
+            assert!(rung
+                .chain_tail
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.sample == (i + 2 == expected.len())));
             let chain = rung.chain_tail.clone();
             let mut decision_rung = rung;
             decision_rung.chain_tail.clear();
             (decision_rung, chain, uid)
         };
         let lane_id = dual_mode_lane_id(0, lane_uid);
-        let fp = narrow_step_fingerprint(1, 1, &decision_rung.graph, &[0], 16_384);
+        let fp =
+            narrow_step_fingerprint(1, 1, &decision_rung.graph, &[0], decision_rung.prompt_end);
 
         let (owner_prefill_remaining, mirror_consumed, rank_launch_graphs): (
             bool,
@@ -3498,6 +3688,9 @@ mod tests {
                     let (owner_has_prefill, mirror_toks) =
                         crate::serve::sim4::with_hooks(hooks, || {
                             let mut serving = cp4_test_serving(&world, r);
+                            if terminal {
+                                add_cp4_terminals(&mut serving);
+                            }
                             serving.begin_wave(1);
                             let mut epoch = DualModeEpochState::new(
                                 dm,
@@ -3511,7 +3704,7 @@ mod tests {
                             let mut lives = Vec::new();
                             let _peer_guard = if r == 0 {
                                 let (mut lane, peer) =
-                                    make_cp4_test_live_with_peer(32_768, 4096, false, false);
+                                    make_cp4_test_live_with_peer(total, chunk, false, false);
                                 lane.lane_uid = lane_uid;
                                 lives.push(lane);
                                 Some(peer)
@@ -3521,7 +3714,7 @@ mod tests {
                                     super::super::LiveMirror {
                                         state_slot: 1,
                                         generation: 1,
-                                        ids: Arc::new(vec![42u32; 32_768]),
+                                        ids: Arc::new(vec![42u32; total]),
                                         sampling: ember_core::stage::Sampling::default(),
                                         budget: 64,
                                         eos_count: 1,
@@ -3579,31 +3772,16 @@ mod tests {
         });
 
         for (r, graphs) in rank_launch_graphs.iter().enumerate() {
-            assert_eq!(
-                graphs.as_slice(),
-                &["cp4_prefill16384", "cp4_prefill16384", "narrow-prefill256"],
-                "rank {r} must launch the exact 3-rung lockstep CP4 + minimal terminal sequence"
-            );
+            assert_eq!(graphs.as_slice(), expected, "rank {r} lockstep launches");
         }
-
-        assert!(
-            !owner_prefill_remaining,
-            "owner lane must complete all 8 prefill reports across 3 coalesced launches"
-        );
-        assert_eq!(
-            mirror_consumed,
-            vec![32_768, 32_768, 32_768],
-            "all 3 mirror ranks must advance consumed_tokens by the full 32,768 coalesced span"
-        );
+        assert!(!owner_prefill_remaining);
+        assert_eq!(mirror_consumed, vec![total; 3]);
         let tel = world.dp_ep_step_telemetry();
         assert_eq!(
-            tel.cp4_prefill_steps, 2,
-            "2 non-terminal CP4 launches (16384 + partial 16254) must be recorded"
+            tel.cp4_prefill_steps,
+            expected.iter().filter(|g| g.starts_with("cp4_")).count() as u64
         );
-        assert_eq!(
-            tel.cp_prefill_tokens, 32_638,
-            "CP4 token counter must equal 16384 + 16254 = 32638"
-        );
+        assert_eq!(tel.cp_prefill_tokens, cp_tokens);
     }
 
     #[test]

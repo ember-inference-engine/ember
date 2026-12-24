@@ -845,6 +845,9 @@ pub(super) fn packed_graphs_bind_shared_sampling(
             .iter()
             .find(|graph| graph.name == batch.name)
             .is_some_and(crate::contract_stage::has_shared_sampling_input)
+    }) || graphs.iter().any(|graph| {
+        crate::prefill_policy::is_coexec_packed_terminal_prefill(&graph.name)
+            && crate::contract_stage::has_shared_sampling_input(graph)
     })
 }
 
@@ -864,14 +867,13 @@ pub(super) fn lane_report_packable_fields(
     if lane.grammar.is_some() || lane.logprobs.is_some() {
         return false;
     }
-    // Packed and upcast frames don't carry the serial prefill overlay.
-    // A DSML lane outside a tool frame needs its mask only after prefill.
-    if lane
-        .native
-        .as_ref()
-        .and_then(|native| native.mask.as_deref())
-        .is_some_and(|mask| lane.mtp_prefill.is_none() || mask.needs_prefill_overlay())
-    {
+    // Packed-mask lanes require MTP speculative prefill (never dense prefill).
+    // Prompt-opened DSML frames keep the serial prefill overlay; structured
+    // output (`response_format`) cohorts stage per-slot `DirectGrammarOverride`
+    // rows inline on sampling packed/upcast launches.
+    if lane.packed_mask().is_some_and(|mask| {
+        lane.mtp_prefill.is_none() || (!mask.is_structured() && mask.needs_prefill_overlay())
+    }) {
         return false;
     }
     if lane.had_images
@@ -1786,13 +1788,79 @@ impl Serving {
             }
             out
         };
-        let (frame, cohort_report) = match self.stage_packed_prefill_into_upload(
-            graph,
-            &batch_lanes,
-            cohort_seq,
-            execution_rows,
-            true,
-        ) {
+        let any_overlay = batch_lanes
+            .iter()
+            .zip(lane_indices.iter())
+            .any(|(b, &idx)| {
+                b.sample
+                    && joining[idx].packed_mask().is_some_and(
+                        crate::serve::mtp::packed_mask::MaskLane::needs_prefill_overlay,
+                    )
+            });
+        let (grammar_words, owned_masks): (usize, Vec<Option<Vec<u32>>>) = if any_overlay {
+            let Some(pm) = self.packed_masks.as_ref() else {
+                return Ok(false);
+            };
+            let masks = batch_lanes
+                .iter()
+                .zip(lane_indices.iter())
+                .map(|(b, &idx)| {
+                    if b.sample {
+                        joining[idx]
+                            .packed_mask()
+                            .filter(|m| m.needs_prefill_overlay())
+                            .map(|m| pm.build_prefill_mask_row(m))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (pm.mask_words(), masks)
+        } else {
+            (0, Vec::new())
+        };
+        let grammar_rows: Vec<(usize, ember_core::stage_contract::DirectGrammarRow<'_>)> =
+            if any_overlay {
+                batch_lanes
+                    .iter()
+                    .zip(owned_masks.iter())
+                    .filter_map(|(b, mask_opt)| {
+                        let slot = usize::try_from(b.slot).ok()?;
+                        let row = match mask_opt.as_deref() {
+                            Some(mask) => ember_core::stage_contract::DirectGrammarRow::Mask(mask),
+                            None => ember_core::stage_contract::DirectGrammarRow::Disabled,
+                        };
+                        Some((slot, row))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let grammar_override =
+            any_overlay.then_some(ember_core::stage_contract::DirectGrammarOverride {
+                words: grammar_words,
+                rows: &grammar_rows,
+                report_bytes:
+                    ember_core::stage_contract::DirectGrammarReportBytes::IncludeIfContractBound,
+            });
+        let (frame, cohort_report) = match if any_overlay {
+            self.stage_packed_prefill_into_upload_with_grammar(
+                graph,
+                &batch_lanes,
+                cohort_seq,
+                execution_rows,
+                grammar_override,
+                true,
+            )
+        } else {
+            self.stage_packed_prefill_into_upload(
+                graph,
+                &batch_lanes,
+                cohort_seq,
+                execution_rows,
+                true,
+            )
+        } {
             Ok(staged) => staged,
             Err(error) => {
                 serve_err!(

@@ -697,6 +697,7 @@ pub(crate) struct WaveAdmissionContext<'a> {
 /// One lane a continuous boundary attempted, held until the world's
 /// confirmation says whether it is live, refused or retried.
 pub(crate) struct PendingAdmission {
+    pub(super) continuation: Option<Arc<super::continuations::dispatch::Read>>,
     pub(crate) key: crate::continuous::LaneKey,
     pub(crate) enqueued_at: std::time::Instant,
     pub(crate) wave: Option<WaveTag>,
@@ -730,6 +731,7 @@ pub(crate) enum PendingOutcome {
 /// the held queue. Every rank still reports the same lane set; a rank without
 /// a prepared entry does the synchronous admission at its boundary.
 pub(crate) struct PreparedJoin {
+    pub(super) continuation: Option<Arc<super::continuations::dispatch::Read>>,
     pub(crate) key: crate::continuous::LaneKey,
     pub(crate) enqueued_at: std::time::Instant,
     pub(crate) wave: Option<WaveTag>,
@@ -967,10 +969,23 @@ impl std::error::Error for SamplingNoPublication {}
 /// release that a later `?` or `return` can forget (docs/76 §5, BLOCKER-A1).
 #[derive(Debug)]
 pub(crate) struct PendingPermit {
-    pub(crate) counter: &'static std::sync::atomic::AtomicUsize,
+    counter: Option<&'static std::sync::atomic::AtomicUsize>,
+    pub(super) continuation: Option<std::sync::Arc<super::continuations::dispatch::Read>>,
 }
 
 impl PendingPermit {
+    /// A retry keeps the immutable read but must not charge the queue again.
+    pub(super) fn retry(read: Arc<super::continuations::dispatch::Read>) -> Self {
+        Self {
+            counter: None,
+            continuation: Some(read),
+        }
+    }
+
+    pub(super) fn into_read(mut self) -> Option<Arc<super::continuations::dispatch::Read>> {
+        self.continuation.take()
+    }
+
     /// Reserve one slot, or `None` when the bound is full.
     pub(crate) fn acquire(
         counter: &'static std::sync::atomic::AtomicUsize,
@@ -983,7 +998,10 @@ impl PendingPermit {
                 |n| (n < max).then_some(n + 1),
             )
             .ok()
-            .map(|_| Self { counter })
+            .map(|_| Self {
+                counter: Some(counter),
+                continuation: None,
+            })
     }
 }
 
@@ -991,7 +1009,8 @@ impl Drop for PendingPermit {
     fn drop(&mut self) {
         // Saturate instead of wrapping: a bug that releases twice must not send
         // the bound below zero and admit twice the queue it promised.
-        let _ = self.counter.fetch_update(
+        let Some(counter) = self.counter else { return };
+        let _ = counter.fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |n| Some(n.saturating_sub(1)),
@@ -1196,26 +1215,37 @@ pub(crate) fn tag_wave(job: &mut Job) {
 /// the admission queue, in arrival order, for `take_queued_wave` after this
 /// wave ends. The set has more than one member when a failed wave promoted
 /// announced join cohorts behind an explicit next initial.
+///
+/// A continuous world can admit only tagged lanes. Divert untagged
+/// non-generation control/metadata jobs in this same FIFO pass: waiting for
+/// world idle would stall continuation CRUD, session deletes, files, token
+/// counting, and digests behind a busy continuous wave.
 pub(crate) fn pull_held_jobs(
     held: &mut std::collections::VecDeque<Job>,
     queue: &mut crate::admission::Queue<Job>,
     work: &std::sync::mpsc::Receiver<Job>,
     keep_initial: &std::collections::BTreeSet<u64>,
+    mut controls: Option<&mut Vec<Job>>,
 ) {
     let mut kept = Vec::new();
-    let route = |mut job: Job, held: &mut std::collections::VecDeque<Job>, kept: &mut Vec<Job>| {
+    let mut route = |mut job: Job| {
         tag_wave(&mut job);
         if job.wave.is_some_and(|tag| keep_initial.contains(&tag.id)) {
             kept.push(job);
+        } else if let Some(out) = controls
+            .as_mut()
+            .filter(|_| super::session_reclaim::is_mid_epoch_control_job(&job))
+        {
+            out.push(job);
         } else {
             held.push_back(job);
         }
     };
     while let Some((_, job)) = queue.pop_front() {
-        route(job, held, &mut kept);
+        route(job);
     }
     for job in work.try_iter() {
-        route(job, held, &mut kept);
+        route(job);
     }
     for job in kept {
         queue.push(job.enqueued_at, job);

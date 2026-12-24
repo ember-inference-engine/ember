@@ -37,6 +37,9 @@ pub(crate) struct SharedBatchPrep {
     /// off-rank for Wide peer P2P hydration when sibling ranks hold parked
     /// snapshots (`None` otherwise).
     pub(crate) dm_chain: Option<Arc<crate::session_cache::BlockChain>>,
+    /// Prompt tokens saved by a continuation delta expansion during pre-prep,
+    /// credited once when the owning rank actually admits the prepared lane.
+    pub(crate) delta_tokens_saved: u64,
 }
 
 impl SharedBatchPrep {
@@ -59,6 +62,10 @@ impl SharedBatchPrep {
                 .grammar
                 .as_ref()
                 .map(crate::grammar_serve::GrammarLane::clone_fresh),
+            packed_grammar: input
+                .packed_grammar
+                .as_ref()
+                .map(ember_core::grammar::GrammarRequest::deep_clone),
             tool: input.tool,
             native: input.native.clone(),
             reasoning_expected: input.reasoning_expected,
@@ -77,6 +84,7 @@ impl SharedBatchPrep {
             continuous_usage_stats: input.continuous_usage_stats,
             test: input.test,
             cache_salt: input.cache_salt,
+            prefix_requirement: input.prefix_requirement,
             n: input.n,
         }
     }
@@ -93,6 +101,7 @@ impl SharedBatchPrep {
                 reply: shared.reply.clone(),
                 local_chain: shared.local_chain.clone(),
                 dm_chain: shared.dm_chain.clone(),
+                delta_tokens_saved: shared.delta_tokens_saved,
             },
         }
     }
@@ -730,6 +739,7 @@ mod tests {
             sampling: ember_core::stage::Sampling::default(),
             logprobs: None,
             grammar: None,
+            packed_grammar: None,
             tool: false,
             native: None,
             reasoning_expected: false,
@@ -748,6 +758,7 @@ mod tests {
             continuous_usage_stats: false,
             test: crate::serve::TestControls::default(),
             cache_salt: None,
+            prefix_requirement: crate::serve::PrefixRequirement::default(),
             n: 1,
         };
         SharedBatchPrep {
@@ -756,6 +767,7 @@ mod tests {
             reply: SharedLaneReply::Chat,
             local_chain: None,
             dm_chain: None,
+            delta_tokens_saved: 0,
         }
     }
 

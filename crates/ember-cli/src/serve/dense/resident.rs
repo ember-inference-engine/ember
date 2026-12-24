@@ -432,6 +432,8 @@ pub(crate) struct DenseResident {
     victims_scratch: Vec<u64>,
     pub(super) pending_ops: Vec<DensePendingOp>,
     pub(super) coalesced_copies: Vec<(u64, usize, usize, &'static str)>,
+    /// Host-built dense frame for the next DP-EP Wide boundary, if any.
+    pub(super) prepared: Option<super::prepared::PreparedDenseFrame>,
 }
 
 impl DenseResident {
@@ -457,6 +459,7 @@ impl DenseResident {
             victims_scratch: Vec::new(),
             pending_ops: Vec::new(),
             coalesced_copies: Vec::new(),
+            prepared: None,
         }
     }
 
@@ -499,6 +502,7 @@ impl DenseResident {
         self.pending_ops.clear();
         self.seen_non_dense_epoch = 0;
         self.seen_submission = -1;
+        self.prepared = None;
     }
 
     pub(super) fn prepare_for_step(&mut self, non_dense_epoch: u64, submission: i64) {

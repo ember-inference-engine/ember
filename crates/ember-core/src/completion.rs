@@ -215,7 +215,95 @@ pub struct RecordHeader {
     pub reserved: i64,
 }
 
+/// Decoded low-byte refusal code carried in a completion record's error word.
+///
+/// The live `v0.3.0` package reports a plain `64 + subcode` word
+/// (`72 = 64 + 8`, `73 = 64 + 9`) while newer Export 2 packages keep the
+/// maintenance base in the high byte and put the refusal reason in the low
+/// byte (`base << 8 | subcode`). Both shapes decode without reinterpreting the
+/// raw word: [`Self::raw`] is preserved, [`Self::base`] is the stage/base and
+/// [`Self::subcode`] is always the low byte of the sub-code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaintenanceRefusal {
+    /// The unchanged error word from record field 6.
+    pub raw: i64,
+    /// Stage base (`0` direct, `64` transfer/maintenance, or the high-byte base).
+    pub base: i64,
+    /// Low-byte refusal sub-code.
+    pub subcode: u8,
+    /// Stable name for the documented sub-codes, or `"unclassified"` for a
+    /// sub-code this runtime does not name yet.
+    pub name: &'static str,
+}
+
+impl MaintenanceRefusal {
+    /// Decode a nonzero error word, preserving the raw value for unknown codes.
+    #[must_use]
+    pub fn decode(error: i64) -> Option<Self> {
+        if error == 0 {
+            return None;
+        }
+        let (base, subcode) = if error >= 256 {
+            (error & !0xff, (error & 0xff) as u8)
+        } else if error >= 64 {
+            (64, ((error - 64) & 0xff) as u8)
+        } else {
+            (0, error as u8)
+        };
+        let name = match (base, subcode) {
+            (256, 2) => "injection_row",
+            (_, 6) => "invalid_speculation",
+            (_, 8) => "invalid_command",
+            (_, 9) => "expected_consumed_mismatch",
+            _ => "unclassified",
+        };
+        Some(Self {
+            raw: error,
+            base,
+            subcode,
+            name,
+        })
+    }
+
+    /// Human-readable detail appended to `err=N` log words.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "base={} subcode={} ({})",
+            self.base, self.subcode, self.name
+        )
+    }
+}
+
+impl std::fmt::Display for MaintenanceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "err={} ({})", self.raw, self.describe())
+    }
+}
+
+/// Format a record error word for logs, preserving `err=0` and `err=N` while
+/// appending the decoded low-byte refusal on nonzero words.
+#[must_use]
+pub fn format_record_error(error: i64) -> String {
+    match MaintenanceRefusal::decode(error) {
+        Some(refusal) => refusal.to_string(),
+        None => "err=0".to_string(),
+    }
+}
+
 impl RecordHeader {
+    /// The decoded refusal carried by this row's error word, if any.
+    #[must_use]
+    pub fn maintenance_refusal(&self) -> Option<MaintenanceRefusal> {
+        MaintenanceRefusal::decode(self.error)
+    }
+
+    /// Log-safe `err=N (base=..., subcode=..., name)` detail for this row.
+    #[must_use]
+    pub fn error_detail(&self) -> String {
+        format_record_error(self.error)
+    }
+
     /// The header invariants, the same rules [`Record::check`] applies to a 24-word
     /// record. Kept next to the reader so an eight-word package is validated too.
     pub fn check(&self) -> Result<(), RecordFault> {
@@ -1688,5 +1776,81 @@ mod tests {
                 RowCheck::NoMatch
             );
         }
+    }
+
+    #[test]
+    fn maintenance_refusals_decode_legacy_bases_and_every_low_byte_subcode() {
+        assert_eq!(MaintenanceRefusal::decode(0), None);
+        assert_eq!(format_record_error(0), "err=0");
+
+        // Legacy v0.3.0 words: 64 + subcode (docs/27, docs/28).
+        let invalid = MaintenanceRefusal::decode(72).unwrap();
+        assert_eq!(
+            (invalid.raw, invalid.base, invalid.subcode, invalid.name),
+            (72, 64, 8, "invalid_command")
+        );
+        assert_eq!(invalid.describe(), "base=64 subcode=8 (invalid_command)");
+        assert_eq!(
+            invalid.to_string(),
+            "err=72 (base=64 subcode=8 (invalid_command))"
+        );
+        let consumed = MaintenanceRefusal::decode(73).unwrap();
+        assert_eq!(
+            (consumed.base, consumed.subcode, consumed.name),
+            (64, 9, "expected_consumed_mismatch")
+        );
+        let spec = MaintenanceRefusal::decode(6).unwrap();
+        assert_eq!(
+            (spec.base, spec.subcode, spec.name),
+            (0, 6, "invalid_speculation")
+        );
+        let injected = MaintenanceRefusal::decode(258).unwrap();
+        assert_eq!(
+            (injected.base, injected.subcode, injected.name),
+            (256, 2, "injection_row")
+        );
+
+        // Export 2 high-byte bases keep the low byte as the refusal sub-code;
+        // unknown low bytes are still decoded and logged, never rejected.
+        for subcode in 0u8..=255 {
+            let raw = 0x0300 | i64::from(subcode);
+            let decoded = MaintenanceRefusal::decode(raw).unwrap();
+            assert_eq!(decoded.raw, raw);
+            assert_eq!(decoded.base, 0x0300);
+            assert_eq!(decoded.subcode, subcode);
+            assert!(decoded
+                .to_string()
+                .starts_with(&format!("err={raw} (base=768 subcode={subcode}")));
+        }
+        assert_eq!(
+            MaintenanceRefusal::decode(0x0300 | 8).unwrap().name,
+            "invalid_command"
+        );
+        assert_eq!(
+            MaintenanceRefusal::decode(0x0300 | 9).unwrap().name,
+            "expected_consumed_mismatch"
+        );
+        assert_eq!(
+            MaintenanceRefusal::decode(0x0300 | 6).unwrap().name,
+            "invalid_speculation"
+        );
+        assert_eq!(
+            MaintenanceRefusal::decode(0x0300 | 200).unwrap().name,
+            "unclassified"
+        );
+    }
+
+    #[test]
+    fn record_header_exposes_decoded_error_detail_without_changing_the_raw_word() {
+        let mut header = transfer_header(1, 7, 54, 2, -1, 3);
+        header.error = 73;
+        assert_eq!(
+            header.error_detail(),
+            "err=73 (base=64 subcode=9 (expected_consumed_mismatch))"
+        );
+        assert_eq!(header.maintenance_refusal().unwrap().raw, 73);
+        header.error = 0;
+        assert_eq!(header.error_detail(), "err=0");
+        assert!(header.maintenance_refusal().is_none());
     }
 }

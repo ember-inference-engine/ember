@@ -14,6 +14,12 @@ use crate::{Error, Result};
 /// caller-owned `WRITECOMBINED` staging buffers.
 const CACHE_INSERT_BATCH_ROWS: usize = 256;
 
+/// Distinct rows checked per shared [`RowCache`] mutex hold so a large
+/// `prefill4096` lookup never stalls a peer DP rank's decode lookup on a
+/// cross-rank shared cache (`<= ~10 µs` worst-case hold; every decode step
+/// stays at one single lock acquisition).
+const CACHE_LOOKUP_BATCH_ROWS: usize = 256;
+
 /// Per-[`RowSource`] reusable scratch buffers for cached/disk staging.
 ///
 /// Stays completely empty (`0 B` heap) on populated-mapping sources that take
@@ -28,6 +34,7 @@ pub(super) struct StageScratch {
     cache_batch_rows: Vec<u64>,
     cache_batch_weights: Vec<u8>,
     cache_batch_scales: Vec<u8>,
+    direct_batch: super::direct_batch::DirectBatchState,
 }
 
 fn flush_cache_batch(
@@ -247,24 +254,28 @@ impl RowSource {
         scratch.wanted.sort_unstable_by_key(|&(row, _)| row);
 
         if cache_rows {
-            let mut cache = self.cache.lock();
             let mut cursor = 0usize;
             while cursor < scratch.wanted.len() {
-                let row = scratch.wanted[cursor].0;
-                let mut end = cursor + 1;
-                while end < scratch.wanted.len() && scratch.wanted[end].0 == row {
-                    end += 1;
-                }
-                if let Some((cached_w, cached_s)) = cache.get(row) {
-                    for &(_, position) in &scratch.wanted[cursor..end] {
-                        self.scatter(weights, position, cached_w, self.weight_row);
-                        self.scatter(scales, position, cached_s, self.scale_row);
+                let mut cache = self.cache.lock();
+                let mut distinct_checked = 0usize;
+                while cursor < scratch.wanted.len() && distinct_checked < CACHE_LOOKUP_BATCH_ROWS {
+                    let row = scratch.wanted[cursor].0;
+                    let mut end = cursor + 1;
+                    while end < scratch.wanted.len() && scratch.wanted[end].0 == row {
+                        end += 1;
                     }
-                    self.stats.cache_hits += (end - cursor) as u64;
-                } else {
-                    scratch.misses.push(row);
+                    if let Some((cached_w, cached_s)) = cache.get(row) {
+                        for &(_, position) in &scratch.wanted[cursor..end] {
+                            self.scatter(weights, position, cached_w, self.weight_row);
+                            self.scatter(scales, position, cached_s, self.scale_row);
+                        }
+                        self.stats.cache_hits += (end - cursor) as u64;
+                    } else {
+                        scratch.misses.push(row);
+                    }
+                    cursor = end;
+                    distinct_checked += 1;
                 }
-                cursor = end;
             }
         } else {
             self.cache.clear_unpinned_if_dirty();
@@ -317,6 +328,10 @@ impl RowSource {
                 }
                 return Ok(());
             }
+        }
+
+        if self.weights.is_direct() {
+            return self.stage_direct_runs_batched(scratch, weights, scales, stop);
         }
 
         let weight_row = self.weight_row as usize;
@@ -406,6 +421,149 @@ impl RowSource {
                     }
                 }
                 done += take;
+            }
+        }
+        flush_cache_batch(
+            &mut scratch.cache_batch_rows,
+            &mut scratch.cache_batch_weights,
+            &mut scratch.cache_batch_scales,
+            &self.cache,
+            weight_row,
+            scale_row,
+        );
+        Ok(())
+    }
+
+    /// Stage coalesced missed runs from a `Backing::Direct` weight plane using
+    /// block-coalesced batched `io_uring` (with automatic parallel `pread64`
+    /// fallback when `io_uring` is unavailable).
+    fn stage_direct_runs_batched(
+        &mut self,
+        scratch: &mut StageScratch,
+        weights: &mut [u8],
+        scales: &mut [u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let weight_row = self.weight_row as usize;
+        let scale_row = self.scale_row as usize;
+        let chunk_rows = Self::chunk_rows(self.weight_row, self.scale_row);
+        let scales_on_disk = self.scales.is_disk();
+        let mut wanted_cursor = 0usize;
+        let mut run_idx = 0usize;
+        let mut row_done = 0u64;
+
+        while run_idx < scratch.runs.len() {
+            if stop() {
+                return Err(Self::stopped(self.layer));
+            }
+            let (reader, file_base, _plane_len) = self
+                .weights
+                .as_direct_mut()
+                .expect("stage_direct_runs_batched called on non-direct weights");
+            let block = reader.block();
+            let arena_bytes = super::direct_batch::plan_next_batch(
+                &scratch.runs,
+                &mut run_idx,
+                &mut row_done,
+                file_base,
+                self.weight_row,
+                chunk_rows,
+                block,
+                &mut scratch.direct_batch.spans,
+                &mut scratch.direct_batch.placements,
+            )
+            .map_err(|e| Error::Container(format!("engram plane direct plan: {e}")))?;
+            if arena_bytes == 0 {
+                break;
+            }
+            let logical_w_bytes: u64 = scratch
+                .direct_batch
+                .placements
+                .iter()
+                .map(|p| p.byte_len as u64)
+                .sum();
+            let (arena, placements, span_count) = scratch
+                .direct_batch
+                .execute_batch(reader, arena_bytes, logical_w_bytes)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Error::Container(format!(
+                            "engram table {} weights short read in direct batch: {e}",
+                            self.layer
+                        ))
+                    } else {
+                        Error::Container(format!("engram plane pread: {e}"))
+                    }
+                })?;
+
+            self.stats.reads += span_count as u64;
+
+            for placement in placements {
+                let chunk_first = placement.first_row;
+                let take = placement.count;
+                let w_bytes = &arena[placement.arena_off..placement.arena_off + placement.byte_len];
+                let s_len = (take * self.scale_row) as usize;
+                let scale_off = (chunk_first * self.scale_row) as usize;
+                let resident_scales = self.scales.as_slice().and_then(|plane| {
+                    scale_off
+                        .checked_add(s_len)
+                        .filter(|&end| end <= plane.len())
+                        .map(|end| &plane[scale_off..end])
+                });
+                let scale_slice: &[u8] = if let Some(slice) = resident_scales {
+                    slice
+                } else {
+                    scratch.run_scales.resize(s_len, 0);
+                    self.scales.copy_into(
+                        chunk_first * self.scale_row,
+                        &mut scratch.run_scales[..s_len],
+                        "scales",
+                        self.layer,
+                    )?;
+                    if scales_on_disk {
+                        self.stats.reads += 1;
+                    }
+                    &scratch.run_scales[..s_len]
+                };
+
+                self.stats.row_reads += take;
+                self.stats.bytes_read += (placement.byte_len + s_len) as u64;
+
+                for offset in 0..take as usize {
+                    let row = chunk_first + offset as u64;
+                    let w = &w_bytes[offset * weight_row..(offset + 1) * weight_row];
+                    let s = &scale_slice[offset * scale_row..(offset + 1) * scale_row];
+                    while wanted_cursor < scratch.wanted.len()
+                        && scratch.wanted[wanted_cursor].0 < row
+                    {
+                        wanted_cursor += 1;
+                    }
+                    let start = wanted_cursor;
+                    while wanted_cursor < scratch.wanted.len()
+                        && scratch.wanted[wanted_cursor].0 == row
+                    {
+                        let position = scratch.wanted[wanted_cursor].1;
+                        let dst_w = position * weight_row;
+                        let dst_s = position * scale_row;
+                        weights[dst_w..dst_w + weight_row].copy_from_slice(w);
+                        scales[dst_s..dst_s + scale_row].copy_from_slice(s);
+                        wanted_cursor += 1;
+                    }
+                    debug_assert!(wanted_cursor > start, "every miss was wanted");
+                    scratch.cache_batch_rows.push(row);
+                    scratch.cache_batch_weights.extend_from_slice(w);
+                    scratch.cache_batch_scales.extend_from_slice(s);
+                    if scratch.cache_batch_rows.len() >= CACHE_INSERT_BATCH_ROWS {
+                        flush_cache_batch(
+                            &mut scratch.cache_batch_rows,
+                            &mut scratch.cache_batch_weights,
+                            &mut scratch.cache_batch_scales,
+                            &self.cache,
+                            weight_row,
+                            scale_row,
+                        );
+                    }
+                }
             }
         }
         flush_cache_batch(

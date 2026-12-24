@@ -1239,18 +1239,10 @@ impl Serving {
         rung_began: Option<std::time::Instant>,
         mode: super::prefill::pipeline::SliceTurnPlan,
     ) -> Result<bool> {
-        if let (Some(boot), Some(mask)) = (&mut self.packed_masks, mask) {
-            match boot.stage_prefill(state, mask, &self.contracts) {
-                Ok(true) => {
-                    // Init and restore can write the slot mask on device, outside
-                    // the host upload spans the resident shadow normally tracks.
-                    self.wave_resident.invalidate();
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    self.abort_pending_mtp_rung(pending.take(), state, false);
-                    return Err(error);
-                }
+        if let Some(mask) = mask {
+            if let Err(error) = self.stage_prefill_packed_mask_surgical(state, mask) {
+                self.abort_pending_mtp_rung(pending.take(), state, false);
+                return Err(error);
             }
         }
         let effective_mode = if accept_admission {
@@ -1361,9 +1353,11 @@ impl Serving {
                 &live.sampling,
                 ReadFaultPolicy::Vote,
                 !live.restore_refused(),
-                live.native
-                    .as_ref()
-                    .and_then(|native| native.mask.as_deref()),
+                live.packed_mask.as_deref().or_else(|| {
+                    live.native
+                        .as_ref()
+                        .and_then(|native| native.mask.as_deref())
+                }),
                 None,
                 &mut pending,
                 rung_began,
@@ -1520,9 +1514,11 @@ impl Serving {
                 &live.sampling,
                 ReadFaultPolicy::Vote,
                 !live.restore_refused(),
-                live.native
-                    .as_ref()
-                    .and_then(|native| native.mask.as_deref()),
+                live.packed_mask.as_deref().or_else(|| {
+                    live.native
+                        .as_ref()
+                        .and_then(|native| native.mask.as_deref())
+                }),
                 None,
                 &mut pending,
                 rung_began,
@@ -1721,9 +1717,11 @@ impl Serving {
                 &live.sampling,
                 ReadFaultPolicy::Vote,
                 !live.restore_refused(),
-                live.native
-                    .as_ref()
-                    .and_then(|native| native.mask.as_deref()),
+                live.packed_mask.as_deref().or_else(|| {
+                    live.native
+                        .as_ref()
+                        .and_then(|native| native.mask.as_deref())
+                }),
                 None,
             )?;
             if let Some(refusal) = state.refusal.take() {
@@ -2522,12 +2520,13 @@ impl Serving {
             } else if plan.named.device_prefix && self.mtp_confidence {
                 let source =
                     crate::session::FeedbackSource::Ahead(self.wave_ahead.confidence_ahead());
-                Some(crate::session::read_proposal_confidence_from(
+                Some(crate::session::read_proposal_confidence_from_rows(
                     &self.s,
                     frame,
                     0,
                     plan.named.graph.drafts,
                     source,
+                    1,
                 ))
             } else {
                 None
@@ -2535,7 +2534,9 @@ impl Serving {
             let survival = if plan.named.graph.width > 1 {
                 let source =
                     crate::session::FeedbackSource::Ahead(self.wave_ahead.survival_ahead());
-                match crate::session::read_speculative_survival_from(&self.s, frame, 0, source) {
+                match crate::session::read_speculative_survival_from_rows(
+                    &self.s, frame, 0, source, 1,
+                ) {
                     Ok(row) => Some(row),
                     Err(error) => {
                         if record_trace {
@@ -2611,7 +2612,7 @@ impl Serving {
                     if record_trace {
                         serve_out!(
                             "[mtp] rollback round={rounds} graph={} slot=0 seq={seq} length={length} \
-                             generation={} consumed={} generated={} sampled={} status={} error={} \
+                             generation={} consumed={} generated={} sampled={} status={} {} \
                              emitted={} offered={} accepted={} rejected={} copy_mask={:#x} cursor={} \
                              width={} vector={:?} reason={error:#}",
                             plan.named.name,
@@ -2620,7 +2621,7 @@ impl Serving {
                             record.generated,
                             record.sampled,
                             record.status,
-                            record.error,
+                            ember_core::completion::format_record_error(record.error),
                             record.emitted,
                             record.offered,
                             record.accepted,
@@ -2982,7 +2983,7 @@ impl Serving {
             if record_trace {
                 serve_out!(
                     "[mtp] round={rounds} graph={} slot=0 seq={seq} length={length} \
-                     generation={} consumed={} generated={} sampled={} status={} error={} \
+                     generation={} consumed={} generated={} sampled={} status={} {} \
                      emitted={} offered={} accepted={} rejected={} copy_mask={:#x} cursor={} \
                      width={} vector={:?} published={:?} end={:?} us={} plan_us={} stage_us={} \
                      engram_us={} upload_us={} ple_us={} frame_us={} copy_us={} build_us={} \
@@ -2994,7 +2995,7 @@ impl Serving {
                     record.generated,
                     record.sampled,
                     record.status,
-                    record.error,
+                    ember_core::completion::format_record_error(record.error),
                     // `emitted` is this round's published count, the same
                     // number `tok_per_s` and the policy use. The device record's
                     // cumulative `emitted` is not a round rate (review 373

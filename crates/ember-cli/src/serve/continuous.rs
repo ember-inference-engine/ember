@@ -53,8 +53,9 @@ impl Serving {
             enqueued_at,
             wave,
             wave_checked: _,
-            permit: _,
+            permit,
         } = held.remove(position).expect("position found");
+        let mut continuation = permit.and_then(PendingPermit::into_read);
         let Some(request) = request else {
             // The selection filter requires a request; keep the lane vector
             // whole if that filter ever changes.
@@ -150,7 +151,7 @@ impl Serving {
                             enqueued_at,
                             wave,
                             wave_checked: true,
-                            permit: None,
+                            permit: continuation.take().map(PendingPermit::retry),
                         });
                         serve_err!(
                             "[  warn  ] Admission.  prepared join could not stage: {error:#}"
@@ -174,7 +175,7 @@ impl Serving {
                         enqueued_at,
                         wave,
                         wave_checked: true,
-                        permit: None,
+                        permit: continuation.take().map(PendingPermit::retry),
                     });
                 }
                 serve_err!("[  warn  ] Admission.  prepared join failed: {error:#}");
@@ -186,6 +187,7 @@ impl Serving {
                 .map(|tag| crate::continuous::LaneKey::new(tag.id, tag.lane))
                 .expect("a prepared join has a wave tag");
             self.prepared_joins.push(PreparedJoin {
+                continuation,
                 key,
                 enqueued_at,
                 wave,
@@ -203,6 +205,7 @@ impl Serving {
     /// request, releasing every reservation it still owns.
     pub(crate) fn prepared_join_into_job(&mut self, prepared: PreparedJoin) -> Job {
         let PreparedJoin {
+            continuation,
             enqueued_at,
             wave,
             request,
@@ -234,7 +237,7 @@ impl Serving {
             enqueued_at,
             wave,
             wave_checked: true,
-            permit: None,
+            permit: continuation.map(PendingPermit::retry),
         }
     }
 
@@ -649,6 +652,13 @@ impl Serving {
                 std::time::Instant,
                 Option<WaveTag>,
             )> = None;
+            let continuation = match admitted_prepared[admit_idx].as_mut() {
+                Some(prepared) => prepared.continuation.take(),
+                None => admitted_jobs[admit_idx]
+                    .as_mut()
+                    .and_then(|job| job.permit.take())
+                    .and_then(PendingPermit::into_read),
+            };
             if let Some(PreparedJoin {
                 enqueued_at,
                 wave,
@@ -671,6 +681,7 @@ impl Serving {
                                 let _ = begin_lane_stream(&mut lane);
                             }
                             pending.push(PendingAdmission {
+                                continuation,
                                 key,
                                 enqueued_at,
                                 wave,
@@ -765,6 +776,7 @@ impl Serving {
                                 .expect("slot_tracker built when has_delta")
                                 .mark_occupied(slot);
                             pending.push(PendingAdmission {
+                                continuation,
                                 key,
                                 enqueued_at,
                                 wave,
@@ -777,6 +789,7 @@ impl Serving {
                     }
                     PreparedOutcome::Refused { conn } => {
                         pending.push(PendingAdmission {
+                            continuation,
                             key,
                             enqueued_at,
                             wave,
@@ -788,6 +801,7 @@ impl Serving {
                     }
                     PreparedOutcome::Wait(stream) => {
                         pending.push(PendingAdmission {
+                            continuation,
                             key,
                             enqueued_at,
                             wave,
@@ -799,6 +813,7 @@ impl Serving {
                     }
                     PreparedOutcome::Deferred(row) => {
                         pending.push(PendingAdmission {
+                            continuation,
                             key,
                             enqueued_at,
                             wave,
@@ -843,6 +858,7 @@ impl Serving {
                 .next_free_slot()
             else {
                 pending.push(PendingAdmission {
+                    continuation,
                     key,
                     enqueued_at,
                     wave,
@@ -904,6 +920,7 @@ impl Serving {
                             .expect("slot_tracker built when has_delta")
                             .mark_occupied(slot);
                         pending.push(PendingAdmission {
+                            continuation,
                             key,
                             enqueued_at,
                             wave,
@@ -924,6 +941,7 @@ impl Serving {
                             *first_error = Some(e);
                         }
                         pending.push(PendingAdmission {
+                            continuation,
                             key,
                             enqueued_at,
                             wave,
@@ -1031,6 +1049,7 @@ impl Serving {
                                 PendingOutcome::Resident { slot }
                             };
                             pending.push(PendingAdmission {
+                                continuation,
                                 key,
                                 enqueued_at,
                                 wave,
@@ -1050,6 +1069,7 @@ impl Serving {
                                 *first_error = Some(e);
                             }
                             pending.push(PendingAdmission {
+                                continuation,
                                 key,
                                 enqueued_at,
                                 wave,
@@ -1062,6 +1082,7 @@ impl Serving {
                 }
                 AdmissionAttempt::Refused { conn } => {
                     pending.push(PendingAdmission {
+                        continuation,
                         key,
                         enqueued_at,
                         wave,
@@ -1075,6 +1096,7 @@ impl Serving {
                     // answered at the wave's deferred seam; the coordinator
                     // drops it from the membership delta.
                     pending.push(PendingAdmission {
+                        continuation,
                         key,
                         enqueued_at,
                         wave,
@@ -1085,6 +1107,7 @@ impl Serving {
                 }
                 AdmissionAttempt::Wait(row) => {
                     pending.push(PendingAdmission {
+                        continuation,
                         key,
                         enqueued_at,
                         wave,
@@ -1245,7 +1268,7 @@ impl Serving {
                             enqueued_at: entry.enqueued_at,
                             wave: entry.wave,
                             wave_checked: true,
-                            permit: None,
+                            permit: entry.continuation.map(PendingPermit::retry),
                         });
                     }
                     PendingOutcome::Resident { slot } => {
@@ -1268,7 +1291,7 @@ impl Serving {
                             enqueued_at: entry.enqueued_at,
                             wave: entry.wave,
                             wave_checked: true,
-                            permit: None,
+                            permit: entry.continuation.map(PendingPermit::retry),
                         });
                     }
                     PendingOutcome::Refused { mut conn } => {
@@ -1282,7 +1305,7 @@ impl Serving {
                             enqueued_at: entry.enqueued_at,
                             wave: entry.wave,
                             wave_checked: true,
-                            permit: None,
+                            permit: entry.continuation.map(PendingPermit::retry),
                         });
                     }
                     PendingOutcome::Wait(stream) => retries.push(Job {
@@ -1291,9 +1314,12 @@ impl Serving {
                         enqueued_at: entry.enqueued_at,
                         wave: entry.wave,
                         wave_checked: true,
-                        permit: None,
+                        permit: entry.continuation.map(PendingPermit::retry),
                     }),
-                    PendingOutcome::Deferred(row) => deferred.push(row),
+                    PendingOutcome::Deferred(row) => {
+                        deferred.reads.extend(entry.continuation);
+                        deferred.push(row);
+                    }
                 }
             } else {
                 // Every rank refused this lane; each rank sends what it
@@ -1303,7 +1329,10 @@ impl Serving {
                 // error frame, never an empty successful stream.
                 match entry.outcome {
                     PendingOutcome::Refused { mut conn } => conn.release_deferred(),
-                    PendingOutcome::Deferred(row) => deferred.push(row),
+                    PendingOutcome::Deferred(row) => {
+                        deferred.reads.extend(entry.continuation);
+                        deferred.push(row);
+                    }
                     PendingOutcome::Lane(mut lane) => {
                         // The lane failed locally after admission (stage or
                         // prefill), so its typed failure is the refusal.

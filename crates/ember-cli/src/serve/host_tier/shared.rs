@@ -33,6 +33,7 @@
 //!   local [`PrefixBoot`] key + [`BlockChain`] domain digest.
 
 use super::*;
+use crate::serve::session_reclaim::SessionKey;
 use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -452,6 +453,7 @@ pub(crate) struct SharedHostTierStats {
 
 /// Immutable rank-neutral metadata + zero-copy [`Arc<HostImage>`] shared across
 /// DP-EP ranks in the same world.
+#[derive(Clone)]
 pub(super) struct SharedHostEntry {
     pub(super) shared_id: u64,
     pub(super) origin: [u8; 32],
@@ -474,6 +476,7 @@ pub(super) struct SharedHostEntry {
     pub(super) had_child: bool,
     pub(super) shared_or_forked: bool,
     pub(super) reused: bool,
+    pub(super) session: Option<SessionKey>,
 }
 
 impl SharedHostEntry {
@@ -513,6 +516,7 @@ impl SharedHostEntry {
             had_child,
             shared_or_forked,
             reused,
+            session: record.session.clone(),
         }
     }
 
@@ -1134,13 +1138,27 @@ impl SharedHostTier {
                 let slot = cell.slot.as_mut().expect("indexed slab slot must exist");
                 let upgrade_to_full = slot.entry.pages_kind != RecordPages::Full
                     && record.pages_kind == RecordPages::Full;
+                // A later park that republishes the same key with a different
+                // explicit session must refresh the shared entry so a peer
+                // restore re-attaches the current owner, not a stale session.
+                let refresh_session = !upgrade_to_full
+                    && record.session.is_some()
+                    && slot.entry.session.as_ref() != record.session.as_ref();
                 let added_owner = slot.owners.insert(owner_id);
-                let old_shared_id = if upgrade_to_full {
+                let old_shared_id = if upgrade_to_full || refresh_session {
                     let old_id = slot.entry.shared_id;
                     inner.next_shared_id = inner.next_shared_id.saturating_add(1);
                     let shared_id = inner.next_shared_id;
-                    slot.entry =
-                        Arc::new(SharedHostEntry::from_record(shared_id, record, backing_key));
+                    if upgrade_to_full {
+                        slot.entry =
+                            Arc::new(SharedHostEntry::from_record(shared_id, record, backing_key));
+                    } else {
+                        // A Delta owner can republish after a peer upgraded
+                        // the image to Full. Keep prior peer snapshots intact.
+                        let entry = Arc::make_mut(&mut slot.entry);
+                        entry.shared_id = shared_id;
+                        entry.session.clone_from(&record.session);
+                    }
                     Some(old_id)
                 } else {
                     None
@@ -1580,6 +1598,7 @@ pub(super) fn shared_tier_for_world(
 mod shared_tests {
     use super::*;
     use crate::prefix_cache::{PackageIdentity, PrefixIdentity, RenderIdentity, StateArm};
+    use crate::serve::session_reclaim::SessionKey;
 
     fn make_bench_bk(seed: u8) -> BackingStoreKey {
         BackingStoreKey::for_checkpoint(
@@ -1608,7 +1627,7 @@ mod shared_tests {
     ) -> HostRecord {
         let meta = CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens: vec![1, 2, 3, (id & 0xFFFF) as u32],
+                tokens: vec![1, 2, 3, (id & 0xFFFF) as u32].into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -1644,7 +1663,105 @@ mod shared_tests {
             pages_kind,
             backing_key: Some(bk),
             peer_sourced: false,
+            session: None,
         }
+    }
+
+    #[test]
+    fn republish_refreshes_shared_session_identity_for_peer_restores() {
+        let shared = SharedHostTier::new();
+        let bk = make_bench_bk(0x44);
+        let origin = make_bench_origin(1);
+        let img = Arc::new(
+            HostImage::test_payload(vec![0x5A; 64 + 32], vec![64], 16, 32)
+                .expect("test host image"),
+        );
+        let mut rec = make_bench_record(1, bk, origin, RecordPages::Full, &img);
+        let session_a: SessionKey = (None, Arc::<str>::from("session-a"));
+        let session_b: SessionKey = (None, Arc::<str>::from("session-b"));
+        rec.session = Some(session_a);
+        shared.publish(1, &rec);
+        rec.session = Some(session_b.clone());
+        shared.publish(1, &rec);
+        let PeerSyncDelta::Full { entries, .. } = shared.snapshot_peers_since(99, 0) else {
+            panic!("expected full snapshot");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].session.as_ref(),
+            Some(&session_b),
+            "republishing the key refreshes the shared session identity"
+        );
+        let generation = shared.generation();
+        shared.publish(1, &rec);
+        assert_eq!(
+            shared.generation(),
+            generation,
+            "an unchanged republish does not churn the shared entry"
+        );
+    }
+
+    #[test]
+    fn refresh_session_never_downgrades_a_published_full_image_to_delta() {
+        let shared = SharedHostTier::new();
+        let bk = make_bench_bk(0x45);
+        let origin = make_bench_origin(2);
+        let img = Arc::new(
+            HostImage::test_payload(vec![0x5B; 64 + 32], vec![64], 16, 32)
+                .expect("test host image"),
+        );
+        let session_a: SessionKey = (None, Arc::<str>::from("session-a"));
+        let session_b: SessionKey = (None, Arc::<str>::from("session-b"));
+        let mut delta = make_bench_record(
+            1,
+            bk,
+            origin,
+            RecordPages::Delta {
+                base_span: 16,
+                base_pages: 1,
+                base_origin: make_bench_origin(99),
+            },
+            &img,
+        );
+        delta.session = Some(session_a.clone());
+        shared.publish(1, &delta);
+        let all = Arc::new(HostImage::test_payload(vec![2; 128 + 32], vec![64], 16, 32).unwrap());
+        let mut full = make_bench_record(1, bk, origin, RecordPages::Full, &all);
+        full.session = Some(session_b);
+        shared.publish(2, &full);
+        let PeerSyncDelta::Full {
+            generation,
+            entries: prior,
+        } = shared.snapshot_peers_since(99, 0)
+        else {
+            panic!("expected initial snapshot");
+        };
+        // Rank 1's different-session Delta MRU touch republishes the key.
+        shared.publish(1, &delta);
+        assert!(shared.contains_peer(99, bk, origin, true));
+        let PeerSyncDelta::Incremental { ops, .. } = shared.snapshot_peers_since(99, generation)
+        else {
+            panic!("expected refresh delta");
+        };
+        let [PeerDeltaOp::Remove(old), PeerDeltaOp::Upsert(new)] = ops.as_slice() else {
+            panic!("expected peer identity replacement");
+        };
+        assert_eq!(*old, prior[0].shared_id);
+        assert_ne!(*old, new.shared_id);
+        assert_eq!(prior[0].session, full.session);
+        assert_eq!(new.session, delta.session);
+        assert!(Arc::ptr_eq(&new.image, &all));
+        assert!(Arc::ptr_eq(&new.tokens, &prior[0].tokens));
+        let PeerSyncDelta::Full { entries, .. } = shared.snapshot_peers_since(99, 0) else {
+            panic!("expected full snapshot");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].pages_kind,
+            RecordPages::Full,
+            "a Delta refresh must not downgrade a shared Full image"
+        );
+        assert_eq!(entries[0].session.as_ref(), Some(&session_a));
     }
 
     #[test]

@@ -4284,6 +4284,34 @@ mod tests {
                 "TBO package (max_local=1023) must pair coexec_prefill2048 with single-strip <=1023 SplitVerify, got {action:?}"
             );
         }
+
+        // The signed sampling tail is also single-strip even though the
+        // corresponding native terminal crosses the TBO threshold.
+        coexec_tbo_reports[0].prefill_candidates[0] = DpEpPrefillCandidate {
+            graph: "terminal_prefill1024".into(),
+            tokens: 900,
+            capacity: 1024,
+            native: true,
+            complete: true,
+        };
+        coexec_tbo_reports[0].coexec_prefill_candidates[0] = DpEpPrefillCandidate {
+            graph: "coexec_terminal_prefill1024".into(),
+            tokens: 900,
+            capacity: 1024,
+            native: true,
+            complete: true,
+        };
+        let terminal = crate::rank_group::decide_dp_ep_step(&coexec_tbo_reports);
+        assert_eq!(terminal.kind, DpEpStepKind::HeteroSplit);
+        assert_eq!(
+            terminal.per_rank_actions[0],
+            DpEpRankAction::Prefill("coexec_terminal_prefill1024".into())
+        );
+        assert_eq!(terminal.local_live_tokens[0], 900);
+        assert_eq!(
+            terminal.per_rank_actions[1..],
+            coexec_decision.per_rank_actions[1..]
+        );
     }
 
     #[test]

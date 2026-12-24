@@ -345,8 +345,14 @@ fn divergence(
             });
         }
         let drafts = &ids[k..(k + 4).min(ids.len())];
-        let lane_rows =
-            verifier_window(vocab, tokenizer, &lane.parser, &lane.undecoded, eos, drafts);
+        let lane_rows = verifier_window(
+            vocab,
+            tokenizer,
+            &lane.dsml().parser,
+            &lane.dsml().undecoded,
+            eos,
+            drafts,
+        );
         let projection_rows =
             verifier_window(vocab, tokenizer, &projection.parser, &[], eos, drafts);
         if lane_rows == projection_rows {
@@ -389,7 +395,7 @@ fn a_call_opened_before_the_think_close_is_masked_from_its_opener() {
     lane.catch_up(&vocab, &tokenizer, (4, 9), &ids)
         .expect("the lane follows its stream");
     assert!(
-        lane.parser.dsml_frame_open(),
+        lane.dsml().parser.dsml_frame_open(),
         "the projection publishes this call before any close exists"
     );
     let drafts = tokenizer.encode("mand").expect("the name tail encodes");
@@ -410,8 +416,8 @@ fn a_call_opened_before_the_think_close_is_masked_from_its_opener() {
     let mut rows = vec![0; words * (window.len() + 1)];
     let described = vocab
         .prepare_draft_masks(
-            &lane.parser,
-            &lane.undecoded,
+            &lane.dsml().parser,
+            &lane.dsml().undecoded,
             &[eos],
             &window,
             &mut rows,
@@ -431,8 +437,8 @@ fn a_call_opened_before_the_think_close_is_masked_from_its_opener() {
     let mut rows = vec![0; words * (other_key.len() + 1)];
     vocab
         .prepare_draft_masks(
-            &lane.parser,
-            &lane.undecoded,
+            &lane.dsml().parser,
+            &lane.dsml().undecoded,
             &[eos],
             &other_key,
             &mut rows,
@@ -463,7 +469,7 @@ fn a_literal_call_inside_an_argument_is_value_text_after_a_think_close() {
     lane.catch_up(&vocab, &tokenizer, (4, 9), &ids)
         .expect("the lane follows its stream");
     assert!(
-        lane.parser.dsml_frame_open(),
+        lane.dsml().parser.dsml_frame_open(),
         "the close lands in the first call's value, so the projection is still in that call"
     );
     let drafts = tokenizer.encode("mand").expect("the name tail encodes");
@@ -475,8 +481,8 @@ fn a_literal_call_inside_an_argument_is_value_text_after_a_think_close() {
     let rows = verifier_window(
         &vocab,
         &tokenizer,
-        &lane.parser,
-        &lane.undecoded,
+        &lane.dsml().parser,
+        &lane.dsml().undecoded,
         eos,
         &drafts,
     );
@@ -533,14 +539,14 @@ fn a_lane_that_left_reasoning_at_its_close_does_not_take_the_tool_first_close_ru
     let rows = verifier_window(
         &vocab,
         &tokenizer,
-        &lane.parser,
-        &lane.undecoded,
+        &lane.dsml().parser,
+        &lane.dsml().undecoded,
         eos,
         &drafts,
     );
     let words = tokenizer.id_bound().div_ceil(32);
     assert!(
-        lane.parser.dsml_frame_open(),
+        lane.dsml().parser.dsml_frame_open(),
         "the projection is inside the call: the literal close after the real one is value text"
     );
     assert!(
@@ -729,8 +735,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
             &tokenizer.encode("Thinking step").unwrap(),
         )
         .unwrap();
-    assert!(pre_clean.preamble.as_ref().is_some_and(|p| !p.lt));
-    assert!(pre_clean.undecoded.is_empty());
+    assert!(pre_clean.dsml().preamble.as_ref().is_some_and(|p| !p.lt));
+    assert!(pre_clean.dsml().undecoded.is_empty());
 
     // 2. Prompt-opened reasoning holding trailing `<` (`preamble = Some(lt = true)`).
     let (mut pre_lt, _) = thinking_lane(&tokenizer);
@@ -742,7 +748,7 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
             &tokenizer.encode("Thinking step <").unwrap(),
         )
         .unwrap();
-    assert!(pre_lt.preamble.as_ref().is_some_and(|p| p.lt));
+    assert!(pre_lt.dsml().preamble.as_ref().is_some_and(|p| p.lt));
 
     // 3. Prompt-opened reasoning with non-empty incomplete UTF-8 tail (`undecoded`).
     let (mut pre_undecoded, _) = thinking_lane(&tokenizer);
@@ -752,7 +758,7 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
         .catch_up(&vocab, &tokenizer, (2, 1), &partial_prefix)
         .unwrap();
     assert!(
-        !pre_undecoded.undecoded.is_empty(),
+        !pre_undecoded.dsml().undecoded.is_empty(),
         "expected incomplete UTF-8 byte token to populate undecoded tail"
     );
 
@@ -766,8 +772,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
             &tokenizer.encode("Still reasoning").unwrap(),
         )
         .unwrap();
-    reasoning_no_preamble.preamble = None;
-    assert!(reasoning_no_preamble.parser.in_reasoning());
+    reasoning_no_preamble.dsml_mut().preamble = None;
+    assert!(reasoning_no_preamble.dsml().parser.in_reasoning());
 
     // 5. Plain text after `</think>` (not in reasoning, no open frame).
     let (mut prose_lane, _) = thinking_lane(&tokenizer);
@@ -779,8 +785,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
             &tokenizer.encode("Plan.</think>\nHello").unwrap(),
         )
         .unwrap();
-    assert!(!prose_lane.parser.in_reasoning());
-    assert!(!prose_lane.parser.dsml_frame_open());
+    assert!(!prose_lane.dsml().parser.in_reasoning());
+    assert!(!prose_lane.dsml().parser.dsml_frame_open());
 
     // 6. Inside an open DSML frame (never unconditionally unconstrained).
     let (mut open_lane, _) = thinking_lane(&tokenizer);
@@ -794,7 +800,7 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
                 .unwrap(),
         )
         .unwrap();
-    assert!(open_lane.parser.dsml_frame_open());
+    assert!(open_lane.dsml().parser.dsml_frame_open());
 
     let draft_patterns: [[u32; 7]; 8] = [
         [tok_prose; 7],
@@ -863,8 +869,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
             for pattern in &draft_patterns {
                 let drafts = &pattern[..limit - 1];
                 let classified = vocab.classify_draft_masks(
-                    &lane.parser,
-                    &lane.undecoded,
+                    &lane.dsml().parser,
+                    &lane.dsml().undecoded,
                     &lane.stop_ids,
                     drafts,
                 );
@@ -877,8 +883,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
                 scratch.fill(0);
                 let prepared = vocab
                     .prepare_draft_masks(
-                        &lane.parser,
-                        &lane.undecoded,
+                        &lane.dsml().parser,
+                        &lane.dsml().undecoded,
                         &lane.stop_ids,
                         drafts,
                         &mut scratch,
@@ -911,8 +917,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
     let boundary_drafts = [tok_think_end, tok_lt, tok_dsml, tok_calls];
     let boundary_res = vocab
         .prepare_draft_masks(
-            &reasoning_no_preamble.parser,
-            &reasoning_no_preamble.undecoded,
+            &reasoning_no_preamble.dsml().parser,
+            &reasoning_no_preamble.dsml().undecoded,
             &reasoning_no_preamble.stop_ids,
             &boundary_drafts,
             &mut buf,
@@ -929,8 +935,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
     let mut prose_buf = vec![0u32; 4 * words];
     let prose_res = vocab
         .prepare_draft_masks(
-            &prose_lane.parser,
-            &prose_lane.undecoded,
+            &prose_lane.dsml().parser,
+            &prose_lane.dsml().undecoded,
             &prose_lane.stop_ids,
             &[tok_lt, tok_dsml, tok_calls],
             &mut prose_buf,
@@ -947,8 +953,8 @@ fn is_unconditionally_unconstrained_matches_engine_prepare_draft_masks_different
     let mut open_buf = vec![0u32; words];
     let open_res = vocab
         .prepare_draft_masks(
-            &open_lane.parser,
-            &open_lane.undecoded,
+            &open_lane.dsml().parser,
+            &open_lane.dsml().undecoded,
             &open_lane.stop_ids,
             &[],
             &mut open_buf,
@@ -1028,7 +1034,7 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
         .catch_up(&vocab, &tokenizer, (2, 1), &partial_ids)
         .unwrap();
     let mut reasoning_no_preamble = make_lane(true, "Still reasoning", 3);
-    reasoning_no_preamble.preamble = None;
+    reasoning_no_preamble.dsml_mut().preamble = None;
     let start_lane = make_lane(false, "", 4);
     let after_think_lane = make_lane(true, "Plan.</think>", 5);
     let prose_clean = make_lane(true, "Plan.</think>\nHello world", 6);
@@ -1067,8 +1073,8 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
         let mut rows = vec![0u32; (combined.len() + 1) * words];
         vocab
             .write_draft_masks(
-                &lane.parser,
-                &lane.undecoded,
+                &lane.dsml().parser,
+                &lane.dsml().undecoded,
                 &lane.stop_ids,
                 &combined,
                 &mut rows,
@@ -1085,7 +1091,7 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
         for &tok in &combined {
             trial.advance(&vocab, &tokenizer, tok).unwrap();
             assert!(
-                !trial.parser.dsml_frame_open(),
+                !trial.dsml().parser.dsml_frame_open(),
                 "{name}: plain draft/SA token {tok} opened a DSML frame"
             );
         }
@@ -1119,8 +1125,8 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
             let mut trunc_rows = vec![0u32; (trunc.len() + 1) * words];
             vocab
                 .write_draft_masks(
-                    &lane.parser,
-                    &lane.undecoded,
+                    &lane.dsml().parser,
+                    &lane.dsml().undecoded,
                     &lane.stop_ids,
                     &trunc,
                     &mut trunc_rows,
@@ -1220,8 +1226,8 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
     let mut val_oracle_rows = vec![0u32; 16 * words];
     vocab
         .write_draft_masks(
-            &open_value.parser,
-            &open_value.undecoded,
+            &open_value.dsml().parser,
+            &open_value.dsml().undecoded,
             &open_value.stop_ids,
             &val_comb,
             &mut val_oracle_rows,
@@ -1248,8 +1254,8 @@ fn concrete_draft_sa_extension_differential_matches_full_16_position_dsml_masks(
     let mut open_calls_rows = vec![0u32; (open_calls_comb.len() + 1) * words];
     vocab
         .write_draft_masks(
-            &open_calls.parser,
-            &open_calls.undecoded,
+            &open_calls.dsml().parser,
+            &open_calls.dsml().undecoded,
             &open_calls.stop_ids,
             &open_calls_comb,
             &mut open_calls_rows,

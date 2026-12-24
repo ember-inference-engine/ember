@@ -266,16 +266,6 @@ const HOST_PIN_IDLE_GRACE: Duration = Duration::from_secs(5);
 /// pinning.
 const HOST_PIN_POST_SELFTEST_GRACE: Duration = Duration::from_secs(5);
 
-/// Local lane count (active + deferred joins on one rank) above which deferred
-/// host-row pinning enters [`HostPinPressure::Paced`] once distinct resident
-/// snapshot rows cross a quarter of total hot + device-overflow capacity
-/// (`device_used * 4 >= device_capacity`). Keeping Turn-1 wide bursts under
-/// 25% device fill (e.g. ~225 / 1,274 rows on 4×225 aider) in `Idle` prevents
-/// `4 × 11.61 GiB` background `MADV_COLLAPSE` + `cuMemHostRegister_v2` calls
-/// from colliding with active Turn-1 prefill/decode waves while still leaving
-/// `75%` (~955 rows/rank) of device snapshot headroom ahead of host overflow.
-const HOST_PIN_PACED_LOCAL_LANES: usize = 16;
-
 /// Inter-slab breathing cooldown enforced between single-rank serialized slabs
 /// when [`HostPinPressure::Paced`] runs concurrently with active serving waves,
 /// yielding `mmap_lock` and CUDA driver registration locks back to live waves.
@@ -283,28 +273,9 @@ const HOST_PIN_PACED_COOLDOWN: Duration = Duration::from_millis(25);
 
 const HOST_PIN_GATE_POLL: Duration = Duration::from_millis(50);
 
-/// Three-tier urgency state for deferred background host-overflow pinning.
-///
-/// Escalates monotonically (`Idle < Paced < Critical`) as device snapshot
-/// occupancy grows:
-/// - [`Self::Idle`]: `< 25%` device fill (or `< 50%` at `<= 16` local lanes).
-///   Strictly paused while any rank is actively serving (`active_ranks > 0`) or
-///   within [`HOST_PIN_IDLE_GRACE`]; single-slab serialized when idle.
-/// - [`Self::Paced`]: `25%..75%` under wide concurrency (`> 16` local lanes) or
-///   `50%..75%` under any concurrency. Makes forward progress while serving is
-///   active, but keeps world-wide single-slab serialization (`slab_in_flight`)
-///   and [`HOST_PIN_PACED_COOLDOWN`] between slabs to prevent a 4-rank
-///   `MADV_COLLAPSE` / `cuMemHostRegister_v2` stampede on top of live waves.
-/// - [`Self::Critical`]: `>= 75%` device fill, zero device capacity, or after
-///   an exact overflow eviction. Bypasses single-slab serialization and cooldown
-///   so host overflow lands at full throughput before device rows exhaust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-enum HostPinPressure {
-    Idle = 0,
-    Paced = 1,
-    Critical = 2,
-}
+use sync_cache::{
+    demotion_host_pin_pressure, host_pin_pressure, HostPinPressure, HOST_PIN_PACED_LOCAL_LANES,
+};
 
 struct HostPinPaceState {
     active_ranks: usize,
@@ -565,27 +536,17 @@ fn enter_host_pin_serve_pause() -> HostPinServeGuard {
 }
 
 fn raise_host_pin_pressure(level: HostPinPressure) {
+    #[cfg(test)]
+    if sync_cache::intercept_host_pin_pressure_for_test(level as u8) {
+        return;
+    }
     if level != HostPinPressure::Idle {
         global_host_pin_pace_gate().raise_pressure(level);
     }
 }
 
-fn host_pin_pressure(
-    local_lanes: usize,
-    device_used: usize,
-    device_capacity: usize,
-) -> HostPinPressure {
-    if device_capacity == 0 || device_used.saturating_mul(4) >= device_capacity.saturating_mul(3) {
-        HostPinPressure::Critical
-    } else if device_used.saturating_mul(2) >= device_capacity
-        || (local_lanes > HOST_PIN_PACED_LOCAL_LANES
-            && device_used.saturating_mul(4) >= device_capacity)
-    {
-        HostPinPressure::Paced
-    } else {
-        HostPinPressure::Idle
-    }
-}
+#[cfg(test)]
+pub(crate) use sync_cache::{demotion_host_pin_pressure_for_test, record_host_pin_pressures};
 
 fn wait_warm_and_self_test(
     warm_ended: impl FnOnce(Duration) -> bool,
@@ -2515,13 +2476,14 @@ impl Serving {
         options: crate::serve::cache::InteriorReclaimOptions,
         cause: &'static str,
     ) -> Option<i64> {
+        let protected = self.snapshot_anchor_rows();
         let mut released = Vec::new();
         let freed = crate::serve::cache::reclaim_interior_row_with(
             &mut self.cached,
             lo,
             hi,
             &self.reserved_snapshots,
-            &mut usable,
+            &mut |slot| !protected.contains(slot) && usable(slot),
             options,
             &mut released,
         )?;
@@ -2629,6 +2591,7 @@ impl Serving {
         let ovf_words = rows.div_ceil(64);
         let hot_words = hot_span.div_ceil(64);
 
+        let protected = self.snapshot_anchor_rows();
         let (free_idx, has_unhit_interior, has_duplicate_ovf, victim) = {
             let cached = &self.cached;
             let reserved = &self.reserved_snapshots;
@@ -2636,6 +2599,7 @@ impl Serving {
             let tier_rows = tier.rows;
             let tier_device_rows = tier.device_rows;
             tier.scan_scratch.prepare_reply(ovf_words);
+            protected.exclude(&mut tier.scan_scratch.parents, first, rows_u64);
 
             // The prospective parent already backs the new child's pages. If
             // it was demoted while this lane decoded, it must not fund its own
@@ -3009,6 +2973,8 @@ impl Serving {
         if self.overflow.is_none() || !self.has_snapshot_ring() || ring_lo > ring_hi {
             return None;
         }
+        let protected = self.snapshot_anchor_rows();
+        let mut usable = |slot| !protected.contains(slot) && usable(slot);
         let hot_lo = self.slot_lo;
         let hot_hi = self.slot_hi;
         let hot_span = hot_hi
@@ -3151,17 +3117,19 @@ impl Serving {
                 }
 
                 let (hot_idx, _, row) = hot_victim?;
-                let (hot_is_parent, dev_used, deferred_pending) = {
+                let (hot_is_parent, demotion_pressure) = {
                     let tier = self.overflow.as_ref()?;
-                    (
-                        bit_contains(&tier.sync_cache.hot_parents, (row - hot_lo) as usize),
-                        count_first_including_reserved(
+                    let pressure = tier.deferred.is_some().then(|| {
+                        demotion_host_pin_pressure(
                             &tier.sync_cache.ovf_occupied,
-                            device_rows,
+                            ovf_rows,
                             ovf_first,
                             &self.reserved_snapshots,
-                        ),
-                        tier.deferred.is_some(),
+                        )
+                    });
+                    (
+                        bit_contains(&tier.sync_cache.hot_parents, (row - hot_lo) as usize),
+                        pressure,
                     )
                 };
                 let (hot_is_unhit_private_parent, hot_is_unhit_cold_root) = {
@@ -3175,12 +3143,8 @@ impl Serving {
                         && !entry.link.is_some_and(|l| l.had_child);
                     (private_parent, cold_root)
                 };
-                if deferred_pending {
-                    raise_host_pin_pressure(host_pin_pressure(
-                        0,
-                        dev_used.saturating_add(1),
-                        device_rows,
-                    ));
+                if let Some(pressure) = demotion_pressure {
+                    raise_host_pin_pressure(pressure);
                 }
                 let steer_host = has_host_rows
                     && (hot_is_unhit_private_parent
@@ -3271,13 +3235,14 @@ impl Serving {
         let ovf_words = ovf_rows.div_ceil(64);
         let hot_words = hot_span.div_ceil(64);
 
-        let (first_free, dev_used, ovf_has_interior, ovf_has_unhit_interior, victim) = {
+        let (first_free, demotion_pressure, ovf_has_interior, ovf_has_unhit_interior, victim) = {
             let cached = &self.cached;
             let reserved = &self.reserved_snapshots;
             let tier = self.overflow.as_mut()?;
             let tier_rows = tier.rows;
             let tier_device_rows = tier.device_rows;
             tier.scan_scratch.prepare_demote(ovf_words);
+            protected.exclude(&mut tier.scan_scratch.parents, ovf_first, ovf_rows_u64);
             // Always rebuild `sync_cache` in place during this full-tier pass
             // (zero extra scratch vector whether `synced` was false or overflow
             // was full and needed eviction/merge scanning).
@@ -3473,12 +3438,14 @@ impl Serving {
                 ovf_first,
                 reserved,
             );
-            let dev_used = count_first_including_reserved(
-                &tier.sync_cache.ovf_occupied,
-                device_rows,
-                ovf_first,
-                reserved,
-            );
+            let demotion_pressure = tier.deferred.is_some().then(|| {
+                demotion_host_pin_pressure(
+                    &tier.sync_cache.ovf_occupied,
+                    ovf_rows,
+                    ovf_first,
+                    reserved,
+                )
+            });
             let ovf_has_interior = words_intersect(
                 &tier.scan_scratch.exact_parents,
                 &tier.scan_scratch.mergeable_exact,
@@ -3507,7 +3474,7 @@ impl Serving {
             };
             (
                 first_free,
-                dev_used,
+                demotion_pressure,
                 ovf_has_interior,
                 ovf_has_unhit_interior,
                 victim,
@@ -3558,20 +3525,13 @@ impl Serving {
             (private_parent, cold_root)
         };
 
-        // Once device overflow crosses the 50% / 75% watermarks during hot-ring
+        // Once total live overflow capacity (device + any already-pinned
+        // boot-seed host rows) crosses the 50% / 75% watermarks during hot-ring
         // demotion, step pending deferred host-row pinning up to Paced or
-        // Critical while remaining device overflow rows absorb traffic, keeping
-        // low-occupancy waves completely paused.
-        if self
-            .overflow
-            .as_ref()
-            .is_some_and(|tier| tier.deferred.is_some())
-        {
-            raise_host_pin_pressure(host_pin_pressure(
-                0,
-                dev_used.saturating_add(1),
-                device_rows,
-            ));
+        // Critical while the remaining live overflow rows absorb traffic,
+        // keeping low-occupancy waves completely paused.
+        if let Some(pressure) = demotion_pressure {
+            raise_host_pin_pressure(pressure);
         }
 
         let (slot, evicted, removed_idx) = if let Some(first_free) = first_free {
@@ -3868,10 +3828,12 @@ impl Serving {
         let slot = resume.prefix_slot;
         let destination = resume.snapshot_slot;
         // The copy writes `pool_base + destination × row_bytes`: only a
-        // package row is a legal target. An admission without one (no
-        // snapshot row granted) or one that named a virtual row runs the
-        // full prefill instead of writing outside the mapped pool.
-        if destination < 0 || self.overflow_virtual(destination) {
+        // positive package snapshot/scratch row is a legal target. An
+        // admission without one (`destination <= 0`: row `0` = no snapshot row
+        // granted / live lane 0 working row, or a negative sentinel) or one
+        // that named a virtual row runs the full prefill instead of clobbering
+        // live row `0` or writing outside the mapped pool.
+        if destination <= 0 || self.overflow_virtual(destination) {
             resume.prefix_len = 0;
             return;
         }
@@ -4087,6 +4049,7 @@ impl Serving {
         // demotion/promotion and retirement polling stay active even when
         // snapshot overflow is disabled.
         self.step_vmm_tier_maintenance();
+        self.maintain_host_tier_headroom();
         self.adopt_deferred_host_rows_overflow_only();
     }
 

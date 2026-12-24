@@ -899,6 +899,7 @@ impl Serving {
                     aheads,
                     held_scratch,
                     ev,
+                    false,
                     synth_headers,
                 );
                 return;
@@ -1157,14 +1158,21 @@ impl Serving {
         }
 
         let m = prepared.len();
+        let Some(frame_overwritten) = burst_frame_overwrites(
+            prepared
+                .iter()
+                .map(|item| (item.frame_idx, true, item.header_span.is_some())),
+        ) else {
+            self.finish_prepared_replies_serially(
+                target.as_mut_slice(),
+                prepared,
+                &graph,
+                exec,
+                shared_scratch.take(),
+            );
+            return;
+        };
         let arena_ready = (|| -> Result<bool> {
-            if burst_has_unprotected_frame_collision(
-                prepared
-                    .iter()
-                    .map(|item| (item.frame_idx, true, item.header_span.is_some())),
-            ) {
-                return Ok(false);
-            }
             let burst = self.wave_ahead.reply_burst_mut();
             if !burst.begin_upload_with_uniform(
                 non_uniform_bytes,
@@ -1252,6 +1260,7 @@ impl Serving {
         self.wave_ahead.reply_burst_mut().mark_unsynced();
         let mut aheads: Vec<Option<Ahead>> = (0..m).map(|_| None).collect();
         let mut enqueued_any = false;
+        let mut invalidated_any_spans = false;
         let mut tickets_armed = 0usize;
         let first_record = prepared.first().map(|item| (item.frame_idx, item.slot));
 
@@ -1266,6 +1275,7 @@ impl Serving {
                         .copy_htod_batch_async(self.stream, src, copies)
                         .with_context(|| format!("reply snapshot burst staging for {graph}"))?;
                     self.wave_resident.invalidate_spans(copies);
+                    invalidated_any_spans = true;
                 }
                 enqueued_any = true;
                 let ticket = self.launch_with_engram(exec, &graph, item.sequence, 0, 0)?;
@@ -1335,12 +1345,16 @@ impl Serving {
                 .ensure_reply_snapshot_event()
                 .and_then(|ev| self.s.cuda.event_record(ev, self.stream).map(|()| ev));
             if let Ok(ev) = recorded {
-                // Device memory now has the async burst's queued H2D/local
-                // writes while `WaveResident::committed` still holds pre-burst
-                // bytes. Drop the uncommitted shadow and let
-                // `install_pending_async_reply_burst` invalidate
-                // `self.wave_resident` before returning asynchronously so later
-                // slot reuse never diffs against stale committed bytes.
+                // Phase 2 already ran surgical `WaveResident::invalidate_spans(copies)`
+                // for every H2D write queued onto `self.stream` (clearing overlapping
+                // `committed`, `uniform_caches`, `live_state_cache`, and `admission`
+                // entries while preserving all untouched live lanes' resident tables
+                // and `AdmissionResident`). If all lanes elided every H2D copy, still
+                // run `invalidate_spans(&[])` to clear `pending_local`, bump epochs,
+                // and preserve the `in_flight` fail-closed guard.
+                if !invalidated_any_spans {
+                    self.wave_resident.invalidate_spans(&[]);
+                }
                 drop(local_shadow);
                 let async_lanes = target.extract_async_lanes(&mut prepared);
                 let held_scratch = shared_scratch.take();
@@ -1352,6 +1366,7 @@ impl Serving {
                     aheads,
                     held_scratch,
                     ev,
+                    true,
                     #[cfg(test)]
                     empty_synth,
                 );
@@ -1410,12 +1425,6 @@ impl Serving {
 
         // Phase 4: Validate every lane's `CompletionHeader` and commit its
         // reply leaf into `self.cached` in exact lane order.
-        let frame_overwritten: Vec<bool> = (0..prepared.len())
-            .map(|j| {
-                let f = prepared[j].frame_idx;
-                prepared[j + 1..].iter().any(|later| later.frame_idx == f)
-            })
-            .collect();
         for (j, item) in prepared.into_iter().enumerate() {
             let mut slot_buf = self.wave_ahead.reply_burst_mut().header_slots[j].take();
             let had_ahead = aheads[j].is_some();
@@ -1550,8 +1559,11 @@ impl Serving {
         self.reserved_snapshots.remove(&item.row);
         if let Err(reason) = stored {
             self.reply_skip(lane.slot, reason);
-        } else if verified {
-            self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+        } else {
+            self.note_session_slot(lane.session.as_deref(), lane.cache_salt, item.row);
+            if verified {
+                self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+            }
         }
     }
 
@@ -1622,8 +1634,11 @@ impl Serving {
             self.reserved_snapshots.remove(&item.row);
             if let Err(reason) = stored {
                 self.reply_skip(lane.slot, reason);
-            } else if verified {
-                self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+            } else {
+                self.note_session_slot(lane.session.as_deref(), lane.cache_salt, item.row);
+                if verified {
+                    self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+                }
             }
         }
         if let Some(scratch) = shared_scratch.take() {
@@ -1941,8 +1956,11 @@ impl Serving {
         self.reserved_snapshots.remove(&item.row);
         if let Err(reason) = stored {
             self.reply_skip(lane.slot, reason);
-        } else if verified {
-            self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+        } else {
+            self.note_session_slot(lane.session.as_deref(), lane.cache_salt, item.row);
+            if verified {
+                self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+            }
         }
     }
 }

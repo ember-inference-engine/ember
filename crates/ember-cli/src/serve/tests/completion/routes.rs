@@ -304,6 +304,23 @@ fn health_ok_body_keeps_status_and_reports_the_warm() {
         reference.remove("self_test"),
         Some(serde_json::json!({"state": "off"}))
     );
+    for key in [
+        "ember_keep_alive_reused_total",
+        "ember_keep_alive_connections_closed_total",
+    ] {
+        assert!(
+            reference.remove(key).and_then(|v| v.as_u64()).is_some(),
+            "{key} must be an integer"
+        );
+    }
+    for key in [
+        "ember_prefix_guard_rejects_total",
+        "ember_anchors_active",
+        "ember_continuations_delta_tokens_saved_total",
+        "ember_quarantined_unmapped_graphs_total",
+    ] {
+        assert_eq!(reference.remove(key), Some(serde_json::json!(0)), "{key}");
+    }
     assert_eq!(
         serde_json::Value::Object(std::mem::take(reference)),
         fixture,

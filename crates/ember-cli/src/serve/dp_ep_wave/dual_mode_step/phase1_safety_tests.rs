@@ -105,7 +105,7 @@ fn make_cached_entry(slot: i64, lease: ember_core::PageLease, seq: u64) -> Cache
     let count = pages.len();
     CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens: vec![(5000 + slot) as u32; count * 16],
+            tokens: vec![(5000 + slot) as u32; count * 16].into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,

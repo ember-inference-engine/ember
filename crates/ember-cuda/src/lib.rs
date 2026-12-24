@@ -99,7 +99,7 @@ const MAX_UPLOAD_SLOTS: usize = 16;
 /// default. Unset, empty, or `0` takes no gate and keeps `_exit(0)`: the
 /// shipped driver-call and exit sequence, unchanged.
 ///
-/// Owner: `agent-ember-tp4`. Removal condition: CUPTI tolerating concurrent
+/// Owner: CUDA tracing. Removal condition: CUPTI tolerating concurrent
 /// `cuGraphInstantiate` from several rank threads — re-test by booting at
 /// `--cuda-graph-trace=node` with this switch unset and checking that every
 /// instantiation completes and `/health` is reached — and a complete trace no

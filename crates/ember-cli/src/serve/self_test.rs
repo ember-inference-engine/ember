@@ -661,6 +661,13 @@ pub(crate) fn internal_request(state: Option<&SelfTest>, headers: &str) -> bool 
     state.is_some_and(|state| state.internal_request(headers))
 }
 
+pub(crate) fn internal_request_pairs(
+    state: Option<&SelfTest>,
+    headers: &[(String, String)],
+) -> bool {
+    state.is_some_and(|state| state.internal_pairs(headers))
+}
+
 pub(crate) fn refusal(
     state: Option<&SelfTest>,
     method: &str,

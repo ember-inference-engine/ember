@@ -221,8 +221,8 @@ fn premerge_gate_2352_snapshot_ring_multiwave_slot_and_reservation_invariants() 
                 released: &mut released,
                 park_victims: &mut park_victims,
             };
-            let full_before = ring.is_full();
-            let (slot_opt, _) = ring.alloc_for(&[], &tok, 8, (step as i64) * 4);
+            let full_before = ring.is_full(None);
+            let (slot_opt, _) = ring.alloc_for(&[], &tok, 8, (step as i64) * 4, None);
             if full_before {
                 // Full ring (every row reserved, pinned, or a parent of a resident entry)
                 // may still free an interior row via merge, or return None; when it
@@ -308,7 +308,7 @@ fn premerge_gate_2352_snapshot_ring_multiwave_slot_and_reservation_invariants() 
             park_victims: &mut park_victims,
         };
         assert_eq!(
-            ring.is_full(),
+            ring.is_full(None),
             expected_full,
             "step {step}: SnapshotRing::is_full() diverged from ground truth"
         );

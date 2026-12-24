@@ -110,6 +110,7 @@ pub(super) fn world_admission_wait_drain_clear_wakes_on_clear_and_abort() {
     }
 }
 
+mod continuation_routing;
 #[rustfmt::skip]
 mod gather;
 #[rustfmt::skip]

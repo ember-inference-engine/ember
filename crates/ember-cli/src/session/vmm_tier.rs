@@ -57,6 +57,13 @@ pub(crate) const MAX_AUTO_HOST_VMM_BYTES_PER_RANK: u64 = 32 << 30;
 /// Host RAM floor preserved for OS, runtime, and cold `HostTier` above Engram
 /// and `SnapshotOverflow` before carving auto Host-NUMA VMM budgets (`32 GiB`).
 pub(crate) const AUTO_HOST_VMM_OS_HEADROOM_BYTES: u64 = 32 << 30;
+/// Bounded per-rank host ceiling of the shared suffix-SA cache
+/// (`SharedPrefixSaCache`, `2 GiB/rank`; mirrors
+/// `DEFAULT_SHARED_PREFIX_SA_MAX_BYTES` in `ember-core` and must move together
+/// with it whenever the SA cap changes, until `ember-cli` can import that
+/// constant directly). The auto sizer charges this once per rank so Host-NUMA
+/// KV is never budgeted over host RAM the bounded suffix cache can occupy.
+pub(crate) const AUTO_HOST_VMM_SHARED_SA_CACHE_BYTES_PER_RANK: u64 = 2 << 30;
 /// Numerator/denominator (`3/4` = `75%`) of post-Engram, post-overflow,
 /// post-OS-headroom host RAM allocated to live GPU-direct Host-NUMA VMM.
 ///
@@ -67,6 +74,13 @@ pub(crate) const AUTO_HOST_VMM_OS_HEADROOM_BYTES: u64 = 32 << 30;
 /// pre-parks (which self-size to half of remaining headroom).
 pub(crate) const AUTO_HOST_VMM_HEADROOM_NUM: u64 = 3;
 pub(crate) const AUTO_HOST_VMM_HEADROOM_DEN: u64 = 4;
+/// Alignment floor applied to the auto-resolved per-rank Host-NUMA VMM KV
+/// budget (`2 MiB`, the standard Hopper/Blackwell CUDA VMM physical mapping
+/// granularity). Previously the budget was floored to whole GiB, discarding up
+/// to `1 GiB - 2 MiB` per rank (`~8.8k` DSV41 latent pages/rank) even though
+/// every mapping segment is granularity-aligned and the `25% + 32 GiB` host
+/// safety cushion already bounds total allocation.
+pub(crate) const AUTO_HOST_VMM_BUDGET_ALIGN_BYTES: u64 = 2 << 20;
 /// Maximum byte size of one Host-NUMA VMM physical allocation segment (`2 GiB`).
 ///
 /// Splitting each plane's Host-NUMA tail into contiguous granularity-aligned
@@ -354,7 +368,8 @@ pub(crate) fn planned_engram_host_bytes_for_metadata(
 /// [`AUTO_HOST_VMM_HEADROOM_NUM`] / [`AUTO_HOST_VMM_HEADROOM_DEN`] (`3/4`) of
 /// the remaining headroom split evenly across `degree` ranks (leaving the other
 /// quarter plus the `32 GiB` floor for OS page cache and optional cold
-/// `HostTier`), rounded down to whole GiB and clamped to
+/// `HostTier`), floored to [`AUTO_HOST_VMM_BUDGET_ALIGN_BYTES`] (`2 MiB` CUDA
+/// VMM mapping granularity) and clamped to
 /// `[MIN_AUTO_HOST_VMM_BYTES_PER_RANK, MAX_AUTO_HOST_VMM_BYTES_PER_RANK]`.
 /// Returns `0` (fail closed to pure VRAM) when host memory is unknown or below
 /// the minimum per-rank threshold.
@@ -375,11 +390,12 @@ pub(crate) fn resolve_auto_host_vmm_budget_bytes_with(
     let world_budget = ((u128::from(net_headroom) * u128::from(AUTO_HOST_VMM_HEADROOM_NUM))
         / u128::from(AUTO_HOST_VMM_HEADROOM_DEN)) as u64;
     let per_rank = world_budget / degree.max(1) as u64;
-    let per_rank_gib_aligned = (per_rank >> 30) << 30;
-    if per_rank_gib_aligned < MIN_AUTO_HOST_VMM_BYTES_PER_RANK {
+    let per_rank_aligned =
+        (per_rank / AUTO_HOST_VMM_BUDGET_ALIGN_BYTES) * AUTO_HOST_VMM_BUDGET_ALIGN_BYTES;
+    if per_rank_aligned < MIN_AUTO_HOST_VMM_BYTES_PER_RANK {
         0
     } else {
-        per_rank_gib_aligned.min(MAX_AUTO_HOST_VMM_BYTES_PER_RANK)
+        per_rank_aligned.min(MAX_AUTO_HOST_VMM_BYTES_PER_RANK)
     }
 }
 
@@ -395,9 +411,54 @@ pub(crate) fn resolve_auto_host_vmm_budget_bytes(
     resolve_auto_host_vmm_budget_bytes_with(usable_host_bytes, engram_unwarmed_bytes, None, degree)
 }
 
-/// Process-wide [`resolve_auto_host_vmm_budget_bytes_with`] decided once by the
-/// first rank thread to map KV planes so all ranks in a multi-GPU world agree
-/// before any rank calls `cuMemCreate(HOST_NUMA)`.
+/// Bounded host-cache ceilings that share host RAM with the auto-budgeted
+/// Host-NUMA VMM KV and must be reserved before its 75% split: the per-rank
+/// shared suffix-SA cache (`2 GiB/rank`), the process-wide `PromptTokenCache`
+/// (`MAX_BYTES + RENDER_BYTES`, 3 GiB) and the process-wide
+/// `RawChatPrefixCache` (3 GiB raw LRUs + 1 GiB side-table allowance, 4 GiB).
+/// The latter two are process-wide, so they are charged once per world, not
+/// multiplied by `degree`.
+#[must_use]
+pub(crate) fn host_cache_headroom_bytes(degree: usize) -> u64 {
+    let ranks = degree.max(1) as u64;
+    AUTO_HOST_VMM_SHARED_SA_CACHE_BYTES_PER_RANK
+        .saturating_mul(ranks)
+        .saturating_add(crate::prompt_token_cache::HOST_CACHE_CEILING_BYTES as u64)
+        .saturating_add(crate::serve::raw_body_cache::HOST_CACHE_CEILING_BYTES as u64)
+}
+
+/// Auto Host-NUMA VMM budget with the bounded host-cache ceilings
+/// ([`host_cache_headroom_bytes`]) removed from `usable_host_bytes` before
+/// [`resolve_auto_host_vmm_budget_bytes_with`] applies the overflow reserve,
+/// OS headroom, 75% split and `2 MiB` granularity floor. When the caller has no
+/// exact overflow figure, the quarter-of-post-Engram fallback is computed on
+/// the *original* post-Engram memory (matching the auto-sizer log) and then
+/// passed explicitly, so cache accounting never shrinks the fallback overflow
+/// reserve. Fails closed to `0` when the caches consume all usable host memory.
+#[must_use]
+pub(crate) fn resolve_auto_host_vmm_budget_bytes_with_host_caches(
+    usable_host_bytes: Option<u64>,
+    engram_unwarmed_bytes: u64,
+    pending_overflow_host_bytes: Option<u64>,
+    degree: usize,
+) -> u64 {
+    let Some(usable) = usable_host_bytes else {
+        return 0;
+    };
+    let after_engram = usable.saturating_sub(engram_unwarmed_bytes);
+    let overflow_reserve = pending_overflow_host_bytes.unwrap_or(after_engram / 4);
+    let usable_after_caches = usable.saturating_sub(host_cache_headroom_bytes(degree));
+    resolve_auto_host_vmm_budget_bytes_with(
+        Some(usable_after_caches),
+        engram_unwarmed_bytes,
+        Some(overflow_reserve),
+        degree,
+    )
+}
+
+/// Process-wide [`resolve_auto_host_vmm_budget_bytes_with_host_caches`] decided
+/// once by the first rank thread to map KV planes so all ranks in a multi-GPU
+/// world agree before any rank calls `cuMemCreate(HOST_NUMA)`.
 pub(crate) fn boot_auto_host_vmm_budget_bytes(
     degree: usize,
     planned_engram_host_bytes: u64,
@@ -422,8 +483,13 @@ pub(crate) fn boot_auto_host_vmm_budget_bytes(
             }
             ember_core::engram::resident::CgroupHeadroom::Unknown => None,
         };
-        let per_rank =
-            resolve_auto_host_vmm_budget_bytes_with(usable, unwarmed, pending_overflow, degree);
+        let host_caches = host_cache_headroom_bytes(degree);
+        let per_rank = resolve_auto_host_vmm_budget_bytes_with_host_caches(
+            usable,
+            unwarmed,
+            pending_overflow,
+            degree,
+        );
         const GIB: f64 = (1u64 << 30) as f64;
         let avail_str = host.available.map_or_else(
             || "unknown".to_string(),
@@ -445,15 +511,18 @@ pub(crate) fn boot_auto_host_vmm_budget_bytes(
             }
         };
         let ranks = degree.max(1);
+        let world_total = per_rank.saturating_mul(ranks as u64);
         serve_out!(
-            "[    NOTE  ] Cache.  Host-NUMA VMM auto sizer: {} GiB/rank × {ranks} = {} GiB \
+            "[    NOTE  ] Cache.  Host-NUMA VMM auto sizer: {:.2} GiB/rank × {ranks} = {:.2} GiB \
              (avail {avail_str}, cgroup {cgroup_str}, engram_unwarmed {:.2} GiB \
-             [locked {:.2}/{:.2} GiB], overflow_pending {overflow_str}, os_headroom {:.0} GiB)",
-            per_rank >> 30,
-            (per_rank >> 30) * ranks as u64,
+             [locked {:.2}/{:.2} GiB], overflow_pending {overflow_str}, host_caches {:.0} GiB, \
+             os_headroom {:.0} GiB)",
+            per_rank as f64 / GIB,
+            world_total as f64 / GIB,
             unwarmed as f64 / GIB,
             engram_pub.locked_bytes as f64 / GIB,
             engram_total as f64 / GIB,
+            host_caches as f64 / GIB,
             AUTO_HOST_VMM_OS_HEADROOM_BYTES as f64 / GIB,
         );
         per_rank
@@ -917,6 +986,105 @@ pub(crate) fn plan_two_tier_vmm_extension(
     }))
 }
 
+/// Plan two-tier VRAM + Host-NUMA VMM while sizing the owning-GPU MMU
+/// page-table reserve from the Host-NUMA bytes the plan actually maps.
+///
+/// `execute_two_tier_vmm_map` maps Host-NUMA segments before VRAM segments, so
+/// their owning-GPU MMU page-table entries consume device VRAM before the hot
+/// KV segments are mapped. Reserving against the full configured
+/// [`HostVmmTierConfig::host_budget_bytes`] keeps
+/// [`crate::session::POST_GRAPH_FREE_MARGIN`] intact, but when the package's
+/// declared VA extent or `page_table_reach` caps the Host-NUMA tail below the
+/// budget it withholds VRAM that can safely back hot KV pages instead.
+///
+/// Try tighter reserves without trading away hot or total page capacity.
+/// Every accepted plan is computed with `raw_vram_kv_budget - reserve` and
+/// satisfies `reserve >= host_vmm_mmu_pt_reserve_bytes(plan.host_vmm_bytes)`,
+/// so `plan.vram_bytes + reserve <= raw_vram_kv_budget` and the post-graph
+/// margin is preserved. If the initial plan declines, keep pure VRAM. A
+/// later decline does not invalidate an earlier feasible layout.
+pub(crate) fn plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+    entries: &[PlaneEntry],
+    raw_vram_kv_budget: u64,
+    page_table_reach: u64,
+    config: HostVmmTierConfig,
+    gran: u64,
+) -> Result<Option<(TwoTierVmmPlan, u64)>> {
+    if !config.enabled() {
+        return Ok(None);
+    }
+    let plan_for = |host_budget_bytes| {
+        plan_within_host_budget(
+            entries,
+            raw_vram_kv_budget,
+            page_table_reach,
+            HostVmmTierConfig {
+                host_budget_bytes,
+                ..config
+            },
+            gran,
+        )
+    };
+    let candidate = plan_for(config.host_budget_bytes)?;
+    // Both auto sizing and explicit byte limits can leave a fractional
+    // GiB tail that pushes the MMU reserve up by a full granule.
+    let whole = (config.host_budget_bytes >> 30) << 30;
+    if whole != 0 && whole != config.host_budget_bytes {
+        if let Some(previous) = plan_for(whole)? {
+            let capacity = |p: &TwoTierVmmPlan| (p.total_pages, p.vram_pages);
+            if candidate
+                .as_ref()
+                .is_none_or(|(p, _)| capacity(&previous.0) > capacity(p))
+            {
+                return Ok(Some(previous));
+            }
+        }
+    }
+    Ok(candidate)
+}
+
+fn plan_within_host_budget(
+    entries: &[PlaneEntry],
+    raw_vram_kv_budget: u64,
+    page_table_reach: u64,
+    config: HostVmmTierConfig,
+    gran: u64,
+) -> Result<Option<(TwoTierVmmPlan, u64)>> {
+    let mut reserve = host_vmm_mmu_pt_reserve_bytes(config.host_budget_bytes, gran);
+    let mut rejected = 0;
+    let mut best: Option<(TwoTierVmmPlan, u64)> = None;
+    for _ in 0..16 {
+        let vram_kv_budget = raw_vram_kv_budget.saturating_sub(reserve);
+        let Some(plan) =
+            plan_two_tier_vmm_extension(entries, vram_kv_budget, page_table_reach, config, gran)?
+        else {
+            break;
+        };
+        let needed = host_vmm_mmu_pt_reserve_bytes(plan.host_vmm_bytes, gran);
+        if needed > reserve {
+            // A larger VRAM allowance can pin more index pages and grow
+            // spillover. Try its new requirement below the last safe bound.
+            rejected = reserve;
+            if best.as_ref().is_none_or(|(_, safe)| needed >= *safe) {
+                break;
+            }
+        } else {
+            // Plane rounding and the hot floor make capacity non-monotone.
+            if best.as_ref().is_some_and(|(old, _)| {
+                plan.total_pages < old.total_pages || plan.vram_pages < old.vram_pages
+            }) {
+                break;
+            }
+            best = Some((plan, reserve));
+            if needed == reserve || needed <= rejected {
+                break;
+            }
+        }
+        reserve = needed;
+    }
+    Ok(best)
+}
+
 /// Device mapping abstraction enabling CPU-only mock testing of two-tier VMM
 /// mapping alongside real `ember_cuda::Cuda`.
 pub(crate) trait VmmTierMapper {
@@ -1278,6 +1446,180 @@ mod tests {
     }
 
     #[test]
+    fn two_tier_mmu_pt_reserve_prefers_hot_pages_on_fractional_budget_tie() {
+        let entry = PlaneEntry {
+            name: "layer0.latent_page".to_string(),
+            va: GRAN,
+            declared: 4096 * GRAN,
+            size: 1004 * GRAN,
+            unit_bytes: GRAN,
+            maps: true,
+        };
+        for (extra, expected) in [(1, (1000, 3048, 4)), (2, (999, 3049, 5))] {
+            let config = HostVmmTierConfig {
+                host_budget_bytes: 4 * GIB + extra * GRAN,
+                auto_budget: false,
+                pin_index_planes_in_vram: false,
+                min_vram_kv_fraction_bps: 7_000,
+            };
+            let (plan, reserve) = plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+                std::slice::from_ref(&entry),
+                entry.size,
+                4096,
+                config,
+                GRAN,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                (plan.vram_pages, plan.total_pages, reserve / GRAN),
+                expected
+            );
+            assert!(plan.vram_bytes + reserve <= entry.size);
+            assert!(plan.host_vmm_bytes <= config.host_budget_bytes);
+        }
+    }
+
+    #[test]
+    fn two_tier_mmu_pt_reserve_handles_pinned_rebound_and_rounding() {
+        // Each index plane stays in VRAM across the entire mapped range.
+        let plan =
+            |latent_count: usize, latent_unit, index_unit, baseline: u64, reach, host_gib: u64| {
+                let mut entries = Vec::new();
+                let mut va = GRAN;
+                let mut raw = 0;
+                for i in 0..=latent_count {
+                    let (name, unit_bytes) = if i == latent_count {
+                        ("layer0.index_page".to_string(), index_unit)
+                    } else {
+                        (format!("layer{i}.latent_page"), latent_unit)
+                    };
+                    let size = baseline * unit_bytes;
+                    let declared = reach * unit_bytes;
+                    entries.push(PlaneEntry {
+                        name,
+                        va,
+                        declared,
+                        size,
+                        unit_bytes,
+                        maps: true,
+                    });
+                    va += declared;
+                    raw += size;
+                }
+                let config = HostVmmTierConfig {
+                    host_budget_bytes: host_gib * GIB,
+                    auto_budget: false,
+                    pin_index_planes_in_vram: true,
+                    min_vram_kv_fraction_bps: 7_000,
+                };
+                let (p, reserve) = plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+                    &entries, raw, reach, config, GRAN,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(p.vram_bytes + reserve <= raw);
+                assert!(host_vmm_mmu_pt_reserve_bytes(p.host_vmm_bytes, GRAN) <= reserve);
+                (p.vram_pages, p.total_pages, reserve / GRAN)
+            };
+        // 22 granules -> 510 host pages -> 1 granule. That trial maps
+        // 516 host pages, requiring two granules, not a return to 22.
+        assert_eq!(plan(1, GRAN, GRAN, 861, 1_118, 22), (602, 1_118, 2));
+        // Tightening 3 -> 1 raises the floor from 20 to 21. Rounding
+        // four latent planes up to 24 hot pages cuts total pages to 88.
+        assert_eq!(plan(4, GRAN / 4, GRAN / 8, 32, 256, 3), (20, 104, 3));
+    }
+
+    #[test]
+    fn two_tier_mmu_pt_reserve_tracks_actual_host_vmm_bytes_and_reclaims_vram() {
+        let vram_budget = 93_488 * 113_920;
+        let baseline_pages = vram_budget / 113_920;
+        let reach = 120_000u64;
+        let layout = synthetic_dsv41_layout(reach, baseline_pages);
+        let cfg = HostVmmTierConfig {
+            host_budget_bytes: MAX_AUTO_HOST_VMM_BYTES_PER_RANK,
+            auto_budget: false,
+            pin_index_planes_in_vram: true,
+            min_vram_kv_fraction_bps: DEFAULT_MIN_VRAM_KV_FRACTION_BPS,
+        };
+        let budget_reserve = host_vmm_mmu_pt_reserve_bytes(cfg.host_budget_bytes, GRAN);
+        let (plan, reserve) = plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+            &layout.entries,
+            vram_budget,
+            reach,
+            cfg,
+            GRAN,
+        )
+        .unwrap()
+        .expect("declared reach should still allow a Host-NUMA tail");
+
+        // The declared reach caps host spillover far below the 32 GiB budget,
+        // so the reserve must shrink to the mapped Host-NUMA bytes.
+        assert!(plan.host_vmm_bytes < cfg.host_budget_bytes);
+        assert!(reserve < budget_reserve);
+        assert_eq!(
+            reserve,
+            host_vmm_mmu_pt_reserve_bytes(plan.host_vmm_bytes, GRAN)
+        );
+        assert!(plan.vram_bytes <= vram_budget.saturating_sub(reserve));
+        assert!(plan.vram_bytes.saturating_add(reserve) <= vram_budget);
+
+        // The reclaimed reserve becomes hot VRAM KV pages instead of idle
+        // page-table headroom, never widening past the declared reach.
+        let legacy = plan_two_tier_vmm_extension(
+            &layout.entries,
+            vram_budget.saturating_sub(budget_reserve),
+            reach,
+            cfg,
+            GRAN,
+        )
+        .unwrap()
+        .expect("the conservative budget-reserve plan must still exist");
+        assert!(plan.vram_pages > legacy.vram_pages);
+        assert!(plan.total_pages >= legacy.total_pages);
+        assert!(plan.total_pages <= reach);
+    }
+
+    #[test]
+    fn two_tier_mmu_pt_reserve_matches_budget_reserve_when_host_budget_is_used() {
+        let vram_budget = 93_488 * 113_920;
+        let baseline_pages = vram_budget / 113_920;
+        let reach = 500_000u64;
+        let layout = synthetic_dsv41_layout(reach, baseline_pages);
+        // Without pinned DSA index planes the Host-NUMA budget binds before
+        // the owning-GPU VRAM budget or declared reach does.
+        let cfg = HostVmmTierConfig {
+            host_budget_bytes: MAX_AUTO_HOST_VMM_BYTES_PER_RANK,
+            auto_budget: false,
+            pin_index_planes_in_vram: false,
+            min_vram_kv_fraction_bps: DEFAULT_MIN_VRAM_KV_FRACTION_BPS,
+        };
+        let budget_reserve = host_vmm_mmu_pt_reserve_bytes(cfg.host_budget_bytes, GRAN);
+        let (plan, reserve) = plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+            &layout.entries,
+            vram_budget,
+            reach,
+            cfg,
+            GRAN,
+        )
+        .unwrap()
+        .expect("500k declared reach should use the full Host-NUMA budget");
+        assert_eq!(reserve, budget_reserve);
+        let legacy = plan_two_tier_vmm_extension(
+            &layout.entries,
+            vram_budget.saturating_sub(budget_reserve),
+            reach,
+            cfg,
+            GRAN,
+        )
+        .unwrap()
+        .expect("conservative plan");
+        assert_eq!(plan.vram_pages, legacy.vram_pages);
+        assert_eq!(plan.total_pages, legacy.total_pages);
+        assert_eq!(plan.host_vmm_bytes, legacy.host_vmm_bytes);
+    }
+
+    #[test]
     fn unpinned_index_mode_preserves_full_vram_and_expands_5x_across_all_planes() {
         let vram_budget = 12 * GIB + 512 * 1024 * 1024;
         let baseline_pages = vram_budget / 113_920;
@@ -1499,6 +1841,93 @@ mod tests {
     }
 
     #[test]
+    fn auto_host_vmm_budget_2mib_alignment_recovers_capacity_within_headroom() {
+        const MIB: u64 = 1 << 20;
+        let align = AUTO_HOST_VMM_BUDGET_ALIGN_BYTES;
+        assert_eq!(align, GRAN);
+
+        // Non-integral 430 GiB / 189 GiB Engram scenario: whole-GiB flooring
+        // discarded 912 MiB/rank; 2 MiB flooring recovers all but the final
+        // sub-granularity remainder while staying inside the 25% + 32 GiB
+        // host safety cushion.
+        let usable = 430 * GIB;
+        let engram = 189 * GIB;
+        let usable_after_engram = usable - engram;
+        let fallback_overflow = usable_after_engram / 4;
+        let net_headroom =
+            usable_after_engram - fallback_overflow - AUTO_HOST_VMM_OS_HEADROOM_BYTES;
+        let world_budget = (net_headroom as u128 * AUTO_HOST_VMM_HEADROOM_NUM as u128)
+            / AUTO_HOST_VMM_HEADROOM_DEN as u128;
+        let budget = resolve_auto_host_vmm_budget_bytes(Some(usable), engram, 4);
+        assert_eq!(budget % align, 0);
+        assert_eq!(budget, 27 * GIB + 912 * MIB);
+        assert_eq!(budget - ((budget >> 30) << 30), 912 * MIB);
+        assert_eq!(budget - 27 * GIB, 912 * MIB);
+        assert!(u128::from(budget) * 4 <= world_budget);
+        // At least 25% of post-Engram, post-overflow host plus the 32 GiB OS
+        // reservation stays untouched at world scope.
+        let world_allocated = budget * 4;
+        assert!(usable_after_engram - fallback_overflow - world_allocated >= 32 * GIB);
+        assert!(
+            (usable_after_engram - fallback_overflow - world_allocated)
+                >= (usable_after_engram - fallback_overflow) / 4
+        );
+
+        // Every auto-resolved budget is mapping-granularity aligned and clamped
+        // to [MIN, MAX]; the sub-granularity remainder is never rounded up.
+        for usable_gib in [48u64, 64, 128, 155, 192, 256, 430, 512, 1024] {
+            let b = resolve_auto_host_vmm_budget_bytes(Some(usable_gib * GIB), 0, 4);
+            assert_eq!(b % align, 0, "usable {usable_gib} GiB budget {b}");
+            assert!(
+                b == 0
+                    || (MIN_AUTO_HOST_VMM_BYTES_PER_RANK..=MAX_AUTO_HOST_VMM_BYTES_PER_RANK)
+                        .contains(&b)
+            );
+        }
+
+        // Mapped Host-NUMA KV pages follow the recovered budget on the
+        // synthetic DSV41 layout (all plane bytes spill to Host-NUMA): the
+        // 912 MiB budget increase maps 8,392 additional DSV41 113,920 B
+        // Host-NUMA pages/rank after per-plane 2 MiB granularity rounding
+        // (~4.30M fleet KV tokens at 128 tokens/page across 4 ranks).
+        let vram_budget = 8 * GIB;
+        let baseline_pages = vram_budget / 113_920;
+        let old_budget = 27 * GIB;
+        let make_cfg = |host_budget_bytes| HostVmmTierConfig {
+            host_budget_bytes,
+            auto_budget: false,
+            pin_index_planes_in_vram: false,
+            min_vram_kv_fraction_bps: 0,
+        };
+        let old_layout = synthetic_dsv41_layout(500_000, baseline_pages);
+        let old_plan = plan_two_tier_vmm_extension(
+            &old_layout.entries,
+            vram_budget,
+            500_000,
+            make_cfg(old_budget),
+            GRAN,
+        )
+        .unwrap()
+        .expect("old budget plan");
+        let new_layout = synthetic_dsv41_layout(500_000, baseline_pages);
+        let new_plan = plan_two_tier_vmm_extension(
+            &new_layout.entries,
+            vram_budget,
+            500_000,
+            make_cfg(budget),
+            GRAN,
+        )
+        .unwrap()
+        .expect("aligned budget plan");
+        let recovered_pages = new_plan.host_vmm_pages - old_plan.host_vmm_pages;
+        assert_eq!(recovered_pages, 8_392);
+        assert!(new_plan.host_vmm_bytes <= budget);
+        assert!(new_plan.host_vmm_bytes > old_plan.host_vmm_bytes);
+        // Four ranks × 128 tokens/DSV41 page × 8,392 recovered pages/rank.
+        assert_eq!(recovered_pages * 128 * 4, 4_296_704);
+    }
+
+    #[test]
     fn auto_host_vmm_budget_is_engram_invariant_safe_and_computes_mmu_pt_reserve() {
         // Parsing `EMBER_KV_HOST_VMM_GIB=auto` enables `auto_budget` without an explicit byte cap.
         let auto_cfg = HostVmmTierConfig::from_env_values(None, Some("AUTO"), None).unwrap();
@@ -1639,7 +2068,10 @@ mod tests {
         assert_eq!(at_cold, at_sampled);
         assert_eq!(at_cold, at_mid);
         assert_eq!(at_cold, at_warm);
-        assert_eq!(at_cold, 27 * GIB);
+        // 430 GiB - 189 GiB Engram = 241 GiB; 3/4 headroom, -32 GiB OS,
+        // 3/4 live, /4 ranks = 27.890625 GiB -> 2 MiB-aligned floor
+        // 27 GiB + 912 MiB (previously floored to 27 GiB, losing 912 MiB/rank).
+        assert_eq!(at_cold, 27 * GIB + 912 * (1 << 20));
 
         // Exact pending SnapshotOverflow reservation avoids double-taxing
         // already-pinned boot-seed slabs and stays invariant as ranks pre-pin.
@@ -1651,12 +2083,13 @@ mod tests {
         let super_after_seed =
             resolve_auto_host_vmm_budget_bytes_with(Some(185 * GIB), 0, Some(pending_c1024), 4);
         assert_eq!(super_before_seed, super_after_seed);
-        assert_eq!(super_after_seed, 21 * GIB);
-        // Tighter 155 GiB post-Engram Super boot still yields 15 GiB/rank (60 GiB
-        // world, leaving >55 GiB free above Engram + Overflow + VMM).
+        assert_eq!(super_after_seed, 21 * GIB + 192 * (1 << 20));
+        // Tighter 155 GiB post-Engram Super boot still yields 15.5625 GiB/rank
+        // (15 GiB + 576 MiB; 62.25 GiB world, leaving 52.75 GiB free above
+        // Engram + Overflow + VMM).
         assert_eq!(
             resolve_auto_host_vmm_budget_bytes_with(Some(155 * GIB), 0, Some(pending_c1024), 4),
-            15 * GIB
+            15 * GIB + 576 * (1 << 20)
         );
         // Dense / non-overflow boot (`Some(0)`) pays no 25% overflow tax.
         assert_eq!(
@@ -1992,5 +2425,124 @@ mod tests {
         assert_eq!(by_name("plane_a").declared, 20 * GIB);
         assert_eq!(by_name("plane_b").declared, 16 * GIB);
         assert_eq!(by_name("plane_outside").declared, 0);
+    }
+
+    #[test]
+    fn auto_host_vmm_budget_reserves_bounded_host_cache_ceilings() {
+        const MIB: u64 = 1 << 20;
+        let degree = 4;
+        let caches = host_cache_headroom_bytes(degree);
+        assert_eq!(
+            caches,
+            AUTO_HOST_VMM_SHARED_SA_CACHE_BYTES_PER_RANK * 4
+                + crate::prompt_token_cache::HOST_CACHE_CEILING_BYTES as u64
+                + crate::serve::raw_body_cache::HOST_CACHE_CEILING_BYTES as u64
+        );
+        assert_eq!(caches, 8 * GIB + 3 * GIB + 4 * GIB);
+        assert_eq!(
+            host_cache_headroom_bytes(1),
+            caches - AUTO_HOST_VMM_SHARED_SA_CACHE_BYTES_PER_RANK * 3
+        );
+
+        let usable = 430 * GIB;
+        let engram = 189 * GIB;
+        let overflow = 47 * GIB;
+        let with_caches = resolve_auto_host_vmm_budget_bytes_with_host_caches(
+            Some(usable),
+            engram,
+            Some(overflow),
+            degree,
+        );
+        let explicit = resolve_auto_host_vmm_budget_bytes_with(
+            Some(usable - caches),
+            engram,
+            Some(overflow),
+            degree,
+        );
+        let legacy =
+            resolve_auto_host_vmm_budget_bytes_with(Some(usable), engram, Some(overflow), degree);
+        assert_eq!(with_caches, explicit);
+        assert_eq!(with_caches % AUTO_HOST_VMM_BUDGET_ALIGN_BYTES, 0);
+        // (430 - 15 - 189 - 47 - 32) = 147 GiB -> * 3 / 4 / 4 = 27.5625 GiB = 27 GiB + 576 MiB.
+        assert_eq!(with_caches, 27 * GIB + 576 * MIB);
+        assert!(with_caches < legacy);
+        assert!(
+            with_caches == 0
+                || (MIN_AUTO_HOST_VMM_BYTES_PER_RANK..=MAX_AUTO_HOST_VMM_BYTES_PER_RANK)
+                    .contains(&with_caches)
+        );
+        // Bounded caches + Host-NUMA KV stay inside post-Engram/post-overflow
+        // host RAM (the 32 GiB OS floor and 25% remainder also stay untouched).
+        assert!(
+            u128::from(with_caches) * 4 + u128::from(caches)
+                <= u128::from(usable - engram - overflow)
+        );
+        // Feeding the fractional 2 MiB-aligned host-cache-reserved budget into
+        // the actual-mapped MMU PT reserve planner keeps both VRAM + reserve
+        // and Host-NUMA bytes within budget.
+        let vram_budget = 93_488 * 113_920;
+        let reach = 120_000u64;
+        let layout = synthetic_dsv41_layout(reach, vram_budget / 113_920);
+        let cfg = HostVmmTierConfig {
+            host_budget_bytes: with_caches,
+            auto_budget: false,
+            pin_index_planes_in_vram: true,
+            min_vram_kv_fraction_bps: DEFAULT_MIN_VRAM_KV_FRACTION_BPS,
+        };
+        let (plan, reserve) = plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+            &layout.entries,
+            vram_budget,
+            reach,
+            cfg,
+            GRAN,
+        )
+        .unwrap()
+        .expect("reach-capped layout with host-cache-reserved auto budget must plan");
+        assert!(plan.host_vmm_bytes <= with_caches);
+        assert!(plan.vram_bytes.saturating_add(reserve) <= vram_budget);
+        assert_eq!(
+            reserve,
+            host_vmm_mmu_pt_reserve_bytes(plan.host_vmm_bytes, GRAN)
+        );
+        // Fail closed when the bounded caches alone consume usable host RAM.
+        assert_eq!(
+            resolve_auto_host_vmm_budget_bytes_with_host_caches(
+                Some(caches / 2),
+                0,
+                Some(0),
+                degree,
+            ),
+            0
+        );
+        assert_eq!(
+            resolve_auto_host_vmm_budget_bytes_with_host_caches(None, 0, Some(0), degree),
+            0
+        );
+
+        // Unknown-overflow fallback: the quarter reserve is computed on the
+        // original post-Engram memory (matching the auto-sizer log) and cache
+        // accounting is subtracted separately. 160 GiB post-Engram retains the
+        // 40 GiB quarter: (160 - 15 - 40 - 32) = 73 GiB -> * 3 / 4 / 4 =
+        // 13.6875 GiB = 13 GiB + 704 MiB (< 14 GiB; shrinking the quarter to
+        // 36.25 GiB would have yielded 14 GiB + 400 MiB).
+        let unknown_usable = 160 * GIB;
+        let original_quarter = unknown_usable / 4;
+        let unknown = resolve_auto_host_vmm_budget_bytes_with_host_caches(
+            Some(unknown_usable),
+            0,
+            None,
+            degree,
+        );
+        assert_eq!(
+            unknown,
+            resolve_auto_host_vmm_budget_bytes_with(
+                Some(unknown_usable - caches),
+                0,
+                Some(original_quarter),
+                degree,
+            )
+        );
+        assert_eq!(unknown, 13 * GIB + 704 * MIB);
+        assert!((13 * GIB..14 * GIB).contains(&unknown));
     }
 }

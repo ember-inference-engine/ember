@@ -161,6 +161,8 @@ impl Serving {
             self.wave_frame(plan, lanes, group, execution_rows, seq)?
         };
         let completion_rows = crate::session::CompletionRows::submitted(&plan.submitted, slots);
+        let feedback_confidence_rows = plan.named.graph.batch.max(1);
+        let feedback_survival_rows = crate::session::feedback_row_bound_for_slots(slots);
         let builds_before = self.graph_builds;
         let engram_tokens = if self.engram_full() && self.engram_consumes(&plan.named.name) {
             plan.named.graph.packed
@@ -178,6 +180,8 @@ impl Serving {
             packed_epoch: u64,
             report_frame: usize,
             completion_rows: crate::session::CompletionRows,
+            feedback_confidence_rows: usize,
+            feedback_survival_rows: usize,
             seq: i64,
             trace_step: i64,
             prepare_next: bool,
@@ -335,11 +339,13 @@ impl Serving {
                 // page this launch can still write.
                 let handoff = self.serving.hand_off_publications(self.group);
                 self.serving.acct(RoundSpan::Successor);
-                let successor = if self.prepare_next {
-                    self.serving.prepare_wide_window(self.group, self.lanes)
-                } else {
-                    Ok(())
-                };
+                let successor = self.serving.prepare_wave_successor(
+                    self.prepare_next,
+                    self.group,
+                    self.lanes,
+                    self.plan,
+                    &self.plan.named,
+                );
                 // #1080's first D2H submission on the serving stream waited for the
                 // graph in the driver. Run the CPU window first, then queue the copies
                 // on the readback stream behind an event recorded after the launch, so
@@ -350,11 +356,13 @@ impl Serving {
                 // drains, which held rank 0's enqueue until the graph ended. Its
                 // reader reads the host VA after the waits below.
                 self.serving.acct(RoundSpan::ReadEnqueue);
-                let ahead = self.serving.enqueue_wave_reads_behind(
+                let ahead = self.serving.enqueue_wave_reads_behind_bounded(
                     self.plan,
                     self.report_frame,
                     self.completion_rows,
                     self.want_feedback,
+                    self.feedback_confidence_rows,
+                    self.feedback_survival_rows,
                 );
                 // Overlap one bounded host-tier KV restore slice (CPU copy_and_hash +
                 // async PCIe H2D DMA on `HostTransfer::write_stream`) behind the
@@ -484,6 +492,8 @@ impl Serving {
             packed_epoch,
             report_frame: report.frame,
             completion_rows,
+            feedback_confidence_rows,
+            feedback_survival_rows,
             seq,
             trace_step,
             prepare_next,

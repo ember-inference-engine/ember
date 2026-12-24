@@ -7,7 +7,7 @@ use super::*;
 /// so the token bytes (the fixture premise) stay identical.
 fn package_key(prompt: &Prompt) -> PackageIdentity {
     PackageIdentity::new(PrefixIdentity {
-        tokens: prompt.tokens.clone(),
+        tokens: prompt.tokens.as_slice().into(),
         render: prompt.render,
         images: prompt.images.clone(),
         page_tokens: prompt.page_tokens,
@@ -669,4 +669,75 @@ fn a_partial_tail_page_is_admitted_only_with_the_capability() {
         Ok(hit) => assert_eq!(hit.prefix_len, 200),
         other => panic!("the capability admits it: {other:?}"),
     }
+}
+
+#[test]
+fn prefix_tokens_zero_copy_clone_arc_prefix_two_x_bound_and_cow_mutation() {
+    use std::sync::Arc;
+
+    // 1. `from_arc_prefix` shares the backing Arc with zero copy when
+    //    `cap <= 2 * len`, and compacts when `cap > 2 * len` (so a short
+    //    shared head never pins a large prompt buffer).
+    let prompt_arc = Arc::new((0..2_048u32).collect::<Vec<_>>());
+    let shared_full = PrefixTokens::from_arc_prefix(Arc::clone(&prompt_arc), 2_048);
+    assert!(shared_full.shares_arc(&prompt_arc));
+    assert_eq!(shared_full.as_slice(), prompt_arc.as_slice());
+
+    let shared_half = PrefixTokens::from_arc_prefix(Arc::clone(&prompt_arc), 1_024);
+    assert!(shared_half.shares_arc(&prompt_arc));
+    assert_eq!(shared_half.as_slice(), &prompt_arc[..1_024]);
+
+    let compact_head = PrefixTokens::from_arc_prefix(Arc::clone(&prompt_arc), 128);
+    assert!(
+        !compact_head.shares_arc(&prompt_arc),
+        "short head must compact instead of pinning a 16x larger backing buffer"
+    );
+    assert!(compact_head.backing_capacity() <= 256);
+    assert_eq!(compact_head.as_slice(), &prompt_arc[..128]);
+
+    // 2. O(1) Clone shares the exact same Arc; IndexMut copies on write without
+    //    disturbing siblings.
+    let mut cloned = shared_full.clone();
+    assert!(cloned.shares_backing_with(&shared_full));
+    assert_eq!(cloned, shared_full);
+    cloned[17] ^= 0xFFFF;
+    assert!(!cloned.shares_backing_with(&shared_full));
+    assert_ne!(cloned, shared_full);
+    assert_eq!(shared_full[17], 17);
+
+    // 3. `share_backing_from_verified_prefix` repoints within 2x and refuses >2x.
+    let mut own_1200 = PrefixTokens::from_vec((0..1_200u32).collect());
+    assert!(!own_1200.shares_backing_with(&shared_full));
+    assert!(own_1200.share_backing_from_verified_prefix(&shared_full));
+    assert!(own_1200.shares_backing_with(&shared_full));
+    assert_eq!(own_1200.as_slice(), &prompt_arc[..1_200]);
+
+    let mut own_128 = PrefixTokens::from_vec((0..128u32).collect());
+    assert!(!own_128.share_backing_from_verified_prefix(&shared_full));
+    assert!(!own_128.shares_backing_with(&shared_full));
+
+    // 4. `truncate` stays zero-copy within 2x and compacts past 2x.
+    let mut trunc = shared_full.clone();
+    trunc.truncate(1_200);
+    assert!(trunc.shares_backing_with(&shared_full));
+    assert_eq!(trunc.len(), 1_200);
+    trunc.truncate(64);
+    assert!(!trunc.shares_backing_with(&shared_full));
+    assert!(trunc.backing_capacity() <= 128);
+    assert_eq!(trunc.as_slice(), &prompt_arc[..64]);
+    trunc.truncate(0);
+    assert!(trunc.is_empty());
+
+    // 5. Same-pointer fast path in `fast_slice_eq_u32_filtered` never invokes
+    //    `diverges` when slices point to the same shared backing buffer.
+    let mut diverges_called = false;
+    assert!(fast_slice_eq_u32_filtered(
+        &shared_full[..1_024],
+        shared_half.as_slice(),
+        || {
+            diverges_called = true;
+            true
+        },
+    ));
+    assert!(!diverges_called);
 }

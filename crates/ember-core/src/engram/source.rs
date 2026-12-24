@@ -35,10 +35,16 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 #[rustfmt::skip]
 mod backing;
 mod cached_stage;
+mod direct_batch;
+mod row_cache;
 
 use backing::{Backing, HugePlane};
 pub use backing::{FileExtent, ForegroundGatherGuard, MappedWeights};
 use cached_stage::StageScratch;
+#[cfg(test)]
+use row_cache::RowCache;
+pub use row_cache::RowPins;
+use row_cache::{disk_cache_row_limit, SharedRowCache};
 
 /// Rows held per table.
 ///
@@ -101,490 +107,6 @@ const COLD_STOP_CHUNK_ROWS: usize = 256;
 /// decode gather.
 #[cfg(target_arch = "x86_64")]
 const NT_MIN_BYTES: usize = 256 << 10;
-
-/// Zero-`unsafe` SplitMix64 hasher for internal `u64` Engram row IDs, avoiding
-/// SipHash-1-3 overhead on hot [`RowCache`] lookups/inserts (up to 4.19M rows).
-#[derive(Default)]
-struct RowIdHasher(u64);
-
-impl std::hash::Hasher for RowIdHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        let mut z = self.0.wrapping_add(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.0 = z ^ (z >> 31);
-    }
-}
-
-type RowIdMap<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<RowIdHasher>>;
-
-/// Sentinel slot index indicating no neighbor in [`RowCache`]'s intrusive LRU list.
-const LRU_NONE: u32 = u32::MAX;
-
-/// Intrusive doubly-linked LRU node parallel to `weight_slab`/`scale_slab`.
-#[derive(Debug, Clone, Copy)]
-struct LruNode {
-    row: u64,
-    stamp: u64,
-    prev: u32,
-    next: u32,
-}
-
-/// Metadata for one cached row stored inside [`RowCache`]'s contiguous byte slabs.
-#[derive(Debug, Clone, Copy)]
-struct CachedMeta {
-    /// Dense slot index in `weight_slab`, `scale_slab`, and `lru_nodes`.
-    slot: u32,
-    /// Logical clock value of the last hit or insert. Eviction takes the
-    /// smallest unpinned stamp, so a prompt's working set that is still being
-    /// used survives a later lane's read-ahead.
-    stamp: u64,
-    /// How many in-flight gathers still need this row. A pinned row is never
-    /// evicted; dropping the last [`RowPins`] makes it evictable again.
-    pins: u32,
-    /// True iff `slot` is linked in the monotonic `lru_head..=lru_tail` list.
-    /// Pinned rows and unpinned rows with historical stamps waiting in
-    /// `reentered` keep `in_lru == false`.
-    in_lru: bool,
-}
-
-/// Bounded row cache with O(1) SplitMix64 lookup, O(1) intrusive doubly-linked
-/// LRU, pinning, and flat slab storage (two contiguous byte slabs instead of
-/// two heap `Vec`s per row).
-///
-/// Normal unpinned hits and inserts run in strict O(1) with zero heap pushes
-/// and zero stop-the-world heap consolidations. Rows that are pinned and later
-/// unpinned with a stamp older than `lru_head` enter a tiny auxiliary min-heap
-/// (`reentered`); `trim` compares `lru_tail`'s stamp against `reentered`'s
-/// minimum stamp so exact global minimum-stamp eviction is preserved without
-/// `O(M * P)` pinned thrashing.
-#[derive(Debug)]
-struct RowCache {
-    rows: RowIdMap<CachedMeta>,
-    weight_slab: Vec<u8>,
-    scale_slab: Vec<u8>,
-    lru_nodes: Vec<LruNode>,
-    lru_head: u32,
-    lru_tail: u32,
-    weight_row: usize,
-    scale_row: usize,
-    free_slots: Vec<u32>,
-    /// Auxiliary min-heap of `(stamp, row)` for unpinned rows whose latest
-    /// stamp predates `lru_head` (empty on normal unpinned hit/insert traffic).
-    reentered: std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64)>>,
-    clock: u64,
-    limit: usize,
-    pinned_count: usize,
-}
-
-impl Default for RowCache {
-    fn default() -> Self {
-        Self::new(CACHE_ROWS)
-    }
-}
-
-impl RowCache {
-    fn new(limit: usize) -> Self {
-        Self {
-            rows: RowIdMap::default(),
-            weight_slab: Vec::new(),
-            scale_slab: Vec::new(),
-            lru_nodes: Vec::new(),
-            lru_head: LRU_NONE,
-            lru_tail: LRU_NONE,
-            weight_row: 0,
-            scale_row: 0,
-            free_slots: Vec::new(),
-            reentered: std::collections::BinaryHeap::new(),
-            clock: 0,
-            limit: limit.max(1),
-            pinned_count: 0,
-        }
-    }
-
-    #[inline]
-    fn lru_push_front(&mut self, slot: u32, row: u64, stamp: u64) {
-        let old_head = self.lru_head;
-        self.lru_nodes[slot as usize] = LruNode {
-            row,
-            stamp,
-            prev: LRU_NONE,
-            next: old_head,
-        };
-        if old_head != LRU_NONE {
-            self.lru_nodes[old_head as usize].prev = slot;
-        } else {
-            self.lru_tail = slot;
-        }
-        self.lru_head = slot;
-    }
-
-    #[inline]
-    fn lru_unlink(&mut self, slot: u32) {
-        let node = self.lru_nodes[slot as usize];
-        if node.prev != LRU_NONE {
-            self.lru_nodes[node.prev as usize].next = node.next;
-        } else {
-            self.lru_head = node.next;
-        }
-        if node.next != LRU_NONE {
-            self.lru_nodes[node.next as usize].prev = node.prev;
-        } else {
-            self.lru_tail = node.prev;
-        }
-        self.lru_nodes[slot as usize].prev = LRU_NONE;
-        self.lru_nodes[slot as usize].next = LRU_NONE;
-    }
-
-    /// The row's `(weights, scales)` slices, with its recency stamped now. A
-    /// hit is what keeps a working set alive; inserting is not by itself a "use".
-    fn get(&mut self, row: u64) -> Option<(&[u8], &[u8])> {
-        self.clock += 1;
-        let clock = self.clock;
-        let (slot, unpinned, was_in_lru) = {
-            let entry = self.rows.get_mut(&row)?;
-            entry.stamp = clock;
-            let unpinned = entry.pins == 0;
-            let was_in_lru = entry.in_lru;
-            if unpinned {
-                entry.in_lru = true;
-            }
-            (entry.slot, unpinned, was_in_lru)
-        };
-        if unpinned {
-            if was_in_lru {
-                if self.lru_head != slot {
-                    self.lru_unlink(slot);
-                    self.lru_push_front(slot, row, clock);
-                } else {
-                    self.lru_nodes[slot as usize].stamp = clock;
-                }
-            } else {
-                // Row was waiting in `reentered`; now freshest at `clock`.
-                // Its superseded `(old_stamp, row)` heap entry is ignored lazily.
-                self.lru_push_front(slot, row, clock);
-            }
-        }
-        let idx = slot as usize;
-        let w_start = idx * self.weight_row;
-        let s_start = idx * self.scale_row;
-        Some((
-            &self.weight_slab[w_start..w_start + self.weight_row],
-            &self.scale_slab[s_start..s_start + self.scale_row],
-        ))
-    }
-
-    fn insert(&mut self, row: u64, weights: impl AsRef<[u8]>, scales: impl AsRef<[u8]>) {
-        let weights = weights.as_ref();
-        let scales = scales.as_ref();
-        if self.rows.contains_key(&row) {
-            return;
-        }
-        if self.weight_row == 0 && self.scale_row == 0 && self.rows.is_empty() {
-            self.weight_row = weights.len();
-            self.scale_row = scales.len();
-        }
-        debug_assert_eq!(weights.len(), self.weight_row);
-        debug_assert_eq!(scales.len(), self.scale_row);
-        let slot = if let Some(slot) = self.free_slots.pop() {
-            let idx = slot as usize;
-            let w_start = idx * self.weight_row;
-            let s_start = idx * self.scale_row;
-            self.weight_slab[w_start..w_start + self.weight_row].copy_from_slice(weights);
-            self.scale_slab[s_start..s_start + self.scale_row].copy_from_slice(scales);
-            slot
-        } else {
-            let slot = self.lru_nodes.len() as u32;
-            self.weight_slab.extend_from_slice(weights);
-            self.scale_slab.extend_from_slice(scales);
-            self.lru_nodes.push(LruNode {
-                row,
-                stamp: 0,
-                prev: LRU_NONE,
-                next: LRU_NONE,
-            });
-            slot
-        };
-        self.clock += 1;
-        let stamp = self.clock;
-        self.lru_push_front(slot, row, stamp);
-        self.rows.insert(
-            row,
-            CachedMeta {
-                slot,
-                stamp,
-                pins: 0,
-                in_lru: true,
-            },
-        );
-        self.trim();
-    }
-
-    /// Rebuild `reentered` only if stale pin/unpin entries outnumber live rows.
-    fn consolidate_reentered(&mut self) {
-        let bound = self.rows.len().saturating_mul(4).max(4096);
-        if self.reentered.len() <= bound {
-            return;
-        }
-        self.reentered = self
-            .rows
-            .iter()
-            .filter(|(_, entry)| entry.pins == 0 && !entry.in_lru)
-            .map(|(&row, entry)| std::cmp::Reverse((entry.stamp, row)))
-            .collect();
-    }
-
-    /// Number of rows pinned by in-flight gathers. Exposed for the prefetch
-    /// trace; not used by eviction (which checks each entry).
-    fn pinned_rows(&self) -> usize {
-        self.pinned_count
-    }
-
-    /// Pin rows already present. Returns rows that transitioned from unpinned
-    /// to pinned (`pins: 0 -> 1`).
-    #[cfg(test)]
-    fn pin(&mut self, rows: &[u64]) -> Vec<u64> {
-        self.pin_inner(rows, false)
-    }
-
-    /// Pin rows already present, recording every incremented row when
-    /// `record_all_increments` is true so [`RowPins::drop`] balances duplicate
-    /// row IDs and overlapping pin guards 1-to-1 without leaking `entry.pins`.
-    fn pin_inner(&mut self, rows: &[u64], record_all_increments: bool) -> Vec<u64> {
-        let mut pinned = Vec::new();
-        for &row in rows {
-            let unlink_slot = if let Some(entry) = self.rows.get_mut(&row) {
-                let was_unpinned = entry.pins == 0;
-                let unlink = if was_unpinned {
-                    self.pinned_count += 1;
-                    let was_in_lru = entry.in_lru;
-                    entry.in_lru = false;
-                    was_in_lru.then_some(entry.slot)
-                } else {
-                    None
-                };
-                entry.pins = entry.pins.saturating_add(1);
-                if was_unpinned || record_all_increments {
-                    pinned.push(row);
-                }
-                unlink
-            } else {
-                None
-            };
-            if let Some(slot) = unlink_slot {
-                self.lru_unlink(slot);
-            }
-        }
-        pinned
-    }
-
-    fn unpin(&mut self, rows: &[u64]) -> bool {
-        let mut pushed = false;
-        let mut any_unpinned = false;
-        for &row in rows {
-            let head_stamp =
-                (self.lru_head != LRU_NONE).then(|| self.lru_nodes[self.lru_head as usize].stamp);
-            let push_front = if let Some(entry) = self.rows.get_mut(&row) {
-                if entry.pins > 0 {
-                    entry.pins -= 1;
-                    if entry.pins == 0 {
-                        self.pinned_count -= 1;
-                        any_unpinned = true;
-                        if head_stamp.is_none_or(|hs| entry.stamp > hs) {
-                            entry.in_lru = true;
-                            Some((entry.slot, entry.stamp))
-                        } else {
-                            entry.in_lru = false;
-                            self.reentered.push(std::cmp::Reverse((entry.stamp, row)));
-                            pushed = true;
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((slot, stamp)) = push_front {
-                self.lru_push_front(slot, row, stamp);
-            }
-        }
-        if pushed {
-            self.consolidate_reentered();
-        }
-        any_unpinned
-    }
-
-    /// Drop every unpinned row, returning how many were dropped.
-    ///
-    /// Called from the populated-mapping path, where the cache is unreachable:
-    /// a request that ran mid-pass may have filled it, and no later stage can
-    /// hit it. Pinned rows belong to gathers still in flight and stay.
-    fn clear_unpinned(&mut self) -> usize {
-        let before = self.rows.len();
-        let free_slots = &mut self.free_slots;
-        self.rows.retain(|_, entry| {
-            if entry.pins > 0 {
-                true
-            } else {
-                free_slots.push(entry.slot);
-                false
-            }
-        });
-        let dropped = before - self.rows.len();
-        if dropped > 0 {
-            self.lru_head = LRU_NONE;
-            self.lru_tail = LRU_NONE;
-            self.reentered.clear();
-            if self.rows.is_empty() {
-                self.rows.shrink_to_fit();
-                self.weight_slab.clear();
-                self.weight_slab.shrink_to_fit();
-                self.scale_slab.clear();
-                self.scale_slab.shrink_to_fit();
-                self.lru_nodes.clear();
-                self.lru_nodes.shrink_to_fit();
-                self.free_slots.clear();
-                self.free_slots.shrink_to_fit();
-                self.reentered.shrink_to_fit();
-            }
-        }
-        dropped
-    }
-
-    /// Pop stale entries from `reentered` and return the live minimum-stamp
-    /// `(stamp, row)` waiting there, if any.
-    #[inline]
-    fn peek_reentered_live(&mut self) -> Option<(u64, u64)> {
-        while let Some(&std::cmp::Reverse((stamp, row))) = self.reentered.peek() {
-            let live = self
-                .rows
-                .get(&row)
-                .is_some_and(|e| e.pins == 0 && !e.in_lru && e.stamp == stamp);
-            if live {
-                return Some((stamp, row));
-            }
-            self.reentered.pop();
-        }
-        None
-    }
-
-    /// Evict least-recently-used unpinned rows until the bound holds.
-    fn trim(&mut self) {
-        if self.rows.len() <= self.limit {
-            return;
-        }
-        while self.rows.len() > self.limit {
-            let lru_cand = (self.lru_tail != LRU_NONE).then(|| {
-                let slot = self.lru_tail;
-                let node = self.lru_nodes[slot as usize];
-                (node.stamp, node.row, slot)
-            });
-            let re_cand = if self.reentered.is_empty() {
-                None
-            } else {
-                self.peek_reentered_live()
-            };
-            match (lru_cand, re_cand) {
-                (None, None) => break,
-                (Some((l_stamp, l_row, l_slot)), Some((r_stamp, _))) if l_stamp <= r_stamp => {
-                    self.lru_unlink(l_slot);
-                    if let Some(removed) = self.rows.remove(&l_row) {
-                        self.free_slots.push(removed.slot);
-                    }
-                }
-                (Some((_, l_row, l_slot)), None) => {
-                    self.lru_unlink(l_slot);
-                    if let Some(removed) = self.rows.remove(&l_row) {
-                        self.free_slots.push(removed.slot);
-                    }
-                }
-                (_, Some((_, r_row))) => {
-                    self.reentered.pop();
-                    if let Some(removed) = self.rows.remove(&r_row) {
-                        self.free_slots.push(removed.slot);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Shared row cache paired with a lock-free dirty flag so populated-mapping
-/// direct/parallel gathers reclaim any unpinned rows filled during boot warm
-/// overlap in one single-bit `Acquire` check (~0.3 ns steady-state, zero mutex).
-#[derive(Debug, Default)]
-struct SharedRowCache {
-    inner: Mutex<RowCache>,
-    has_unpinned: AtomicBool,
-}
-
-impl SharedRowCache {
-    #[cfg(test)]
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            inner: Mutex::new(RowCache::new(capacity)),
-            has_unpinned: AtomicBool::new(false),
-        }
-    }
-
-    #[inline]
-    fn lock(&self) -> std::sync::MutexGuard<'_, RowCache> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[inline]
-    fn mark_has_unpinned(&self) {
-        if !self.has_unpinned.load(Ordering::Relaxed) {
-            self.has_unpinned.store(true, Ordering::Release);
-        }
-    }
-
-    #[inline]
-    fn clear_unpinned_if_dirty(&self) {
-        if self.has_unpinned.load(Ordering::Acquire) {
-            let mut cache = self.lock();
-            cache.clear_unpinned();
-            self.has_unpinned.store(false, Ordering::Release);
-        }
-    }
-}
-
-/// A set of rows pinned in a [`RowSource`]'s cache. The rows cannot be
-/// evicted until this guard is dropped, which is when the gather that
-/// prefetched them has been consumed.
-#[derive(Debug)]
-pub struct RowPins {
-    cache: std::sync::Arc<SharedRowCache>,
-    rows: Vec<u64>,
-}
-
-impl Drop for RowPins {
-    fn drop(&mut self) {
-        let mut cache = self.cache.lock();
-        if cache.unpin(&self.rows) {
-            self.cache.mark_has_unpinned();
-        }
-    }
-}
 
 /// Read counters a test or trace can inspect.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1014,10 +536,27 @@ pub struct SharedBackingKey {
 /// `Arc<HugePlane>`) after each rank independently verifies package
 /// authentication and file stamps. Sharded tables whose per-rank extents
 /// differ miss cleanly and stay rank-local.
+/// Key identifying a disk-backed Engram table's shared SLRU row cache:
+/// matches both plane extents and row strides so peer ranks sharing identical
+/// `SpanLocal` tables share one cache while distinct scales or geometries
+/// never alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DiskCacheKey {
+    weights: FileExtent,
+    scales: FileExtent,
+    weight_row: u64,
+    scale_row: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct SharedEngramPlanes {
     weights: SingleFlightMap<FileExtent, (MappedWeights, u64)>,
     scales: SingleFlightMap<FileExtent, (SharedScales, u64)>,
+    /// Shared scan-resistant SLRU hot row caches for disk-backed (`TableBacking::Disk`)
+    /// weight planes keyed by weight+scale extents and row geometry, so
+    /// `SpanLocal` multi-rank worlds share one coherent hot cache across all
+    /// local DP ranks instead of duplicating RAM and re-reading hot n-grams.
+    disk_caches: SingleFlightMap<DiskCacheKey, Arc<SharedRowCache>>,
     /// Single pre-load host-memory snapshot shared across every rank opening
     /// tables in the same `--gpus` process, guaranteeing identical auto-fit
     /// placement across ranks even as rank 0 loads resident scale planes.
@@ -1029,6 +568,14 @@ impl SharedEngramPlanes {
         *self
             .host_memory
             .get_or_init(|| (available_memory_bytes(), cgroup_headroom()))
+    }
+
+    fn effective_available_bytes(&self) -> Option<u64> {
+        let (avail, cgroup) = self.host_memory_snapshot();
+        match cgroup {
+            CgroupHeadroom::Limited(headroom) => Some(avail.map_or(headroom, |a| a.min(headroom))),
+            CgroupHeadroom::Unlimited | CgroupHeadroom::Unknown => avail,
+        }
     }
 }
 
@@ -1331,6 +878,35 @@ impl RowSource {
                 false,
             )
         };
+        let cache = if weights_backing.is_direct() {
+            let effective_avail = match shared {
+                Some(planes) => planes.effective_available_bytes(),
+                None => match cgroup_headroom() {
+                    CgroupHeadroom::Limited(headroom) => {
+                        Some(available_memory_bytes().map_or(headroom, |a| a.min(headroom)))
+                    }
+                    CgroupHeadroom::Unlimited | CgroupHeadroom::Unknown => available_memory_bytes(),
+                },
+            };
+            let limit =
+                disk_cache_row_limit(table.selected.rows, weight_row, scale_row, effective_avail);
+            if let Some(planes) = shared {
+                let key = DiskCacheKey {
+                    weights: file_extent_for_path(&weights.file, weights.offset, weights.bytes)?,
+                    scales: file_extent_for_path(&scales.file, scales.offset, scales.bytes)?,
+                    weight_row,
+                    scale_row,
+                };
+                let (shared_cache, _) = planes
+                    .disk_caches
+                    .get_or_try_init(key, || Ok(Arc::new(SharedRowCache::new_slru(limit))))?;
+                shared_cache
+            } else {
+                Arc::new(SharedRowCache::new_slru(limit))
+            }
+        } else {
+            Arc::new(SharedRowCache::default())
+        };
         let source = RowSource {
             layer: table.layer,
             rows: table.selected.rows,
@@ -1338,7 +914,7 @@ impl RowSource {
             scale_row,
             weights: weights_backing,
             scales: scales_backing,
-            cache: std::sync::Arc::new(SharedRowCache::default()),
+            cache,
             pacing: Some(p2.pacing()),
             stats,
             mapped_weight_bytes,

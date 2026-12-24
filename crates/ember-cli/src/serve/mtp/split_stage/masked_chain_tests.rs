@@ -1436,3 +1436,101 @@ fn wide_split_sa_mask_policy_unlocks_unconstrained_dsml_and_fails_closed_on_open
         SaMaskPolicy::Forbidden
     );
 }
+
+#[test]
+fn early_split_mask_rows_matches_the_no_draft_read_predicate() {
+    use crate::packed_mask_contract::Layout;
+    use crate::serve::mtp::packed_mask::{MaskLane, PackedMasks};
+    use crate::serve::native::NativeStream;
+    use crate::serve::tests::replay_serving;
+    use ember_core::tool_parser::{NativeToolFormat, ParserConfig};
+    use std::sync::Arc;
+
+    let tokenizer = Arc::new(
+        ember_core::Tokenizer::from_json(
+            r#"{"model":{"type":"BPE","vocab":{"<":0,"ĠinvokeĠname='run'>":1,"</":2,"Ġinvoke>":3,"Ġcalls>":4,"x":5,"hello":7}},"added_tokens":[{"id":6,"content":"｜DSML｜","special":false},{"id":8,"content":"</think>","special":false}]}"#
+                .as_bytes(),
+        )
+        .unwrap(),
+    );
+    let mut auto_cfg = ParserConfig::new(NativeToolFormat::Dsml {
+        tag_separator: " ".into(),
+    });
+    auto_cfg.declared_tools = Some(vec!["run".into()]);
+    let mut open_cfg = auto_cfg.clone();
+    open_cfg.starts_in_tool_calls = true;
+
+    let mut serving = replay_serving(false, &[], false);
+    serving.packed_masks = Some(
+        PackedMasks::new(
+            Layout {
+                batch: 5,
+                depth: 7,
+                width: 8,
+                words: 1,
+                drafts_va: 4096,
+                mask_va: 8192,
+            },
+            Arc::clone(&tokenizer),
+        )
+        .unwrap(),
+    );
+
+    let mut group = Vec::new();
+    let mut lanes = Vec::new();
+    let specs: [(bool, bool, Option<Vec<u32>>); 5] = [
+        (true, true, Some(vec![0, 6, 1])), // open DSML frame, limit 8
+        (false, true, Some(vec![7, 7])),   // reasoning preamble, limit 2
+        (false, true, None),               // no mask lane, limit 8
+        (true, true, Some(vec![0, 6, 1])), // open DSML frame, clamped limit 1
+        (false, true, None),               // invalid zero limit
+    ];
+    for (slot, (open, reasoning, text)) in specs.into_iter().enumerate() {
+        let (mut live, _, _) = crate::serve::tests::mtp_advanced_live(7, 7, 512, &[]);
+        live.slot = slot as i64;
+        let cfg = if open { &open_cfg } else { &auto_cfg };
+        let mut native = NativeStream::new(cfg.clone(), "call_");
+        if text.is_some() {
+            native.mask = MaskLane::new(cfg, reasoning, &[5], &[]);
+        }
+        live.native = Some(native);
+        let mut lane = live.mtp.clone().unwrap();
+        lane.lane.text = text.unwrap_or_else(|| vec![7, 7]);
+        lanes.push(lane);
+        group.push(live);
+    }
+    let plan = RoundPlan {
+        named: make_verifier(5, 40),
+        lengths: vec![Some(8), Some(2), Some(8), Some(1), Some(0)],
+        submitted: (0..5).collect(),
+        total_rows: 19,
+        width_reason: None,
+        probe: false,
+        ledger_decision: None,
+    };
+    serving
+        .prepare_split_masks_in_shadow(&plan, &lanes, &mut group)
+        .unwrap();
+    let early8 = super::shadow_masks::early_split_mask_rows(&plan, &group, 8);
+    assert_eq!(
+        early8.as_slice(),
+        &[false, true, true, true, false],
+        "only rows that never read packed_drafts publish in the Phase-1 shadow"
+    );
+    assert_eq!(
+        early8.invert().as_slice(),
+        &[true, false, false, false, true],
+        "late selection must be exact complement of early selection"
+    );
+    assert_eq!(
+        super::shadow_masks::early_split_mask_rows(&plan, &group, 1).as_slice(),
+        &[true, true, true, true, false],
+        "limit 1 never reads drafts even inside an open DSML frame"
+    );
+
+    // Calling publish_split_masks_selected when packed_masks is None returns Ok(false).
+    let mut no_mask_serving = replay_serving(false, &[], false);
+    assert!(!no_mask_serving
+        .publish_split_masks_selected(&plan, &lanes, &mut group, 8, early8.as_slice())
+        .unwrap());
+}

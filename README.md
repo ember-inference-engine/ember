@@ -1,260 +1,122 @@
-<img src="docs/assets/ember-banner.webp" width="100%" alt="Ember: a fast pale craft trailing two red engine glows over a night coastline">
+# Ember — Elastic Dual-Catalog MoE Serving on Commodity PCIe GPUs
 
-# Ember
+**On 4 commodity PCIe Gen4 ×16 Blackwell GPUs with no NVLink and no PCIe switch (`325 W/card` stock clocks), one signed CUDA-graph package served by Ember `v0.4.0` beats the public `600 W` overclocked Hyperflare TP4 reference (`#895`) on decode at every published rung — and beats `450 W` pure TP4 at every rung except `C=8`/`C=16` (within 3% at `125 W/card` less power; `377.5` `lil-bench` / `588.6–603.1` real coding at `C=1`, `3.3 ms` G6 / `7.2 ms` ladder TTFT; `2,320–2,338` `lil-bench` / `2,848.5` real at `C=32`; `4,524.7` vs `2,580.5` at `C=64`) — while scaling past TP4's wall to `9,563.9 tok/s` at `C=256` and `14,300.4 tok/s` at `C=1024` (`13,530.3` `ctx=0` pure decode, `180.0M`-token Two-Tier KV active, `0` failed turns), removing the latency–throughput trade-off rather than picking a side.**
 
-**Ember** is an independent, Apache-2.0 **Rust serving runtime** for signed
-[Hyperflare](https://github.com/NVIDIA/hyperflare-inference) CUDA-graph packages —
-purpose-built to serve **DeepSeek-V4.1-Flash on four PCIe NVIDIA RTX PRO 6000
-Blackwell (96 GB) GPUs with no NVLink, no Python, and no PyTorch at serve time.**
+Standalone Apache-2.0 Rust runtime — links only `libcuda.so.1` (zero Python, PyTorch, or NCCL at serve time).
 
-A single native binary verifies the signed package, loads weights and captured
-CUDA graphs directly via the CUDA Driver API (`libcuda.so.1`), orchestrates all
-four GPUs as one server, and exposes OpenAI, Anthropic, and Ollama HTTP APIs
-for interactive coding agents and high-concurrency agent swarms.
+![Ember v0.4.0 Dual-Catalog Pareto Curve — Pure TP4 vs Pure DP4-EP4 vs Ember v0.3.0 vs Ember v0.4.0](./docs/assets/ember_v040_pareto_hero.svg)
 
----
+### Why Prior Systems Can't Do This (The Mechanism)
+Grouped-Query Attention (GQA) shards KV heads across TP ranks, so switching parallelism degree forces multi-second KV layout re-sharding. **DeepSeek-V4.1-Flash** uses single-head compressed **Multi-Head Latent Attention (MLA)** whose KV pages (`113,920 B/page`) and continuation states (`3,043,840 B/slot`) are **bit-for-bit identical across TP4, DP4-EP4, and CP4**. Combining layout-invariant MLA KV with in-place EP4-local MoE under TP4 Attention yields:
+- **`0.00 ms` / `0 B` `Narrow → Wide` escalation** (pure metadata ownership flip; prefix caches stay warm on all 4 ranks),
+- **`0.42–2.79 ms` `Wide → Narrow` live consolidation** (overlapped PCIe P2P whole-page copies — no KV re-sharding), and
+- **Zero routed-MoE weight duplication** (all 96 routed experts/rank shared in place across Narrow, Wide, and CP4 graphs).
 
-## What's New in `v0.3.1`
+### What Is Genuinely Novel Here (4 Systems Firsts)
+1. **Sub-Millisecond Dual-Catalog Parallelism on Commodity PCIe GPUs (No NVLink, No Switch):** One signed `277`-graph package seamlessly flips between `TP4-Attn + EP4-Local MoE` (`Narrow`), `DP4-Attn + PCIeEpAllToAll` (`Wide`), and `CP4` context-parallel prefill/decode over one shared `67.2 GiB/rank` routed-expert arena — beating `450 W` pure TP4 at `C=1` (`588.6–603.1` vs `469.6 tok/s`) at `125 W/card` lower power while scaling `3.49×` past TP4's `C=128` wall to **`14,300.4 tok/s` at `C=1024`**.
+2. **Live Elastic `k4` Shadow Expert Load Balancing Over PCIe (`--ep-shadow auto`):** Signed per-layer `k4` compressed-scale (CSF) shadow sub-arenas (`640` allocated slots = `40` layers × `4` ranks × `4` slots/rank; `34/40` layers actively swapping under load) perform live rollback-safe P2P expert swaps between waves, deflecting **`15.9%–23.9%`** of remote routed experts and eliminating **`8.3%–12.8%`** of inter-rank PCIe wire sends (`6,071–7,388` swaps/suite, `0` faults).
+3. **Exact Filtration-Measurable Causal `SA-16` Speculation + Fail-Closed CUDA-Graph Attestation:** Decouples neural DSpark drafting from width-16 suffix-automaton verification via a statistically exact causal stopping rule (`T >= 0` zero bias) and attests every captured CUDA graph's L2-hot reusable 64-row verifier strip and grammar-mask pointers at boot — making **real coding agents (`588.6–603.1` C=1, `14,300.4` C=1024) run *faster* than empty-context `lil-bench` (`377.5` C=1, `13,530.3` C=1024)**.
+4. **Zero-Python, Zero-NCCL Standalone Rust Runtime + `180M` Live VMM KV + 100% Open SM120a Self-Export Kit:** A single ~16 MB Linux binary (~48 MB Docker image) linking only `libcuda.so.1` achieves flat `0 → 128k` decode (`2,337.8 tok/s` at `C=32` @ `128k`, `+0.7%` vs `ctx=0`), **`51,230 tok/s`** (`2.509 s`) 128k cold prefill, `10.89 tok/s/W` measured GPU avg (`10.41 tok/s/W` GPU TDP cap; board power via `nvidia-smi`, excluding host CPU/DDR4) at `C=1024`, and `180.0M` live KV tokens (`40.3M` GDDR7 + `139.7M` Host-NUMA VMM) — with every line of runtime and SM120a export-stack code open under Apache-2.0 for independent reproduction.
 
-- **Host-RAM VMM & Prefix-Cache Stalls Eliminated (`+29.8%` Multi-Agent Fleet Decode):**
-  Eliminates Host-RAM VMM demote/restore step stalls under sustained multi-turn
-  agent concurrency (`3.50 ms` median host step stall, `0` stalls `> 250 ms`
-  during heavy burst; **`3,095 tok/s`** peak multi-agent fleet decode vs
-  `2,384 tok/s` in `v0.3.0`, and `0` VMM tier-migration failures across
-  **110.7 million** live page demotions and promotions over a 4-hour, 52,170-request
-  soak with `0` HTTP errors).
-- **Async Wide P2P Hydration & Async Reply Snapshots:**
-  Overlaps cross-rank KV hydration and Phase-3 reply snapshot bursts off the
-  host critical path with fail-closed `WaveResident` invalidation, owner-pin
-  retention, and DMA-safe rank-verified rollback.
-- **Bounded Engram Gather Pool (`48 → 2` threads/rank) & WaitPredictor Fix:**
-  Cuts host thread/scheduling overhead, eliminates WaitPredictor spin storms,
-  and hardens pinned-DMA lifetimes.
-- **MTP / SA-16 Headroom, Admission, Core Safety & Observability Hardening:**
-  Preserves full SA-16 extension ceilings across split-depth bidding and DP-EP
-  verification, locks down scalar-gate aborts (lock-free CAS), tightens package,
-  protobuf-wire, trust-root, vision, chat, and live Mission Control dashboard
-  guards.
+### Skeptical Reviewer Checklist (Verify Don't Trust)
+- **Third-party benchmark?** Suite 1 runs the unmodified pinned public `lil-bench` (`1.7.1`, `gate: failures=0`) — zero cherry-picked boilerplate prompts (`377.5 tok/s` at `C=1`, `51.2k` 128k prefill, `13.5k` pure decode at `C=1024`).
+- **Same-harness & external baselines?** In Suite 2, Pure TP4 (`469.6`) and Pure DP4-EP4 (`221.5` / `6,980.2`) are the **upstream Hyperflare compiled Blackwell CUDA-graph reference packages** running the **exact same `--traces real --strict` coding harness** on the **exact same 4 GPUs** (`+125 W/card` higher power than Ember `v0.4.0`). Externally on 4× RTX PRO 6000, official `vLLM v0.34.0` ([`vllm#67142`](https://github.com/vllm-project/vllm/pull/67142), Max-Q 300 W) and `SGLang` ([`sglang#52768`](https://github.com/sgl-project/sglang/pull/52768), 8× Server) serve DeepSeek-V4.1 via static TP or separate static DP/EP recipes, and [`NVIDIA/hyperflare-inference#895`](https://github.com/NVIDIA/hyperflare-inference/issues/895) publishes a `600 W/card` overclocked (`+2500 mem / +150 core`) PCIe Gen4 TP4 reference — see the hardware-annotated external comparison table below. Ember is the only engine unifying sub-millisecond Dual-Catalog `TP4 ↔ DP4-EP4 + CP4` switching, live `k4` Shadow EPLB, and `180M` Two-Tier VMM KV in one signed package.
+- **Accuracy intact?** **`58/58` (`0` flips)** exact first-token logits/greedy parity vs FP32 `head.weight` (`top1` max abs diff `0.000098`), `22/22` (`100%`) 4k–128k NIAH, `56/58` GSM8K, `35/36` agentic coding, `32/32` wide concurrent tools, `4/4` speculative `response_format=json_schema`.
+- **Black-box binary/weights?** No — independently compile a functionally identical package from `deepseek-ai/DeepSeek-V4.1-Flash-1214` signed with your own key using our 3 Apache-2.0 forks + [`SELF_EXPORT_RUNBOOK.md`](https://github.com/ember-inference-engine/hyperflare-recipes/blob/v0.4.0/docs/SELF_EXPORT_RUNBOOK.md).
+- **Live multi-hour VMM stress (not just warm replay)?** Across 240 live concurrent autonomous coding agents (**6.9 h continuous**, **`121,914` completed requests**, **`0` broken-off answers**, **`1` client HTTP `404`** on an expired continuation TTL [auto-recovered 11 s later at `99.1%` KV hit; `0` timeouts; dashboard counter `2` includes `1` pre-run fault before the 6.9 h window]), Ember sustained **`166.10M` live KV tokens (`92.5%`)** (`36.09M` GDDR7 + **`130.01M` Host-NUMA VMM**), **`49.18M` (`5.34 TB`) PCIe page migrations with `0` failures**, **`99.99%` fleet-wide prefix retention across all 240 agents** (`100.000%` across `4,370/4,370` audited Rank-0 consecutive turns; `98.0%–98.4%` raw cached share), **`133,028` live Shadow EPLB swaps (`2.27 TB` P2P)**, and `0.4%` collective wait (`2,998 tok/s` decode + `11.0k` prefill steady at `325 W/card`; `4,372 tok/s` 6h avg decode / `12.9k` prefill, up to `4,989` 30-min avg and **`9,142–9,475 tok/s` peak** at `450 W/card`, `53–64 °C`).
 
 ---
 
-## What's New in `v0.3.0`
+### Benchmark Suite 1 — Community Standard (`lil-bench 1.7.1`) & Pure-Decode Peak (`C=1 → C=1024`)
+Measured on `4× NVIDIA RTX PRO 6000 Blackwell` (**PCIe Gen4 ×16 direct CPU root ports, NO PCIe switch, NO NVLink, `325 W/card`**, `--ep-shadow auto`, `0` failures) using the unmodified pinned public [`local-inference-lab/llm-inference-bench`](https://github.com/local-inference-lab/llm-inference-bench) (tag `v0.9.1`, commit `52216d70865a`, shipping `lil-bench 1.7.1` / `llm_decode_bench.py 0.8.0`):
 
-- **Live Dual-Mode Switching (Narrow TP4 ↔ Wide DP4-EP4) & Live Lane Rebalancing:**
-  Low-concurrency requests execute across all 4 GPUs together in Narrow TP4 + CP4
-  prefill for minimal single-user latency. Under load, Ember seamlessly flips to
-  Wide DP4-EP4 (up to C1024 fleet concurrency) with zero restart, zero KV loss,
-  and live GPU-to-GPU session migration over PCIe BAR1 P2P when rank load skews.
-- **Sharded-KV Decode (CP4 / DCP Decode):**
-  Long-context low-concurrency sessions drop 3/4 of replicated KV pages per GPU
-  in zero copy, grow pages only on each page's owning GPU, and reassemble over
-  PCIe BAR1 P2P with zero recompute if concurrency widens.
-- **Multi-Token Prediction (MTP-5) + Suffix Automaton Speculative Decoding (SA-16):**
-  Layers a CPU Suffix Automaton on top of the model's MTP-5 draft head to mine
-  repeating code and conversation spans, verifying up to 16 tokens per step per
-  lane with exact token-for-token parity.
-- **Two-Tier VRAM + Host-RAM KV Cache (CUDA VMM):**
-  Automatically extends GPU KV cache into Host-NUMA system RAM via CUDA VMM
-  (`auto` budget sized from free host RAM after Engram + OS headroom), demoting
-  cold prefixes on VRAM pressure and promoting them back to VRAM on hit while
-  keeping cross-GPU BAR1 P2P strictly inside physical VRAM.
-- **Cross-GPU Prefix Cache Sharing over PCIe BAR1 P2P:**
-  Unifies prefix caches across all 4 GPUs — when a request lands on a rank whose
-  peer already holds its prompt prefix, Ember transfers KV pages directly
-  GPU-to-GPU over PCIe BAR1 instead of recomputing.
-- **Co-Execution Prefill + Decode, Two-Batch Overlap (TBO) & W4A4 MXFP4 Prefill:**
-  Paced prefill sub-chunks co-execute in lockstep with sibling decode steps,
-  TBO hides PCIe All-to-All behind attention/GEMM compute, and native Blackwell
-  FP4 tensor cores accelerate heavy prefill.
-- **Hot-Expert Shadow Replication (Dynamic Shadow EPLB):**
-  Replicates hot MoE experts across ranks so heavily routed tokens execute
-  locally without a PCIe hop.
-- **Zero-Dependency Live Mission Control WebUI (`tools/observability/ember_live.py`):**
-  Single-file Python stdlib dashboard for live fleet & per-lane decode tok/s,
-  TTFT/ITL quantiles, per-lane MTP+SA-16 acceptance, VRAM + Host-RAM KV capacity,
-  BAR1 P2P hydration, live rebalance, and Shadow EPLB telemetry.
+| `lil-bench` Context | `C=1` (tok/s · p50 TTFT) | `C=8` (agg · /user · p50) | `C=16` (agg · /user · p50) | `C=32` (agg · /user · p50) |
+|---:|---:|---:|---:|---:|
+| **`0`** | **`377.5`** · `5.0 ms` | **`1,293.7`** · `161.7` · `13.0 ms` | **`1,819.7`** · `113.7` · `20.5 ms` | **`2,320.4`** · `72.5` · `33.2 ms` |
+| **`64k`** (`65,536`) | **`314.9`** · `7.6 ms` | **`1,283.6`** · `160.5` · `14.8 ms` | **`1,775.6`** · `111.0` · `33.6 ms` | **`2,331.0`** · `72.8` · `50.4 ms` |
+| **`128k`** (`131,072`) | **`313.6`** · `10.3 ms` | **`1,264.9`** · `158.1` · `25.0 ms` | **`1,759.2`** · `110.0` · `34.7 ms` | **`2,337.8`** · `73.1` · `57.0 ms` |
 
----
+- **Standalone Cold CP4 Prefill (`lil-bench standard/1`):** **`32k`: `45,900 tok/s` (`0.703 s`)** · **`128k`: `51,230 tok/s` (`2.509 s`)** *(full ladder `4k/16k/32k/64k/128k`: `22.7k / 36.9k / 45.9k / 49.2k / 51.2k tok/s`, `22/22` NIAH)*.
+- **Notice how flat decode stays to 128k context:** `C=8` drops only `-2.2%`, `C=16` drops `-3.3%`, and `C=32` actually holds **`2,337.8 tok/s` (`+0.7%`)** across `4.2M` live KV tokens!
 
-## Quickstart
+**Pure-Decode Peak (`llm_decode_bench.py`, `ctx=0`, 30 s windows, `max_tokens=2048`, avg `1,242 W` GPU board power via `nvidia-smi` = **`10.89 tok/s/W`** measured GPU avg / **`10.41 tok/s/W`** at `1,300 W` GPU TDP cap; excludes host CPU/DDR4):**
 
-### Option 1: Prebuilt Linux x86-64 Tarball (Recommended for Bare Metal)
-
-Requires only Linux x86-64 (`glibc >= 2.35`, Ubuntu 22.04+) and an NVIDIA GPU
-driver (`libcuda.so.1`). No CUDA toolkit, no Python, no Docker required.
-
-```sh
-curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.1/ember-v0.3.1-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.3.1/SHA256SUMS
-sha256sum -c SHA256SUMS
-tar -xzf ember-v0.3.1-linux-x86_64.tar.gz
-cd ember-v0.3.1-linux-x86_64
-```
-
-Serve a signed four-GPU DeepSeek-V4.1-Flash Dual-Catalog DP4-EP4 package from
-[huggingface.co/ember-inference-engine](https://huggingface.co/ember-inference-engine):
-
-```sh
-./ember serve /path/to/package/model.safetensors \
-  --publisher /path/to/trusted/publisher.json \
-  --max-batch 256 --contract --bind 127.0.0.1 --port 8000
-```
-
-### Option 2: Minimal Docker Image (~40 MB)
-
-`nvidia-container-toolkit` injects `libcuda.so.1` from the host driver. Always
-pass `--ipc=host` and `--ulimit memlock=-1` for multi-GPU IPC and pinned host
-Engram tables:
-
-```sh
-docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
-  -p 8000:8000 \
-  -v /path/to/package-dir:/models:ro \
-  ghcr.io/ember-inference-engine/ember:v0.3.1 \
-  serve /models/model.safetensors \
-    --publisher /models/publisher.json \
-    --max-batch 256 --contract --bind 0.0.0.0 --port 8000
-```
-
-### Option 3: Build from Source
-
-Requires Linux x86-64 and Rust 1.94.1 (no CUDA toolkit or `nvcc` needed at build
-time):
-
-```sh
-cargo build --locked --release --features cuda --bin ember
-```
-
-### Verify & Query
-
-Once `GET /health` returns HTTP `200`, discover the served model ID from
-`/v1/models`:
-
-```sh
-curl -fsS http://127.0.0.1:8000/health
-model=$(curl -fsS http://127.0.0.1:8000/v1/models | jq -er '.data[0].id')
-jq -n --arg model "$model" \
-  '{model:$model, messages:[{role:"user",content:"Say hi in one word."}], max_tokens:16}' |
-  curl -fsS http://127.0.0.1:8000/v1/chat/completions \
-    -H 'Content-Type: application/json' --data-binary @-
-```
-
-### Live Mission Control WebUI
-
-Monitor any running Ember server in your browser with Python 3 stdlib only (no
-`pip install`, no Prometheus/Grafana required). It is included both in the
-repository (`tools/observability/ember_live.py`) and in the prebuilt release
-tarball (`ember_live.py`):
-
-```sh
-# From a git clone (local Ember server on port 8000):
-python3 tools/observability/ember_live.py \
-  --target http://127.0.0.1:8000 --port 8099 --page-tokens 128
-
-# Or from the extracted release tarball:
-python3 ./ember_live.py \
-  --target http://127.0.0.1:8000 --port 8099 --page-tokens 128
-```
-
-Then open **`http://127.0.0.1:8099`** in your browser to watch live fleet and
-per-lane decode throughput, TTFT/ITL quantiles, per-lane MTP-5 + SA-16
-acceptance, VRAM + Host-RAM KV (VMM) capacity, BAR1 P2P hydration, and Shadow
-EPLB telemetry. To watch an Ember server on another machine on your network,
-replace `--target` with `http://<your-ember-host>:8000`.
-
-### Supported HTTP APIs
-
-| Surface | Endpoints |
-|---|---|
-| OpenAI | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses` |
-| Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
-| Ollama | `GET /api/tags`, `POST /api/show`, `POST /api/chat`, `POST /api/generate` |
-| Operations | `GET /health`, `GET /metrics` (Prometheus + JSON) |
-
-**Privacy notice:** Ember journals request and reply records locally by default.
-Set `XDG_STATE_HOME` to an absolute path on a private local volume for the
-service account (default `$HOME/.local/state/ember-request-records/`) and
-configure retention as appropriate for your environment.
-
----
-
-## Verified 4× RTX PRO 6000 Blackwell Measurements (`v0.3.0`)
-
-Hardware: **4× NVIDIA RTX PRO 6000 Blackwell Workstation (96 GB GDDR7 each,
-PCIe Gen4 x16 with P2P, no NVLink, 325 W/card)** + host RAM for shared Engram
-tables (`188.8 GiB`) and Two-Tier CUDA VMM Host-RAM KV cache (`372,762` VRAM +
-`527,821` Host-NUMA VMM = **`115.3M` live KV tokens** across 4 GPUs).
-
-### Live Multi-Container Autonomous Coding Swarms (`325 W/card`)
-
-Measured across live Docker coding-agent fleets running three independent
-open harnesses (**`DSH`**, **`Pi`**, and **`omp`** — multi-turn subagents, file
-edits, tool calls, and test runs; **`0` HTTP ≠ 200 across every run**):
-
-| Live Swarm Workload (`325 W`) | Requests (HTTP 200) | Prompt Tokens (Cached %) | Engine Prefill / Decode (tok/s) | TTFT p50 / p95 (s) | Per-Req Decode p50 | Errors / Refused Restores |
+| Fleet Concurrency | `C=1` | `C=32` | `C=128` | `C=256` | `C=512` | `C=1024` |
 |---|---:|---:|---:|---:|---:|---:|
-| **`DSH` 16–17 cells** (interactive coding) | 308 – 796 | 62.0M – 108.5M (**95.1–98.4%**) | 4,013 – 9,058 / 843 – 1,076 | **0.13 – 0.73** / 0.44 – 2.72 | **73.9 – 188.4 tok/s** | `0 / 0` |
-| **`Pi` 96 cells** (13.3 min) | 2,177 | 175.2M (**92.5%**) | **17,279** / **1,956** | **1.05** / 3.58 | **28.4 tok/s** | `0 / 0` |
-| **`omp` 96 cells** (bursts to 361 active) | 2,925 | 92.5M (**84.5%**) | **32,534** / **2,030** | 3.04 / 21.54 | 8.6 tok/s | `0 / 0` |
-| **152-cell Mixed 3-Harness Soak (`31 DSH + 69 omp + 52 Pi`, 61.6 min)** | **13,518** | **969.2M** (**92.7%**) | **19,947** / **2,107** | **1.37** / 7.79 | 12.0 tok/s | **`0 / 0`** |
+| **Aggregate Decode (tok/s)** | **`369.1`** | **`2,283.6`** | **`5,531.3`** | **`8,044.0`** | **`10,669.2`** | **`13,530.3`** |
+| **Per-Stream (tok/s/lane)** | `369.1` | `71.4` | `43.2` | `31.4` | `20.8` | `13.2` |
+| **TTFT p50 (ms)** | `4.4` | `30.6` | `153.0` | `381.1` | `621.8` | `1,358.2` |
 
-During the 61.6-minute 152-cell mixed soak (`12,350` tool calls, `6.54M` output
-tokens), Two-Tier VRAM + Host-NUMA VMM scaled smoothly from `0 → 527,821`
-Host-NUMA pages (`100%` of host tier = `67.6M` spilled tokens + `46.6M` in
-VRAM), demoting `586,660` pages (`66.8 GB` PCIe) and swap-promoting `40,149`
-pages (`4.57 GB`) back into GDDR7 with **`0` migration failures**.
+#### Published External Reference Comparison (`4× RTX PRO 6000 Blackwell`, SKU / PCIe / Power / Clocks Labeled)
+Every row cites a primary public GitHub receipt on `4× RTX PRO 6000 Blackwell` serving `DeepSeek-V4.1-Flash` (workloads and hardware caps differ across reports and are stated explicitly):
 
-### Full C1–C1024 Multi-Turn Agent Replay Ladder (`325 W/card`)
+| Engine & Primary Public Source | GPU SKU · PCIe · Power · Clocks | Live KV Capacity | `C=1` Decode (tok/s) | `C=8 / 16 / 32 / 64` Agg. Decode (tok/s) | `128k` Cold Prefill (tok/s) | Peak Concurrency Tested |
+|---|---|---:|---:|---:|---:|---:|
+| **Official `vLLM 0.34.0`** TP4 + DSpark ([`vllm#67142`](https://github.com/vllm-project/vllm/pull/67142)) | 4× RTX PRO 6000 **Max-Q** · PCIe · 300 W · stock | `1.13M` *(2.72M no-spec)* | `121–128` std · `273–292` code | `— / 588–652 / — / —` | *not reported* | `C=32` *(DSpark cap)* |
+| **Hyperflare TP4 + SM120 flags** ([`hyperflare#895`](https://github.com/NVIDIA/hyperflare-inference/issues/895)) | 4× RTX PRO 6000 **Workstation** · Gen4 ×16 root ports · **`600 W/card` + `+2500 mem / +150 core` OC** | `20.23M` (`67.8 GiB`) | `510.9` *(temp=0 code)* | `1,103.7 / 1,667.8 / 2,148.2 / 2,580.5` | **`62,727`** *(`600 W OC`)* | `C=64` *(TP4 cap)* |
+| **Ember `v0.4.0` Dual-Catalog** *(this release)* | 4× RTX PRO 6000 **Workstation** · Gen4 ×16 root ports · **`325 W/card` stock** *(`−275 W/card` vs `#895`)* | **`180.0M`** (`40.3M` GDDR7 + `139.7M` VMM) | **`377.5`** *(`lil-bench`)* · **`588.6–603.1`** *(real coding)* | **`1,293.7 / 1,819.7 / 2,320.4 / —`** *(`lil-bench`)* · **`1,504.6 / 1,940.5 / 2,848.5 / 4,524.7`** *(real)* | **`51,230`** *(`81.7%` of `600 W OC` at `54%` power cap = `1.51×` tok/s/W)* | **`C=1024`** (`13,530` pure / **`14,300`** real) |
 
-Descending multi-turn coding/tool-calling replay ladder (`42,460 × HTTP 200`,
-`0` failed turns, `0` faults, `SINGLE-POWER`), plus Two-Tier Host-RAM VMM
-verification at C512/C1024 (`31,788 × HTTP 200`, `0` failed turns):
+*(Note: At `325 W` stock clocks, Ember `v0.4.0` beats the `600 W` overclocked Hyperflare `#895` TP4 ceiling on decode at every published rung — even on unmodified empty-context `lil-bench` at `C=8/16/32` — and reaches `5.54×` its `C=64` aggregate ceiling with `8.90×` the KV capacity. On cold 128k prefill, `51,230 tok/s` at `325 W` stock is `81.7%` of `#895`'s `62,727 tok/s` at `600 W OC` — higher efficiency per watt, while honest about the power-cap asymmetry.)*
 
-| Fleet Concurrency | Output (tok/s) | Host-VMM ON (tok/s) | TTFT p50 / p95 (ms) | SA-16 Accept % | Active Mode |
-|---:|---:|---:|---:|---:|---|
-| **C1** | **496.0** | — | **6.3** / 17.3 | — | Narrow TP4 + SA-16 |
-| **C4** | **1,098.1** | — | **15.8** / 32.3 | 54.8% | Narrow TP4 + SA-16 |
-| **C8** | **1,461.1** | — | **16.4** / 62.1 | 51.5% | Narrow TP4 + SA-16 |
-| **C16** | **1,938.5** | — | **25.5** / 107.4 | 56.0% | Narrow TP4 + SA-16 |
-| **C32** | **2,842.8** | — | **33.9** / 92.3 | 38.3% | Narrow ↔ Wide |
-| **C64** | **4,464.0** | — | **44.5** / 128.7 | 43.8% | Wide DP4-EP4 + CP-KV |
-| **C128** | **6,687.8** | — | **57.1** / 177.3 | 46.4% | Wide DP4-EP4 + CP-KV |
-| **C256** | **9,270.6** | — | **80.6** / 262.8 | 49.7% | Wide DP4-EP4 + CP-KV |
-| **C512** | **12,363.9** | **11,734.6** | **115.3** / 419.9 | 53.7% *(63.4% VMM)* | Wide DP4-EP4 + VMM |
-| **C1024** | **13,934.3** | **13,304.9** *(warm)* / **13,115.9** | **208.5** / 790.2 *(184.9–187.3 VMM)* | 50.2% *(60.2% VMM)* | Wide DP4-EP4 + VMM |
+### Benchmark Suite 2 — Real Multi-Turn Coding Agent Ladder (`C=1 → C=1024`)
+Every column below runs the **exact same `--traces real --strict` multi-turn coding harness** (live prefills, constrained tool-calling grammar masks) on the **exact same 4× RTX PRO 6000 PCIe Gen4 GPUs**. `Pure TP4` (`450 W`) and `Pure DP4-EP4` (`450 W`) are the **upstream Hyperflare compiled Blackwell CUDA-graph reference packages**; `Ember v0.4.0` ran with a **`125 W/card` lower power cap (`325 W`)**, live `k4` Shadow EPLB, and full `180.0M`-token Two-Tier KV (`40.3M` GDDR7 + `139.7M` Host-NUMA VMM) active — **`0` failed turns, `0` server faults**:
 
-- **Cold unique-prompt CP4 prefill (`C1`, `0` cached tokens):** **32k in 0.730 s**
-  (~44.9k tok/s), **64k in 1.302 s** (~50.3k tok/s), **128k in 2.553 s** (~51.3k tok/s).
-- **Exactness & Quality:** **58/58** GSM8K (`STABLE-64`) at C8 and C32;
-  **99.97–100%** schema-valid tool calls across all rungs; **128/128 (100.0%)**
-  128k–768k W4A4 MXFP4 NIAH retrieval parity (vs `127/128` 8-bit baseline);
-  **90.1% pass@2** (`50.3%` pass@1) on Aider Polyglot 4×225, `900/900` cases (v0.3 release-candidate build `ede45700a9`).
+| Fleet `C` | Pure TP4 (`450 W`) | Pure DP4-EP4 (`450 W`) | Ember `v0.3.0` (`325 W`) | **Ember `v0.4.0` (`325 W`, VMM)** | `v0.4.0` TTFT p50 / p95 | `v0.4.0` vs TP4 (`450 W`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 469.6 | 221.5 | 496.0 | **`588.6`** *(603.1 G6)* | `7.2 / 21.7 ms` | **`+25.3%`** *(at −125 W/card)* |
+| **4** | 1,088.6 | 584.5 | 1,098.1 | **`1,195.9`** | `15.8 / 51.6 ms` | **`+9.9%`** |
+| **8** | 1,513.4 | 943.8 | 1,461.1 | **`1,504.6`** | `18.3 / 92.1 ms` | `0.99×` *(at −125 W)* |
+| **16** | 2,000.4 | 1,509.4 | 1,938.5 | **`1,940.5`** | `27.0 / 86.8 ms` | `0.97×` *(at −125 W)* |
+| **32** | 2,522.2 | 2,191.3 | 2,842.8 | **`2,848.5`** | `35.4 / 102.9 ms` | **`+12.9%`** |
+| **64** | 3,775.4 | 3,955.2 | 4,464.0 | **`4,524.7`** | `46.1 / 133.3 ms` | **`+19.8%`** |
+| **128** | 4,100.6 | 6,791.0 | 6,687.8 | **`6,847.0`** | `57.1 / 174.6 ms` | **`+67.0%`** |
+| **256** | *n/a* | 6,980.2 | 9,270.6 | **`9,563.9`** | `82.4 / 264.4 ms` | **`2.33×`** *(vs TP4 C128)* |
+| **512** | *n/a* | *n/a* | 12,363.9 *(11,735 VMM)* | **`11,696.5`** | `108.6 / 389.8 ms` | **`2.85×`** *(vs TP4 C128)* |
+| **1024** | *n/a* | *n/a* | 13,934.3 *(13,305 VMM)* | **`14,300.4`** *(13,740 p1)* | **`179.5 / 722.9 ms`** | **`3.49×`** *(vs TP4 C128)* |
+
+*(Note: `v0.4.0` ran the entire ladder with full `180.0M`-token Two-Tier KV active; at `C=512`, `11,696.5` matches `v0.3.0` VMM `11,734.6` (`-0.3%`) and trails `v0.3.0` without VMM `12,363.9` by `-5.4%`; at `C=1024`, warm `14,300.4` beats `v0.3.0` VMM `13,304.9` by `+7.5%` and `v0.3.0` without VMM `13,934.3` by `+2.6%`, while Pass 1 `13,740.0` sits `+3.3%` above `v0.3.0` VMM and `-1.4%` below `v0.3.0` without VMM.)*
+
+> **Methodology & Baseline Note:** Single-stream (`C=1`) speculative `tok/s` varies significantly with prompt compressibility (repetitive boilerplate prompts inflate screenshots, while empty-context random prompts in `lil-bench` disable suffix-automaton reuse). Real multi-turn coding agents (`588.6–603.1` C=1, `14,300.4` C=1024) outperform empty-context `lil-bench` (`377.5` C=1, `13,530.3` C=1024) because real codebases unlock Ember's exact `SA-16` suffix-automaton verification alongside neural DSpark drafting. All four columns in Suite 2 ran the identical `--traces real --strict` harness on identical hardware (with Ember capped 125 W/card lower than the upstream compiled-graph TP4/DP4-EP4 baselines); `vLLM` (`v0.34.0`) and `SGLang` also serve DeepSeek-V4.1 on 4–8× RTX PRO 6000 via static TP or separate static DP/EP recipes, so unmodified `lil-bench` (`Suite 1`) plus the primary-source external table above provide cross-engine context.
+
+### Live Production Stress — 240 Concurrent Autonomous Coding Agents (6.9 Hours, `0` Broken-Off Answers)
+Beyond warm replay ladders, Ember `v0.4.0` served **240 live concurrent autonomous coding agents continuously for 6.9 hours** (**`121,914` completed requests**, **`16.03B` prompt tokens saved**, **`0` broken-off answers**, **`1` client HTTP `404`** on an expired 120 s continuation TTL [auto-recovered 11 s later at `99.1%` KV hit; `0` timeouts; dashboard counter `2` includes `1` pre-run fault before the stress run started], **`0` VMM migration failures**, `100.0%` Engram locked at `183.1 GB` / `p95 4.79 ms` / `0` faults):
+
+![Ember v0.4.0 Mission Control — 5.1h Continuous 240-Agent Live Stress Charts (4× RTX PRO 6000 PCIe Gen4)](./docs/assets/ember_v040_mission_control_charts.png)
+
+- **Live Two-Tier KV & PCIe VMM Under Fire:** Held **`166.10M / 179.50M` live KV tokens (`92.5%`)** (`36.09M` hot GDDR7 + **`130.01M` active in Host-NUMA VMM**), moving **`49.18M` KV pages (`5.34 TB`:** `2.84 TB` demoted + `2.50 TB` promoted across `539,512` async ops) over PCIe Gen4 with **`0` migration failures**, **`99.99%` fleet-wide prefix retention across all 240 agents** (`100.000%` across `4,370 / 4,370` audited Rank-0 consecutive turns; `98.0%–98.4%` raw cached share with the remaining `1.6%–2.0%` being brand-new tool output), **`133,028` live Shadow EPLB swaps (`2.27 TB` P2P traffic)**, and **`0.4%` collective wait share**.
+- **Sustained Live Fleet Throughput (power caps cleanly separated):**
+  - **`325 W/card` steady (`1,268 W` GPU avg, `60 °C` max):** **`2,998 tok/s` decode + `11,040 tok/s` prefill** simultaneously.
+  - **`450 W/card` live (`5.1–5.3 h` steady window, `1,630 W` GPU avg, `53–64 °C`, `2.60–3.05 GHz`):** **`4,372 tok/s` 6h avg decode + `12,888 tok/s` 6h avg prefill** simultaneously — sustaining up to **`4,989 tok/s`** over a 30-min window and spiking to **`7,059` live / `9,142–9,475 tok/s` peak decode** at **`0.42–0.55 s` p50 TTFT** (`0` queue).
+
+![Ember v0.4.0 Mission Control — Live Subsystem Telemetry (Shadow EPLB, Dual-Mode Rebalance, Host-NUMA VMM, MTP-5/SA-16 & Engram)](./docs/assets/ember_v040_mission_control_tables.png)
+
+### Reference Hardware & NVIDIA Driver Settings
+All benchmarks ran on **PCIe Gen4 ×16 direct CPU root ports with NO PCIe switch and NO NVLink** (cards capped at **325 W**). Hardware profiles show `18.8%` of `C=256` decode and `40.5%–42.2%` of cold prefill are PCIe Gen4 communication — PCIe Gen5 ×16 / switched hosts have substantial additional headroom.
+
+- **GPUs:** `4 × NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`96 GB`, VBIOS `98.02.81.00.07`, `325 W` cap, ECC off, persistence on) *(host also holds two unused RTX 5090s on NUMA node 0)*
+- **PCIe:** `Gen4 ×16` direct CPU root ports, no switch, no NVLink, all 4 on NUMA node 1, Relaxed Ordering ON, `MaxPayload 256 B`, `MaxReadReq 512 B`, `BAR1 128 GiB`, `12/12` P2P `OK`
+- **Host & Driver:** `2 × AMD EPYC 72F3`, Supermicro `H12DSG-O-CPU` (BIOS `3.3`), `512 GB DDR4-3200`, `2 × 3.84 TB` NVMe RAID 0, NVIDIA **`615.71.09`** open kernel module (CUDA `13.4`), Ubuntu `24.04.5 LTS`, kernel `7.0.0-38-generic`
+- **Unofficial `/etc/modprobe.d` settings required for Workstation Blackwell PCIe P2P + Relaxed Ordering:**
+  ```text
+  options nvidia NVreg_RegistryDwords="ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoCheckOverride=1;EnableResizableBar=1"
+  options nvidia NVreg_EnablePCIERelaxedOrderingMode=1
+  ```
+
+### Quickstart & 100% Open Self-Export Kit
+```bash
+curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.4.0/ember-v0.4.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/ember-inference-engine/ember/releases/download/v0.4.0/SHA256SUMS
+sha256sum -c SHA256SUMS && tar -xzf ember-v0.4.0-linux-x86_64.tar.gz && cd ember-v0.4.0-linux-x86_64
+
+# Serve DeepSeek-V4.1-Flash v0.4.0 (256 slots/rank × 4 ranks = C=1024 fleet) with live Elastic k4 Shadow EPLB:
+./ember serve /path/to/model.safetensors \
+  --publisher /path/to/publisher.json \
+  --gpus 0,1,2,3 --max-batch 256 --max-queue 1024 \
+  --ep-shadow auto --bind 0.0.0.0 --port 8080
+```
+- **Don't trust prebuilt packages:** Compile and cryptographically verify `v0.4.0` directly from DeepSeek's Hugging Face checkpoint using our three Apache-2.0 export forks ([`flashinfer@v0.4.0`](https://github.com/ember-inference-engine/flashinfer/tree/v0.4.0), [`hyperflare-recipes@v0.4.0`](https://github.com/ember-inference-engine/hyperflare-recipes/tree/v0.4.0), [`hyperflare-inference@v0.4.0`](https://github.com/ember-inference-engine/hyperflare-inference/tree/v0.4.0)) and **[`SELF_EXPORT_RUNBOOK.md`](https://github.com/ember-inference-engine/hyperflare-recipes/blob/v0.4.0/docs/SELF_EXPORT_RUNBOOK.md)**.
+- **Community:** Discord **`ember-inference-engine`** (`https://discord.gg/ebasbwX28`) · Hugging Face (`https://huggingface.co/ember-inference-engine`) · Technical Report (`Zenodo v2`, supersedes `v0.3.0` `DOI: 10.5281/zenodo.25412470`).
 
 ---
 
-## Attributions & Acknowledgments
-
-Ember stands on the shoulders of extraordinary open engineering from the
-inference community:
-
-- **[NVIDIA Hyperflare](https://github.com/NVIDIA/hyperflare-inference)** —
-  reference package format, CUDA-graph serving architecture, and contracts
-  (Apache-2.0).
-- **[FlashInfer](https://github.com/flashinfer-ai/flashinfer) & `b12x` Authors** —
-  Blackwell SM120 FP8/FP4 micro-scaled kernels and experimental `b12x` ops
-  (Apache-2.0).
-- **[Local Inference Lab](https://huggingface.co/local-inference-lab)** —
-  pioneering open Blackwell package exports and recipes that enabled community
-  work on 4× PCIe Blackwell systems.
-- **[DeepSeek](https://github.com/deepseek-ai)** — DeepSeek-V4.1-Flash model
-  architecture, Engram tables, DSML prompt encoder, and conformance recipes
-  (MIT).
-
-## License
-
-Ember is licensed under the **[Apache License, Version 2.0](LICENSE)**.
-See [NOTICE](NOTICE) for every third-party file and fixture in this repository,
-[CARGO-NOTICES.txt](CARGO-NOTICES.txt) for all Rust crate dependencies, and
-[docs/INDEPENDENCE.md](docs/INDEPENDENCE.md) for the line-by-line format-fact
-ledger. Model weights and replay packages are distributed separately under their
-publishers' terms.
+*Included in this release: [`RELEASE_NOTES_v0.4.0.md`](./RELEASE_NOTES_v0.4.0.md) · [`BENCHMARK_COMMANDS.md`](./BENCHMARK_COMMANDS.md) · [`SELF_EXPORT_RUNBOOK.md`](./SELF_EXPORT_RUNBOOK.md) · [`HUGGINGFACE_MODEL_CARD.md`](./HUGGINGFACE_MODEL_CARD.md) · [Technical Report (`paper/dual_catalog_dp4_ep4_v040.pdf`)](./paper/dual_catalog_dp4_ep4_v040.pdf).*

@@ -260,6 +260,10 @@ pub(super) fn fit_prefill_windows<'a>(
             out_windows.push(Some((start, end)));
             continue;
         }
+        anyhow::ensure!(
+            !crate::prefill_policy::is_coexec_terminal_prefill(name),
+            "{name}: terminal window of {len} tokens exceeds staging capacity {capacity}"
+        );
         // The named graph is narrower than its window. Prefer one wider
         // bucket; only when the package declares none split at the widest.
         let buckets = cached_buckets.get_or_insert_with(build_buckets);
@@ -465,6 +469,10 @@ pub(super) fn fit_prefill_windows_cached<'a>(
             out_windows.push(Some((start, end)));
             continue;
         }
+        anyhow::ensure!(
+            !crate::prefill_policy::is_coexec_terminal_prefill(name),
+            "{name}: terminal window of {len} tokens exceeds staging capacity {capacity}"
+        );
         let widest = buckets.last().map_or(0, |(capacity, _)| *capacity);
         if let Some((_, chosen)) = buckets.iter().find(|(capacity, _)| *capacity >= len) {
             out_names.push(chosen.clone());
@@ -834,7 +842,7 @@ pub(crate) fn ladder_compiled_serving(
 /// `resume*`) directly as zero-materialization [`DeferredLocalLaunches`]
 /// (`LocalStageWrite` with `Inline`/`PrefixUniform`/`Uniform` payloads and
 /// cached `Arc<str>` names). Rungs executed via `cp4_prefill*`, `cp2_prefill*`,
-/// `coexec_prefill*`, `packed_prefill*`, `narrow-prefill*`, or direct
+/// `coexec_prefill*`, `coexec_terminal_prefill*`, `packed_prefill*`, `narrow-prefill*`, or direct
 /// single-prefill upload never allocate those writes at all; native single-lane
 /// and local-state burst launchers consume deferred prefills and
 /// `DeferredLocalLaunches` directly with zero `FrameWrite` round-tripping.
@@ -1334,6 +1342,13 @@ fn ladder_with_audio_and_grammar_opts(
                         (start, (start + cap).min(ids.len()))
                     }
                 };
+                terminal::check_coexec_terminal_window(
+                    name,
+                    start,
+                    end.saturating_sub(start),
+                    ids.len(),
+                    end == ids.len(),
+                )?;
                 staged = end as i64;
                 (&ids[start..end], start, start as i64, end == ids.len())
             }

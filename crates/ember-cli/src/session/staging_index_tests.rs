@@ -1,4 +1,7 @@
-use super::{record_layout, staging_va, StagingIndex};
+use super::{
+    feedback_row_bound_for_slot, feedback_row_bound_for_slots, record_layout, staging_va,
+    StagingIndex,
+};
 use ember_core::manifest::{Backing, Memory, SchedulerBuffer};
 
 fn gb202_directory() -> ember_core::Directory {
@@ -312,4 +315,76 @@ fn sa_extension_buffers_index_valid_layout_and_refuse_misbacked_planes() {
         offset: 1024,
     };
     assert!(StagingIndex::new(&plan, &mapped_limits_dir).sa_extension.is_none());
+}
+
+#[test]
+fn bounded_feedback_frames_cover_active_rows_inside_the_stack_fast_path() {
+    // Build a package-shaped feedback buffer with the full signed request-slot
+    // extent (512 rows x 5 drafts) that makes the whole frame 10,240 B, above
+    // the 4,096 B mapped-host stack fast-path limit. A C=128 packed wave only
+    // reads its 32 proposal rows (640 B) and a C=1 wave one row (20 B).
+    let dir = gb202_directory();
+    let mut plan = ember_core::LoadPlan::build(&dir).unwrap();
+    assert!(!plan.allocations.is_empty());
+    let device = plan.allocations[0].name.clone();
+    const FRAMES: usize = 2;
+    const LANES: usize = 512;
+    const DEPTH: usize = 5;
+    let table_bytes = FRAMES * LANES * DEPTH * 4;
+    plan.buffers.push(ember_core::plan::BufferBinding {
+        name: "proposal_confidence".into(),
+        capacity: table_bytes as u64,
+        dtype: "float32".into(),
+        shape: vec![FRAMES as u64, LANES as u64, DEPTH as u64],
+        device: Some(device),
+        offset: Some(0),
+        arena_selector: None,
+    });
+    // No scheduler entry is needed for the cached plan-buffer feedback fast path.
+    let index = StagingIndex::new(&plan, &dir);
+    let full = index
+        .feedback_frame_span_cached("proposal_confidence", 0)
+        .unwrap()
+        .expect("declared feedback buffer");
+    assert_eq!(full.2, LANES * DEPTH * 4, "full frame is above 4 KiB");
+    assert!(full.2 > 4096);
+    for (rows, expected_len) in [
+        (1usize, DEPTH * 4),
+        (32usize, 32 * DEPTH * 4),
+        (LANES, LANES * DEPTH * 4),
+        (usize::MAX, LANES * DEPTH * 4),
+    ] {
+        let (cap, _va, len, _mapped) = index
+            .feedback_frame_span_cached_rows("proposal_confidence", 0, rows)
+            .unwrap()
+            .expect("declared feedback buffer");
+        assert_eq!(cap, DEPTH);
+        assert_eq!(len, expected_len, "rows={rows}");
+    }
+    let c128_len = index
+        .feedback_frame_span_cached_rows("proposal_confidence", 0, 32)
+        .unwrap()
+        .unwrap()
+        .2;
+    let c1_len = index
+        .feedback_frame_span_cached_rows("proposal_confidence", 0, 1)
+        .unwrap()
+        .unwrap()
+        .2;
+    assert_eq!(c128_len, 32 * DEPTH * 4);
+    assert!(c128_len <= 4096, "C=128 feedback frame uses stack path");
+    assert!(c1_len <= 4096, "C=1 feedback frame uses stack path");
+    // Frame axis still advances by the full declared frame stride.
+    let frame1 = index
+        .feedback_frame_span_cached_rows("proposal_confidence", 1, 32)
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame1.1, full.1 + (LANES * DEPTH * 4) as u64);
+
+    assert_eq!(feedback_row_bound_for_slots(&[]), 1);
+    assert_eq!(feedback_row_bound_for_slots(&[0]), 1);
+    assert_eq!(feedback_row_bound_for_slots(&[0, 31]), 32);
+    assert_eq!(feedback_row_bound_for_slot(-1), 1);
+    assert_eq!(feedback_row_bound_for_slot(0), 1);
+    assert_eq!(feedback_row_bound_for_slot(7), 8);
 }

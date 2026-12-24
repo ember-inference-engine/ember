@@ -22,6 +22,7 @@ struct MockLiveVmmBackend {
     fail_stream_wait: bool,
     fail_event_sync: bool,
     sync_events: Vec<u64>,
+    event_sync_recorded_counts: Vec<usize>,
     stream_syncs: Vec<u64>,
 }
 
@@ -37,6 +38,7 @@ impl MockLiveVmmBackend {
             fail_stream_wait: false,
             fail_event_sync: false,
             sync_events: Vec::new(),
+            event_sync_recorded_counts: Vec::new(),
             stream_syncs: Vec::new(),
         }
     }
@@ -87,6 +89,8 @@ impl VmmCopyBackend for MockLiveVmmBackend {
         }
         self.completed_events.insert(event);
         self.sync_events.push(event);
+        self.event_sync_recorded_counts
+            .push(self.recorded_events.len());
         Ok(())
     }
 
@@ -146,7 +150,7 @@ fn make_cached_entry(
     let stored_pages = pages.len();
     CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -1790,7 +1794,7 @@ fn live_vmm_promotion_hides_unsettled_root_and_descendant_from_wide_p2p_until_gp
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         serving.rank,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         serving.page_tokens.max(1),
         serving.mtp,
@@ -2280,6 +2284,25 @@ fn settle_vmm_promotions_for_peer_read_drains_unsettled_and_republishes_dual_mod
     assert!(runtime.has_unsettled_promotions());
     assert!(runtime.is_slot_promotion_unsettled(10));
     assert!(runtime.is_slot_promotion_unsettled(11));
+    let mut unsettled_slots = runtime.unsettled_promoted_slots();
+    unsettled_slots.sort_unstable();
+    assert_eq!(unsettled_slots, vec![10, 11]);
+    let mut expected_promoted_pages: Vec<u32> = serving
+        .cached
+        .iter()
+        .flat_map(|entry| entry.pages.iter())
+        .filter(|&&pid| pid >= 0 && u64::try_from(pid).is_ok_and(|pid| pid < 16))
+        .map(|&pid| u32::try_from(pid).unwrap())
+        .collect();
+    expected_promoted_pages.sort_unstable();
+    expected_promoted_pages.dedup();
+    assert_eq!(expected_promoted_pages.len(), 4);
+    let (promoted_pages, complete) = runtime.unsettled_promoted_page_ids();
+    assert!(
+        complete,
+        "hit-promotion events must capture exact destination pages"
+    );
+    assert_eq!(promoted_pages, expected_promoted_pages);
     assert_eq!(
         dm.parked_checkpoint_count(),
         0,
@@ -3625,7 +3648,7 @@ fn pure_cold_vmm_demotion_retires_dual_mode_snapshot_and_non_snapshot_in_ok_with
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         0,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         16,
         serving.mtp,
@@ -3665,7 +3688,7 @@ fn pure_cold_vmm_demotion_retires_dual_mode_snapshot_and_non_snapshot_in_ok_with
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         0,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         16,
         serving.mtp,
@@ -4477,7 +4500,7 @@ fn unsettled_hit_promotion_and_l2_eviction_keep_wide_parked_sync_warm_in_ok_unti
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         0,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         16,
         serving.mtp,
@@ -4505,7 +4528,7 @@ fn unsettled_hit_promotion_and_l2_eviction_keep_wide_parked_sync_warm_in_ok_unti
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         0,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         16,
         serving.mtp,
@@ -4545,7 +4568,7 @@ fn unsettled_hit_promotion_and_l2_eviction_keep_wide_parked_sync_warm_in_ok_unti
     dm.sync_rank_wide_parked_checkpoints_with_sources(
         0,
         serving.cached_head_sig(),
-        (serving.cached.ring_id(), serving.cached.epoch()),
+        (serving.cached.ring_id(), serving.cached.digest_epoch()),
         &serving.cached,
         16,
         serving.mtp,
@@ -4962,3 +4985,6 @@ mod wave1_tests;
 
 #[path = "vmm_tier_live_wave2_tests.rs"]
 mod wave2_tests;
+
+#[path = "vmm_tier_live_reclaim_tests.rs"]
+mod reclaim_tests;

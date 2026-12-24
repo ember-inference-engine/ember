@@ -1811,6 +1811,87 @@ impl SpeculativeCatalog {
         &self.split.verifiers
     }
 
+    /// Remove redundant split-verifier graphs named in `excluded` (e.g., graphs
+    /// quarantined at boot because their rank-argument audit reported unmapped
+    /// pointers inside a mapped reservation).
+    ///
+    /// A split verifier is pruned only when every paired split proposal that it
+    /// served retains at least one surviving split verifier after pruning; an
+    /// excluded sole verifier (or non-split graph) is never silently dropped so
+    /// the caller can fail closed. Returns the sorted list of pruned graph names.
+    pub(crate) fn prune_redundant_split_verifiers(
+        &mut self,
+        excluded: &std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        if excluded.is_empty()
+            || self.split.verifiers.is_empty()
+            || !self
+                .split
+                .verifiers
+                .iter()
+                .any(|v| excluded.contains(&v.name))
+        {
+            return Vec::new();
+        }
+        let matches_proposal = |v: &NamedSpecGraph, p: &NamedSpecGraph| -> bool {
+            v.graph.batch == p.graph.batch
+                && v.graph.drafts == p.graph.drafts
+                && (v.graph.width == p.graph.width
+                    || (p.graph.width == p.graph.drafts + 1 && v.graph.width > p.graph.width))
+        };
+        let surviving: Vec<&NamedSpecGraph> = self
+            .split
+            .verifiers
+            .iter()
+            .filter(|v| !excluded.contains(&v.name))
+            .collect();
+        let mut kept: Vec<NamedSpecGraph> = Vec::with_capacity(self.split.verifiers.len());
+        let mut pruned: Vec<String> = Vec::new();
+        for verifier in self.split.verifiers.iter() {
+            let can_drop = excluded.contains(&verifier.name)
+                && self.split.proposals.iter().all(|proposal| {
+                    !matches_proposal(verifier, proposal)
+                        || surviving
+                            .iter()
+                            .any(|other| matches_proposal(other, proposal))
+                });
+            if can_drop {
+                pruned.push(verifier.name.clone());
+            } else {
+                kept.push(verifier.clone());
+            }
+        }
+        if pruned.is_empty() {
+            return pruned;
+        }
+        pruned.sort();
+        kept.sort_by_key(|g| (g.graph.batch, g.graph.packed, g.graph.width, g.graph.drafts));
+        let sa_ext = kept
+            .iter()
+            .filter_map(|v| {
+                self.split
+                    .proposals
+                    .iter()
+                    .find(|p| matches_proposal(v, p))
+                    .map(|p| v.sa_extension_depth_for(p))
+            })
+            .max()
+            .unwrap_or(0);
+        let split_only_planning = if !self.split.split_only_planning.is_empty() {
+            let mut planning = Vec::with_capacity(self.graphs.len() + kept.len());
+            planning.extend_from_slice(&self.graphs);
+            planning.extend_from_slice(&kept);
+            planning.sort_by_key(|g| (g.graph.batch, g.graph.width));
+            planning.into()
+        } else {
+            std::sync::Arc::from([])
+        };
+        self.split.verifiers = kept.into();
+        self.split.split_only_planning = split_only_planning;
+        self.split.sa_extension_depth = sa_ext;
+        pruned
+    }
+
     /// Share the attested ladder with the DP-EP step board without copying
     /// graph descriptors or names into each masked owner's report.
     pub(crate) fn dp_ep_verifier_rows(&self) -> std::sync::Arc<[NamedSpecGraph]> {

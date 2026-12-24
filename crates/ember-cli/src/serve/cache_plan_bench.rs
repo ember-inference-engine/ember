@@ -462,7 +462,7 @@ fn fitting_publish_us(fixture: &mut Fixture) -> f64 {
         (
             parent.slot,
             parent.stored_pages,
-            parent.key.prefix.tokens.clone(),
+            parent.key.prefix.tokens.to_vec(),
         )
     };
     let parent_span = tokens.len();

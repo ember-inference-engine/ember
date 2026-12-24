@@ -651,3 +651,102 @@ fn with_split_mask_rows_handles_inline_128_and_overflow_129_identically() {
         .unwrap();
     }
 }
+
+#[test]
+fn with_split_mask_rows_selected_keeps_original_row_indices_inline_and_overflow_and_fails_closed() {
+    let make_group = |n: usize| -> (Vec<Live>, Vec<crate::mtp_serve::ServingLane>) {
+        let lives: Vec<Live> = (0..n)
+            .map(|slot| {
+                let (mut l, _, _) =
+                    crate::serve::tests::mtp_advanced_live(41 + (slot % 17), 7, 512, &[]);
+                l.slot = slot as i64;
+                l
+            })
+            .collect();
+        let lanes = lives.iter().map(|l| l.mtp.clone().unwrap()).collect();
+        (lives, lanes)
+    };
+
+    // Exercise inline contiguous (20), inline reversed (20), inline boundary (128),
+    // and heap overflow (129) identically.
+    for (n, reverse) in [(20usize, false), (20, true), (128, true), (129, true)] {
+        let (mut group, lanes) = make_group(n);
+        let submitted: Vec<usize> = if reverse {
+            (0..n).rev().collect()
+        } else {
+            (0..n).collect()
+        };
+        let lengths = vec![Some(5); n];
+        let selected: Vec<bool> = (0..n).map(|row| row % 3 == 0).collect();
+        let mut seen = Vec::new();
+        Serving::with_split_mask_rows_selected(
+            &submitted,
+            &lengths,
+            &lanes,
+            &mut group,
+            4,
+            &selected,
+            |rows| {
+                seen = rows
+                    .iter()
+                    .map(|row| (row.row, row.limit, row.identity.0))
+                    .collect();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let expected_rows: Vec<usize> = (0..n).filter(|row| row % 3 == 0).collect();
+        assert_eq!(seen.len(), expected_rows.len(), "n={n} reverse={reverse}");
+        for ((row, limit, slot), expected_row) in seen.iter().zip(&expected_rows) {
+            assert_eq!(
+                row, expected_row,
+                "selected row keeps its compact row index (n={n})"
+            );
+            assert_eq!(*limit, 4, "selected row uses the early mask cap (n={n})");
+            let expected_slot = if reverse {
+                (n - 1 - *expected_row) as i64
+            } else {
+                *expected_row as i64
+            };
+            assert_eq!(
+                *slot, expected_slot,
+                "selected row keeps its original submitted lane identity (n={n})"
+            );
+        }
+    }
+
+    let (mut group, lanes) = make_group(20);
+    let submitted: Vec<usize> = (0..20).rev().collect();
+    let lengths = vec![Some(5); 20];
+    let none = vec![false; submitted.len()];
+    Serving::with_split_mask_rows_selected(
+        &submitted,
+        &lengths,
+        &lanes,
+        &mut group,
+        8,
+        &none,
+        |_| panic!("empty selection must not publish a batch"),
+    )
+    .unwrap();
+    assert!(Serving::with_split_mask_rows_selected(
+        &submitted,
+        &lengths,
+        &lanes,
+        &mut group,
+        8,
+        &[true; 3],
+        |_| Ok(()),
+    )
+    .is_err());
+    assert!(Serving::with_split_mask_rows_selected(
+        &[0usize, 0],
+        &lengths,
+        &lanes,
+        &mut group,
+        8,
+        &[true, true],
+        |_| Ok(()),
+    )
+    .is_err());
+}

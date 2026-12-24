@@ -114,7 +114,7 @@ fn midpoint_uses_submission_row_actual_drafts_and_committed_generation() {
                 },
             )
             .unwrap();
-        assert!(lane.parser.dsml_frame_open());
+        assert!(lane.dsml().parser.dsml_frame_open());
         // Retrying from the same committed prefix neither replays it nor feeds
         // the preceding trial's close. A width-one step reads no draft words.
         masks
@@ -490,10 +490,11 @@ fn resident_value_window_depends_on_stop_ids_and_reachable_positions() {
         (32, &[0][..], 2, true, false),      // old description cannot be reused
     ] {
         let mut lane = MaskLane::new(&config, false, &[stop], &[]).unwrap();
-        lane.parser
+        lane.dsml_mut()
+            .parser
             .feed("<｜DSML｜ calls><｜DSML｜ invoke name='run'><｜DSML｜ parameter name='x' string='true'>")
             .unwrap();
-        lane.parser.feed_kind("seed", false).unwrap();
+        lane.dsml_mut().parser.feed_kind("seed", false).unwrap();
         masks.state.scratch.fill(0);
         masks.state.scratch_tail_ones_from = masks.state.scratch.len();
         let old_shadow = match &masks.state.resident[row] {

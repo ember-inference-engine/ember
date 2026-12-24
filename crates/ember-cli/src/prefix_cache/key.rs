@@ -2,6 +2,285 @@
 //! above it, and the comparison that turns them into a hit or a typed miss.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::borrow::Borrow;
+use std::fmt;
+use std::ops::{Deref, Index, IndexMut};
+use std::sync::{Arc, OnceLock};
+
+fn empty_prefix_tokens_arc() -> Arc<Vec<u32>> {
+    static EMPTY: OnceLock<Arc<Vec<u32>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+/// Immutable, `Arc`-backed token prefix slice (`&buf[..len]`).
+///
+/// Enforces `buf.capacity() <= len * 2` for every non-empty prefix so:
+/// - `Clone` is O(1) (`Arc::clone`, zero heap allocation) across `HostTier`
+///   metadata copies, shadow pre-parks, `SharedHostTier`, and restores.
+/// - [`PrefixTokens::from_arc_prefix`] shares `PromptTokenCache` / `Live::ids`
+///   backing `Arc<Vec<u32>>` directly with zero allocation and zero memcpy.
+/// - [`PrefixTokens::share_backing_from_verified_prefix`] lets parent
+///   checkpoints and their extending children / reply leaves share one
+///   contiguous `Arc<Vec<u32>>` without letting a short shared head pin a
+///   much larger buffer after its descendants evict.
+/// - `Deref<Target = [u32]>` exposes a single contiguous `&[u32]` slice with
+///   zero pointer chasing.
+#[derive(Clone)]
+pub struct PrefixTokens {
+    buf: Arc<Vec<u32>>,
+    len: usize,
+}
+
+impl Default for PrefixTokens {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PrefixTokens {
+    /// Empty prefix backed by a process-wide static `Arc<Vec<u32>>` (zero
+    /// heap allocation).
+    #[inline]
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            buf: empty_prefix_tokens_arc(),
+            len: 0,
+        }
+    }
+
+    /// Wrap an owned `Vec<u32>` without copying its buffer (shrinking only
+    /// when unused capacity exceeds `2 * len`).
+    #[inline]
+    #[must_use]
+    pub fn from_vec(mut tokens: Vec<u32>) -> Self {
+        let len = tokens.len();
+        if len == 0 {
+            return Self::empty();
+        }
+        if tokens.capacity() > len.saturating_mul(2) {
+            tokens.shrink_to_fit();
+        }
+        Self {
+            buf: Arc::new(tokens),
+            len,
+        }
+    }
+
+    /// Construct a prefix over `&buf[..len]`, sharing `buf` with zero copy
+    /// whenever `buf.capacity() <= len * 2` and compacting otherwise so a
+    /// short prefix (e.g. a 5,760-token shared head split from a 200k prompt)
+    /// never pins the larger backing buffer.
+    #[inline]
+    #[must_use]
+    pub fn from_arc_prefix(buf: Arc<Vec<u32>>, len: usize) -> Self {
+        assert!(
+            len <= buf.len(),
+            "PrefixTokens::from_arc_prefix len {len} exceeds backing len {}",
+            buf.len()
+        );
+        if len == 0 {
+            return Self::empty();
+        }
+        if buf.capacity() <= len.saturating_mul(2) {
+            Self { buf, len }
+        } else {
+            Self::from_vec(buf[..len].to_vec())
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.buf[..self.len]
+    }
+
+    /// Backing allocation capacity in tokens (for tests and 2× bound checks).
+    #[inline]
+    #[must_use]
+    pub fn backing_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// True when `self` and `other` share the exact same underlying `Arc`.
+    #[inline]
+    #[must_use]
+    pub fn shares_backing_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf)
+    }
+
+    /// True when `self` shares its underlying `Arc` with `buf`.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn shares_arc(&self, buf: &Arc<Vec<u32>>) -> bool {
+        Arc::ptr_eq(&self.buf, buf)
+    }
+
+    /// Truncate this prefix to at most `len` tokens, compacting if the backing
+    /// allocation would exceed `2 * len`.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        if len == 0 {
+            *self = Self::empty();
+            return;
+        }
+        if self.buf.capacity() > len.saturating_mul(2) {
+            *self = Self::from_vec(self.buf[..len].to_vec());
+        } else {
+            self.len = len;
+        }
+    }
+
+    /// Re-point this prefix to share `longer`'s backing `Arc<Vec<u32>>` after
+    /// the caller has already verified `longer[..self.len] == self[..]`.
+    /// Returns `true` when `self` switched onto `longer`'s backing buffer.
+    #[inline]
+    pub fn share_backing_from_verified_prefix(&mut self, longer: &Self) -> bool {
+        if self.len == 0
+            || self.len > longer.len
+            || Arc::ptr_eq(&self.buf, &longer.buf)
+            || longer.buf.capacity() > self.len.saturating_mul(2)
+        {
+            return false;
+        }
+        debug_assert_eq!(&longer.as_slice()[..self.len], self.as_slice());
+        self.buf = Arc::clone(&longer.buf);
+        true
+    }
+}
+
+impl fmt::Debug for PrefixTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl Deref for PrefixTokens {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u32]> for PrefixTokens {
+    #[inline]
+    fn as_ref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl Borrow<[u32]> for PrefixTokens {
+    #[inline]
+    fn borrow(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl<I: std::slice::SliceIndex<[u32]>> Index<I> for PrefixTokens {
+    type Output = I::Output;
+
+    #[inline]
+    fn index(&self, index: I) -> &Self::Output {
+        Index::index(self.as_slice(), index)
+    }
+}
+
+impl IndexMut<usize> for PrefixTokens {
+    fn index_mut(&mut self, index: usize) -> &mut u32 {
+        assert!(
+            index < self.len,
+            "index out of bounds: the len is {} but the index is {index}",
+            self.len
+        );
+        let vec = Arc::make_mut(&mut self.buf);
+        vec.truncate(self.len);
+        &mut vec[index]
+    }
+}
+
+impl PartialEq for PrefixTokens {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && (Arc::ptr_eq(&self.buf, &other.buf) || self.as_slice() == other.as_slice())
+    }
+}
+
+impl Eq for PrefixTokens {}
+
+impl PartialEq<[u32]> for PrefixTokens {
+    #[inline]
+    fn eq(&self, other: &[u32]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u32]> for PrefixTokens {
+    #[inline]
+    fn eq(&self, other: &&[u32]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u32>> for PrefixTokens {
+    #[inline]
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<PrefixTokens> for Vec<u32> {
+    #[inline]
+    fn eq(&self, other: &PrefixTokens) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[u32; N]> for PrefixTokens {
+    #[inline]
+    fn eq(&self, other: &[u32; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<u32>> for PrefixTokens {
+    #[inline]
+    fn from(tokens: Vec<u32>) -> Self {
+        Self::from_vec(tokens)
+    }
+}
+
+impl From<&[u32]> for PrefixTokens {
+    #[inline]
+    fn from(tokens: &[u32]) -> Self {
+        if tokens.is_empty() {
+            Self::empty()
+        } else {
+            Self::from_vec(tokens.to_vec())
+        }
+    }
+}
+
+impl From<Arc<Vec<u32>>> for PrefixTokens {
+    #[inline]
+    fn from(buf: Arc<Vec<u32>>) -> Self {
+        let len = buf.len();
+        Self::from_arc_prefix(buf, len)
+    }
+}
+
+impl FromIterator<u32> for PrefixTokens {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = u32>>(iter: T) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
 
 /// The render settings a prompt was rendered under (`Serving::render`,
 /// `RenderOptions`, `Serving::render`).
@@ -64,7 +343,7 @@ impl ImageSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixIdentity {
     /// Exact token ids of the cached span, page-rounded by the store rule.
-    pub tokens: Vec<u32>,
+    pub tokens: PrefixTokens,
     pub render: RenderIdentity,
     /// Images in prompt order; identity is compared over the cached span.
     pub images: Vec<ImageSpan>,
@@ -130,7 +409,7 @@ pub(crate) fn fast_slice_eq_u32_filtered(
     if len != right.len() {
         return false;
     }
-    if len == 0 {
+    if len == 0 || std::ptr::eq(left.as_ptr(), right.as_ptr()) {
         return true;
     }
     if left[len - 1] != right[len - 1] || left[len >> 1] != right[len >> 1] {

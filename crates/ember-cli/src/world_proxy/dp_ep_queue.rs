@@ -3826,7 +3826,13 @@ mod tests {
                     body_content_prefixes: Some(super::super::wire::CachedBodyPrefixes {
                         content_prefixes: summary.content_prefixes,
                         has_prompt_cache_key: summary.has_prompt_cache_key,
+                        has_explicit_prompt_cache_key: summary.has_explicit_prompt_cache_key,
+                        continuation: summary
+                            .continuation_id
+                            .map(crate::serve::continuations::dispatch::Dispatch::Pending),
                         body_cache_salt,
+                        continuation_prefix_tokens: 0,
+                        continuation_routing_id: 0,
                     }),
                 },
                 head_at: Instant::now(),
@@ -3901,7 +3907,13 @@ mod tests {
             let cached_meta = super::super::wire::CachedBodyPrefixes {
                 content_prefixes: summary.content_prefixes,
                 has_prompt_cache_key: summary.has_prompt_cache_key,
+                has_explicit_prompt_cache_key: summary.has_explicit_prompt_cache_key,
+                continuation: summary
+                    .continuation_id
+                    .map(crate::serve::continuations::dispatch::Dispatch::Pending),
                 body_cache_salt,
+                continuation_prefix_tokens: 0,
+                continuation_routing_id: 0,
             };
 
             let tracker = WarmSessionTracker::with_capacity(4_096);
@@ -3925,7 +3937,7 @@ mod tests {
                             body: body_bytes.clone(),
                             stream: true,
                             body_affinity_hash: Some(summary.affinity_hash),
-                            body_content_prefixes: with_cache.then_some(cached_meta),
+                            body_content_prefixes: with_cache.then(|| cached_meta.clone()),
                         },
                         head_at: Instant::now(),
                         _lane: crate::serve::drain::Lane::untracked(),

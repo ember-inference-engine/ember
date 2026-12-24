@@ -72,9 +72,30 @@ pub(crate) const DP_EP_JOIN_HEADER: &str = "X-Ember-Dp-Ep-Join";
 const DP_EP_JOIN_WAIT_SLICE: Duration = Duration::from_millis(2);
 
 /// Maximum interval between live `/metrics` snapshot refreshes inside a running
-/// continuous DP-EP epoch (also refreshed immediately on request completion
-/// when `lives.len() <= 32` or when the epoch drains).
+/// continuous DP-EP epoch. A rank with local lanes also refreshes once on the
+/// active -> idle edge when its last local lane finishes; follower ranks whose
+/// `lives` is permanently empty while they only hold `DualModeEpochState::mirrors`
+/// do not refresh every lockstep round.
 const DP_EP_METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether this lockstep round should refresh the live `/metrics` snapshot and
+/// drain the shadow-probe D2H counters.
+///
+/// `local_active_before` is whether the previous round held at least one
+/// unfinished local `Live` lane. A rank with no local lanes (a C=1 follower
+/// keeping only `mirrors`) is idle from the first round and must refresh on
+/// the fixed interval, not once per round; an owner that just finished its
+/// last local lane publishes once immediately so its completion is visible
+/// without waiting for the interval.
+#[inline]
+fn dp_ep_metrics_due(
+    local_active_before: bool,
+    local_active_now: bool,
+    since_last_publish: Duration,
+) -> bool {
+    (local_active_before && !local_active_now)
+        || since_last_publish >= DP_EP_METRICS_REFRESH_INTERVAL
+}
 
 /// Maximum wait in the top-level dispatch loop for an orphan mid-wave DP-EP
 /// join whose active epoch's initial wave has not yet reached this rank.
@@ -449,6 +470,9 @@ impl PackedPrefillOffers {
         let (mut best_tokens, mut best_cost) = (trigger.shape.tokens, trigger_cost);
         let mut best = None;
         for c in &mut self.piggybacks {
+            if crate::prefill_policy::is_coexec_packed_terminal_prefill(&c.shape.graph) {
+                continue;
+            }
             let price = cost(c);
             if price <= trigger_cost
                 && crate::dp_ep_schedule::cmp_rate(c.shape.tokens, price, best_tokens, best_cost)
@@ -1121,7 +1145,15 @@ impl Serving {
         ctx: prefill_select::PrefillSelectContext<'_>,
         advancing_indices: &[usize],
     ) -> PackedPrefillOffers {
-        if self.prefill_batches.is_empty()
+        let coexec_max = self
+            .rank_world_ref()
+            .map_or(0, |w| w.parallelism().ep_coexec_prefill_max_tokens);
+        let has_coexec_packed = coexec_max > 0
+            && !self
+                .dp_ep_graph_index()
+                .wide_coexec_packed_terminals()
+                .is_empty();
+        if (self.prefill_batches.is_empty() && !has_coexec_packed)
             || self.prefill_batch == crate::prefill_batch::PrefillBatch::Off
         {
             return PackedPrefillOffers::default();
@@ -1427,6 +1459,69 @@ impl Serving {
         // Packed steps use one shared graph even with a mixed receive budget.
         if continuous {
             offers.tighten_refilled_trigger();
+        }
+        // Offer wide single-strip `coexec_packed_terminal_prefill-*` cohorts as
+        // piggybacks only (never replacing the homogeneous native `trigger`).
+        if coexec_max > 0 {
+            let graph_index = self.dp_ep_graph_index();
+            let coexec_batches = graph_index.wide_coexec_packed_terminals();
+            if !coexec_batches.is_empty() {
+                let coexec_tiers = PackedWidthTiers::build(coexec_batches);
+                let coexec_dense_split = batch_graph_has_dense_split(coexec_batches);
+                let mut coexec_lane_tiers: Vec<u64> = Vec::new();
+                let coexec_lane_tiers_opt = if coexec_tiers.any_multiple_tiers() {
+                    coexec_tiers.precompute_lane_tiers(&items, &mut coexec_lane_tiers);
+                    Some(coexec_lane_tiers.as_slice())
+                } else {
+                    None
+                };
+                for bg in coexec_batches {
+                    if bg.tokens > coexec_max as u64 {
+                        continue;
+                    }
+                    let graph_name = bg.name.as_str();
+                    if refused_graphs.contains(graph_name)
+                        || offers
+                            .piggybacks
+                            .iter()
+                            .any(|c| c.shape.graph == graph_name)
+                    {
+                        continue;
+                    }
+                    if let Some((sample, is_mtp, tokens)) = select_piggyback_lanes_for_graph(
+                        bg,
+                        graph_name,
+                        coexec_dense_split,
+                        &coexec_tiers,
+                        &items,
+                        piggyback_indices,
+                        coexec_lane_tiers_opt,
+                        &mut selected,
+                        &mut smaller_peers,
+                        &mut larger_peers,
+                    ) {
+                        let chosen_lanes = if priority_order {
+                            let mut mapped: Vec<usize> =
+                                selected.iter().map(|&pos| lane_indices[pos]).collect();
+                            mapped.sort_unstable();
+                            mapped
+                        } else {
+                            selected.clone()
+                        };
+                        offers.piggybacks.push(PackedPrefillCohort {
+                            shape: DpEpPackedPrefill {
+                                graph: graph_name.to_string(),
+                                batch: bg.batch,
+                                capacity: bg.tokens,
+                                tokens,
+                            },
+                            sample,
+                            is_mtp,
+                            lane_indices: chosen_lanes,
+                        });
+                    }
+                }
+            }
         }
         offers
     }
@@ -1887,12 +1982,40 @@ impl Serving {
             budget: lane.budget,
             eos_count,
         };
-        let (frame, rung_report) = match self.stage_single_prefill_into_upload(
+        let needs_overlay = sample
+            && lane
+                .packed_mask()
+                .is_some_and(crate::serve::mtp::packed_mask::MaskLane::needs_prefill_overlay);
+        let (overlay_words, overlay_row) = if needs_overlay {
+            let Some(pm) = self.packed_masks.as_ref() else {
+                refused_upcast.insert(graph.to_string());
+                return self.launch_dp_ep_zero_live(graph);
+            };
+            let mask = lane.packed_mask().expect("checked needs_overlay above");
+            (pm.mask_words(), Some(pm.build_prefill_mask_row(mask)))
+        } else {
+            (0, None)
+        };
+        let overlay_slot = usize::try_from(lane.slot).ok();
+        let single_row = overlay_row
+            .as_deref()
+            .zip(overlay_slot)
+            .map(|(m, s)| [(s, ember_core::stage_contract::DirectGrammarRow::Mask(m))]);
+        let grammar_override = single_row.as_ref().map(|rows| {
+            ember_core::stage_contract::DirectGrammarOverride {
+                words: overlay_words,
+                rows: rows.as_slice(),
+                report_bytes:
+                    ember_core::stage_contract::DirectGrammarReportBytes::IncludeIfContractBound,
+            }
+        });
+        let (frame, rung_report) = match self.stage_single_prefill_into_upload_with_grammar(
             graph,
             &lane_ref,
             &lane.ids,
             cohort_seq,
             execution_rows,
+            grammar_override,
             true,
         ) {
             Ok(staged) => staged,
@@ -2435,6 +2558,7 @@ impl Serving {
                     let (inflight, _) =
                         self.launch_dense_step(&refs, graph, trace_step, 0, seq, false, false)?;
                     self.dense_inflight = Some(inflight);
+                    self.prepare_dense_successor_frame(&ready, graph);
                     self.drain_dense_inflight(&mut ready, trace_step, false)
                 })();
                 match res {
@@ -2456,6 +2580,7 @@ impl Serving {
                     let (inflight, _) =
                         self.launch_dense_step(&refs, graph, trace_step, 0, seq, false, false)?;
                     self.dense_inflight = Some(inflight);
+                    self.prepare_dense_successor_frame(&ready, graph);
                     self.drain_dense_inflight(&mut ready, trace_step, false)
                 })();
                 match res {
@@ -2779,7 +2904,7 @@ impl Serving {
         let mut local_prefill_streak = 0usize;
         let mut prefill_bypassed = 0usize;
         let mut prefill_epoch_step = 0u64;
-        let mut idle_prefix_pages_cache: Option<(u64, u64, usize)> = None;
+        let mut idle_prefix_pages_cache = IdlePrefixPages::default();
         let mut prefill_first_seen: std::collections::HashMap<u64, u64> =
             std::collections::HashMap::new();
         let mut aged_prefill_cursors: Vec<(u64, (usize, usize))> = Vec::new();
@@ -2788,6 +2913,7 @@ impl Serving {
             .ep_hetero_recv_tokens
             .max(world.parallelism().ep_tbo_hetero_recv_tokens);
         let mut last_metrics_publish = std::time::Instant::now();
+        let mut metrics_local_active = false;
         let mut dp_ep_spec_lanes = crate::dp_ep_spec_policy::DpEpRankSpecLanes::default();
         let mut dp_ep_split_lanes = crate::dp_ep_spec_policy::DpEpRankSpecLanes::default();
         let mut dp_ep_spec_candidates: std::collections::BTreeMap<
@@ -2922,6 +3048,10 @@ impl Serving {
             }
             self.settle_and_grow_dp_ep_lanes(&mut lives, &mut first_error);
             if continuous && !deferred_joins.is_empty() {
+                // Non-blocking poll after rank-local rung syncs so any reply
+                // snapshot that completed on `self.stream` commits before the
+                // second admission pass runs prefix lookups.
+                self.poll_async_reply_snapshots();
                 // Reclaim helper scratch KV leases before admitting new client
                 // joins so arriving prompts never hit spurious KV exhaustion or
                 // scratch slot collisions.
@@ -2961,6 +3091,7 @@ impl Serving {
             // newly-finished lanes demote on `copy_stream` concurrently with the
             // upcoming GPU step (1-branch no-op on pure-VRAM boots).
             self.step_vmm_tier_maintenance();
+            self.maintain_host_tier_headroom();
 
             world.dp_ep_publish_prefill_backlog(
                 self.rank,
@@ -2994,6 +3125,9 @@ impl Serving {
                             break;
                         }
                         Ok(dual_mode_step::DualModeLoopControl::ContinueLoop) => {
+                            if self.round_journal.enabled() {
+                                self.round_journal.end_round(std::time::Instant::now());
+                            }
                             wide_cp_helpers.release_all(self, &world);
                             prev_wide_fleet_lanes = 0;
                             shadow_refresh_step = shadow_refresh_step.wrapping_add(1);
@@ -3014,9 +3148,17 @@ impl Serving {
                                 );
                                 return Err(BatchFailure::Wave(err));
                             }
+                            self.poll_async_reply_snapshots();
                             let cached_changed = self.cached_head_sig() != dm_cached_before;
-                            let metrics_due = lives.is_empty()
-                                || last_metrics_publish.elapsed() >= DP_EP_METRICS_REFRESH_INTERVAL;
+                            let local_active_now = lives
+                                .iter()
+                                .any(|lane| !lane.done && !lane.host_return_pending());
+                            let metrics_due = dp_ep_metrics_due(
+                                metrics_local_active,
+                                local_active_now,
+                                last_metrics_publish.elapsed(),
+                            );
+                            metrics_local_active = local_active_now;
                             if cached_changed || metrics_due {
                                 self.sync_parked_checkpoints_published_only(dm_epoch);
                             }
@@ -3046,6 +3188,11 @@ impl Serving {
                         }
                     }
                 }
+            } else if let Some(dm_epoch) = dual_epoch.as_mut() {
+                // Steady Wide mode skips `dual_mode_step_turn`, so prune
+                // retired lanes out of `dm_epoch.digests.lanes` here before
+                // `try_wide_rebalance_step` runs.
+                self.prune_retired_wide_digest_lanes(dm_epoch, &lives);
             }
 
             wide_rebalance_step = wide_rebalance_step.wrapping_add(1);
@@ -3280,15 +3427,10 @@ impl Serving {
                 // matching `evict_idle_prefixes_until` so a warm resident prefix
                 // cache never permanently trips the 90% watermark.
                 let cap = pool.capacity();
-                let ring_key = (self.cached.ring_id(), self.cached.epoch());
-                let idle_prefix_pages = match idle_prefix_pages_cache {
-                    Some((rid, ep, pages)) if (rid, ep) == ring_key => pages,
-                    _ => {
-                        let pages = reclaimable_idle_prefix_pages(&self.cached);
-                        idle_prefix_pages_cache = Some((ring_key.0, ring_key.1, pages));
-                        pages
-                    }
-                };
+                let pins = self
+                    .continuations
+                    .snapshot_pinned_anchors(self.cache_now_ms());
+                let idle_prefix_pages = idle_prefix_pages_cache.get(&self.cached, pins);
                 report.kv_capacity_pages = cap;
                 report.kv_free_pages = pool
                     .free_pages()
@@ -3361,10 +3503,7 @@ impl Serving {
                 local_prefill_streak = 0;
                 prefill_bypassed = 0;
                 if self.has_pending_async_wide_peer_hydration() {
-                    if !self.poll_async_wide_peer_hydration() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        self.poll_async_wide_peer_hydration();
-                    }
+                    self.wait_async_wide_peer_hydration_event(DP_EP_JOIN_WAIT_SLICE);
                 } else if world.dp_ep_pending_joins_for(self.rank) > 0 {
                     if let Ok(job) = work.recv_timeout(DP_EP_JOIN_WAIT_SLICE) {
                         ingest_job(queue, &mut self.metrics, job);
@@ -3398,10 +3537,13 @@ impl Serving {
                                 .copied()
                                 .unwrap_or(false)
                     }
-                    DpEpStepKind::HeteroMain | DpEpStepKind::HeteroSplit => matches!(
-                        decision.per_rank_actions.get(self.rank),
-                        Some(DpEpRankAction::Prefill(_) | DpEpRankAction::PackedPrefill(_))
-                    ),
+                    DpEpStepKind::HeteroMain | DpEpStepKind::HeteroSplit => {
+                        decision.cp_prefill.is_none()
+                            && matches!(
+                                decision.per_rank_actions.get(self.rank),
+                                Some(DpEpRankAction::Prefill(_) | DpEpRankAction::PackedPrefill(_))
+                            )
+                    }
                     _ => false,
                 };
                 if local_non_cp_prefill {
@@ -3816,16 +3958,31 @@ impl Serving {
                     let step_began = std::time::Instant::now();
                     let mut hetero_coexec_meta: Option<(usize, usize)> = None;
                     let step_res = match action {
-                        DpEpRankAction::Prefill(g) => self
-                            .dp_ep_run_active_prefill_rung_with_meta(
-                                &mut lives,
-                                &g,
-                                &mut upcast_refused_graphs,
-                                prefill_select,
-                            )
-                            .map(|meta| {
-                                hetero_coexec_meta = meta;
-                            }),
+                        DpEpRankAction::Prefill(g) => {
+                            if let Some(cp) = decision.cp_prefill.as_deref() {
+                                self.dp_ep_run_wide_cp_step(
+                                    &world,
+                                    dual_epoch.as_mut(),
+                                    cp,
+                                    decision.world_step,
+                                    &mut lives,
+                                    &mut wide_cp_helpers,
+                                    &mut upcast_refused_graphs,
+                                    &mut warm_cp_refused,
+                                    prefill_select,
+                                )
+                            } else {
+                                self.dp_ep_run_active_prefill_rung_with_meta(
+                                    &mut lives,
+                                    &g,
+                                    &mut upcast_refused_graphs,
+                                    prefill_select,
+                                )
+                                .map(|meta| {
+                                    hetero_coexec_meta = meta;
+                                })
+                            }
+                        }
                         DpEpRankAction::PackedPrefill(g) => self.dp_ep_run_packed_prefill(
                             &mut lives,
                             &g,
@@ -3957,7 +4114,11 @@ impl Serving {
                 self.mark_dp_ep_step_finished();
             }
             self.advance_dp_ep_host_return_after_step(credited_decode_round, &lives);
-            if decision.cp_prefill.is_none() {
+            if decision
+                .cp_prefill
+                .as_ref()
+                .is_none_or(|cp| cp.per_rank_owner[self.rank].is_none())
+            {
                 wide_cp_helpers.reconcile_and_prune(self, &world, &lives, last_wide_world_step);
             }
             let steady_wide_fast = dual_epoch.as_ref().is_some_and(|de| {
@@ -3965,13 +4126,23 @@ impl Serving {
             });
             let wide_metrics_due = lives.is_empty()
                 || last_metrics_publish.elapsed() >= DP_EP_METRICS_REFRESH_INTERVAL;
+            self.poll_async_reply_snapshots();
             let wide_cached_changed = self.cached_head_sig() != cached_before;
             if wide_cached_changed || (!steady_wide_fast && wide_metrics_due) {
                 if let Some(de) = dual_epoch.as_mut() {
                     self.sync_parked_checkpoints_published_only(de);
                 }
             }
-            if wide_metrics_due {
+            let local_active_now = lives
+                .iter()
+                .any(|lane| !lane.done && !lane.host_return_pending());
+            let wide_metrics_publish = dp_ep_metrics_due(
+                metrics_local_active,
+                local_active_now,
+                last_metrics_publish.elapsed(),
+            );
+            metrics_local_active = local_active_now;
+            if wide_metrics_publish {
                 self.drain_shadow_probe_metrics();
                 self.publish_metrics_snapshot();
                 last_metrics_publish = std::time::Instant::now();
@@ -4092,7 +4263,8 @@ impl Serving {
     ///
     /// Zero locks and zero barriers on non-checkpoint waves, deterministic runs,
     /// non-shadow packages, or `--ep-shadow={static,off}`. Safe rollbacks never
-    /// interrupt serving; only a world abort or process shutdown propagates `Err`.
+    /// interrupt serving. An unconfirmed repair or lost post-write barrier
+    /// must abort the wave before another launch can read a stale redirect.
     fn try_shadow_eplb_refresh_step(
         &mut self,
         world: &crate::rank_group::RankWorld,
@@ -4148,8 +4320,11 @@ impl Serving {
             None
         };
 
-        let device =
-            crate::dual_mode::shadow_refresh::CudaShadowRankDevice::new(&s.cuda, self.stream);
+        let device = crate::dual_mode::shadow_refresh::CudaShadowRankDevice::new(
+            &s.cuda,
+            crate::session::readback::Device::new(&s.cuda, &s.readback),
+            self.stream,
+        );
         let aborted = || shutdown::requested() || world.abort_reason().is_some();
         let outcome = match dm.run_lockstep_shadow_refresh_step(
             self.rank,
@@ -4160,7 +4335,7 @@ impl Serving {
         ) {
             Ok(out) => out,
             Err(err) => {
-                if aborted() {
+                if aborted() || !err.is::<crate::dual_mode::shadow_refresh::ShadowPlanSkipped>() {
                     return Err(err);
                 }
                 serve_err!(
@@ -4170,6 +4345,10 @@ impl Serving {
                 return Ok(());
             }
         };
+
+        self.metrics
+            .phase
+            .record_shadow_refresh_timing(outcome.elapsed_us);
 
         if let Some(probe) = s.shadow_probe.as_mut() {
             if let Err(err) = probe.set_sample_enabled(&s.cuda, outcome.next_sample_enabled) {
@@ -4272,22 +4451,43 @@ impl Serving {
     }
 }
 
-/// Pages held by idle prefix-cache leases that have neither `in_use` nor any
-/// `in_use` chain descendant — matching the exact set `evict_idle_prefixes_until`
-/// can reclaim before leasing a new request.
-pub(crate) fn reclaimable_idle_prefix_pages(
-    cached: &std::collections::VecDeque<CachedPrefix>,
-) -> usize {
-    match super::cache::live_subtree_presence(cached) {
-        None => cached
-            .iter()
-            .filter_map(|e| e.lease.as_ref().map(ember_core::PageLease::len))
-            .sum(),
-        Some(blocked) => cached
-            .iter()
-            .filter(|e| !blocked.contains(e.slot))
-            .filter_map(|e| e.lease.as_ref().map(ember_core::PageLease::len))
-            .sum(),
+/// Router headroom counts lease lengths across both tiers, not VRAM-only
+/// residency. Only pinned lookups also need the ring's chain identities.
+#[derive(Default)]
+struct IdlePrefixPages {
+    ring: Option<(u64, u64)>,
+    pins: Option<Arc<std::collections::HashSet<continuations::AnchorPinKey>>>,
+    pages: usize,
+}
+
+impl IdlePrefixPages {
+    fn get(
+        &mut self,
+        cached: &super::cache::CachedRing,
+        pins: Option<Arc<std::collections::HashSet<continuations::AnchorPinKey>>>,
+    ) -> usize {
+        let epoch = if pins.is_some() {
+            cached.epoch()
+        } else {
+            cached.reclaim_epoch()
+        };
+        let ring = (cached.ring_id(), epoch);
+        // Retain the previous snapshot: TTL expiry and repinning can change
+        // eligibility without touching the ring, even at the same pin count.
+        let same_pins = match (&self.pins, &pins) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.ring != Some(ring) || !same_pins {
+            self.pages = super::cache::idle_cached_reclaimable_pages_with_pinned_anchors(
+                cached,
+                pins.as_deref(),
+            );
+            self.ring = Some(ring);
+            self.pins = pins;
+        }
+        self.pages
     }
 }
 

@@ -35,6 +35,16 @@ use super::super::super::{lane_prefill_selected, Live, Serving};
 use super::super::upcast_engram::{self, NextUpcastRung, UpcastRungSpec};
 use super::next_prefill_report;
 
+/// Only encoder-only coexec targets can peel a prefix. A terminal target
+/// consumes the complete sampling report, even when a prefix would fit.
+#[inline]
+fn subchunk_capacity(graph: &str) -> Option<usize> {
+    if crate::prefill_policy::is_coexec_terminal_prefill(graph) {
+        return None;
+    }
+    crate::prefill_policy::coexec_prefill_capacity(graph)
+}
+
 /// Return `Some((run_tokens, split_end))` iff `graph` is a `coexec_prefill{C}`
 /// graph that strictly sub-chunks `report`:
 /// - On a non-terminal rung (`!report.sample`): requires `0 < C < tokens` and
@@ -50,7 +60,7 @@ pub(super) fn coexec_subchunk_split_end(
     report: &crate::contract_stage::Report,
     graph: &str,
 ) -> Option<(usize, usize)> {
-    let target_cap = crate::prefill_policy::coexec_prefill_capacity(graph)?;
+    let target_cap = subchunk_capacity(graph)?;
     if target_cap == 0 || report.pending_input || report.boundary.is_some() {
         return None;
     }
@@ -172,7 +182,7 @@ pub(in crate::serve::dp_ep_wave) fn splice_subchunk_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_coexec_subchunk_remainder(
+pub(in crate::serve::dp_ep_wave) fn commit_coexec_subchunk_remainder(
     lane: &mut Live,
     is_mtp: bool,
     sub_report: crate::contract_stage::Report,
@@ -233,7 +243,7 @@ fn commit_coexec_subchunk_remainder(
     }
 }
 
-enum PreparedCoexecRemainder {
+pub(in crate::serve::dp_ep_wave) enum PreparedCoexecRemainder {
     /// Remainder was validated in `O(1)` via `DirectPrefillPlan` with zero
     /// `FrameWrite` heap allocations; native/packed/CP execution streams its
     /// inputs directly into `WaveUpload` when launched.
@@ -304,7 +314,7 @@ impl Serving {
         let Some(spec) = upcast_engram::extract_upcast_rung(lane) else {
             return self.launch_dp_ep_zero_live(graph);
         };
-        let Some(target_cap) = crate::prefill_policy::coexec_prefill_capacity(graph) else {
+        let Some(target_cap) = subchunk_capacity(graph) else {
             return self.launch_dp_ep_zero_live(graph);
         };
         let orig_start = spec.prompt_start;
@@ -595,7 +605,7 @@ impl Serving {
     /// blacklists `graph`, increments `upcast_refused_steps`, and leaves
     /// `lane` completely untouched.
     #[allow(clippy::too_many_arguments)]
-    fn try_prepare_coexec_subchunk_remainder(
+    pub(in crate::serve::dp_ep_wave) fn try_prepare_coexec_subchunk_remainder(
         &mut self,
         lane: &Live,
         graph: &str,
@@ -705,7 +715,7 @@ impl Serving {
 
     /// Unwrap a prepared coexec remainder into `(Frame, Report)` with zero
     /// post-launch allocations for `DirectPrefillPlan`-deferred remainders.
-    fn into_coexec_subchunk_remainder(
+    pub(in crate::serve::dp_ep_wave) fn into_coexec_subchunk_remainder(
         prepared: PreparedCoexecRemainder,
     ) -> (ember_core::Frame, crate::contract_stage::Report) {
         match prepared {
@@ -1086,6 +1096,58 @@ mod tests {
             st.frame.launch_streams,
             vec![None, Some(10), None, Some(20), Some(30), Some(40)]
         );
+    }
+
+    #[test]
+    fn coexec_terminal_targets_never_split_even_oversized_reports() {
+        let sampling = make_report("terminal_prefill2048", 512, 2112, true, 2, None);
+        let encoder = make_report("prefill2048", 512, 2112, false, 2, None);
+        for cap in [256, 512, 1024] {
+            for suffix in ["", "-no-mtp"] {
+                let graph = format!("coexec_terminal_prefill{cap}{suffix}");
+                assert_eq!(coexec_subchunk_split_end(&sampling, &graph), None);
+                assert_eq!(coexec_subchunk_split_end(&encoder, &graph), None);
+            }
+        }
+    }
+
+    #[test]
+    fn coexec_terminal_upcast_publishes_once_for_entire_sampling_window() {
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.begin_wave(1);
+        seed_coexec_graphs(&mut serving);
+        let graph = "coexec_terminal_prefill1024";
+        serving.contracts.model.graphs.push(graph_contract(
+            graph,
+            crate::contract_stage::kind::TERMINAL_PREFILL,
+        ));
+        let (_peer, conn) = pair();
+        let mut lane = test_live(NetConn::new(conn));
+        lane.slot = 0;
+        lane.streaming = false;
+        lane.budget = 10;
+        lane.ids = Arc::new((0u32..1112).collect());
+        let mut state = pending_prefill_ladder(512, 1112);
+        state.reports[0] = make_report("terminal_prefill1024", 512, 1112, true, 2, None);
+        lane.prefill = Some(Box::new(state));
+        serving
+            .scripted
+            .as_mut()
+            .unwrap()
+            .prefill_publications
+            .push((0, 0, vec![11], 11));
+
+        let meta = serving
+            .dp_ep_run_active_prefill_rung_with_meta(
+                std::slice::from_mut(&mut lane),
+                graph,
+                &mut BTreeSet::new(),
+                PrefillSelectContext::closed(),
+            )
+            .unwrap();
+        assert_eq!(meta, Some((1112, 600)));
+        assert!(lane.prefill.is_none());
+        assert_eq!(lane.out, vec![11]);
     }
 
     #[test]

@@ -114,6 +114,12 @@ pub(super) fn failed_reply(
 pub(super) fn take_seed_progress(
     map: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Option<u64> {
+    // Area-02 telemetry counters are rank-local live observations; the world
+    // publishes their merged value from `merge_body`, not as a comparison fact
+    // between ranks.
+    for (key, _) in AREA02_TELEMETRY_KEYS {
+        map.remove(key);
+    }
     map.remove("graphs_ready");
     map.remove("graphs_lazy_reason");
     // The self-test state is process state, not a rank fact: four ranks can
@@ -126,6 +132,44 @@ pub(super) fn take_seed_progress(
         .zip(lazy)
         .and_then(|(seeded, lazy)| seeded.checked_add(lazy))
 }
+
+#[derive(Clone, Copy)]
+enum Area02HealthAgg {
+    /// Authority rank 0 (replicated state such as `POST /v1/continuations`
+    /// anchors broadcast to every rank by `wire.rs::forward_all`).
+    Rank0,
+    /// Request-scoped counters: summed across disjoint DP-EP ranks, or taken
+    /// from authority rank 0 under TP where every rank executes the same
+    /// broadcast request (matching `/metrics`).
+    Sum,
+    /// Process-shared counters merged by worst-rank max.
+    Max,
+}
+
+/// `(metric, agg)` for the six area-02 health fields. Process-wide keep-alive
+/// counters and the shared boot quarantine count merge by max; replicated
+/// continuation anchors use authority rank 0 (matching `GET /v1/continuations`
+/// and `world_proxy/metrics.rs::Scope::Rank0`); request-scoped prefix-guard
+/// refusals and saved delta tokens sum across disjoint DP-EP ranks when
+/// `sum_rank_owned` is true and keep rank 0 under TP (`sum_rank_owned == false`,
+/// matching `/metrics`, which routes TP scrapes only to rank 0).
+const AREA02_TELEMETRY_KEYS: [(&str, Area02HealthAgg); 6] = [
+    ("ember_keep_alive_reused_total", Area02HealthAgg::Max),
+    (
+        "ember_keep_alive_connections_closed_total",
+        Area02HealthAgg::Max,
+    ),
+    ("ember_prefix_guard_rejects_total", Area02HealthAgg::Sum),
+    ("ember_anchors_active", Area02HealthAgg::Rank0),
+    (
+        "ember_continuations_delta_tokens_saved_total",
+        Area02HealthAgg::Sum,
+    ),
+    (
+        "ember_quarantined_unmapped_graphs_total",
+        Area02HealthAgg::Max,
+    ),
+];
 
 /// Normalise the `/health` warm object's per-poll fields (`state`,
 /// `resident_bytes`, and `unsettled_bytes`, which each settle scan stores
@@ -187,6 +231,7 @@ pub(super) fn merge_body(
     first_body: &[u8],
     bodies: &[&[u8]],
     self_test: Option<&crate::serve::self_test::SelfTest>,
+    sum_rank_owned: bool,
 ) -> Option<Vec<u8>> {
     let reports = bodies
         .iter()
@@ -196,6 +241,8 @@ pub(super) fn merge_body(
     let mut seeded = u64::MAX;
     let mut lazy = 0;
     let mut reason = crate::serve::SeedRefusal::Deferred;
+    let mut telemetry_acc = [0u64; 6];
+    let mut telemetry_seen = [false; 6];
     for report in &reports {
         let report = report.as_object()?;
         ready &= report.get("graphs_ready")?.as_bool()?;
@@ -204,6 +251,23 @@ pub(super) fn merge_body(
         reason = reason.worse(crate::serve::SeedRefusal::from_label(
             report.get("graphs_lazy_reason")?.as_str()?,
         ));
+        for (index, (key, agg)) in AREA02_TELEMETRY_KEYS.iter().enumerate() {
+            if let Some(value) = report.get(*key).and_then(|value| value.as_u64()) {
+                telemetry_acc[index] = if !telemetry_seen[index] {
+                    value
+                } else {
+                    match agg {
+                        Area02HealthAgg::Rank0 => telemetry_acc[index],
+                        Area02HealthAgg::Sum if sum_rank_owned => {
+                            telemetry_acc[index].saturating_add(value)
+                        }
+                        Area02HealthAgg::Sum => telemetry_acc[index],
+                        Area02HealthAgg::Max => telemetry_acc[index].max(value),
+                    }
+                };
+                telemetry_seen[index] = true;
+            }
+        }
     }
     let mut body = serde_json::from_slice::<serde_json::Value>(first_body)
         .ok()?
@@ -224,6 +288,14 @@ pub(super) fn merge_body(
         "self_test".to_string(),
         crate::serve::self_test::health_object(self_test),
     );
+    for (index, (key, _)) in AREA02_TELEMETRY_KEYS.iter().enumerate() {
+        if telemetry_seen[index] {
+            body.insert(
+                (*key).to_string(),
+                serde_json::Value::from(telemetry_acc[index]),
+            );
+        }
+    }
     Some(serde_json::Value::Object(body).to_string().into_bytes())
 }
 
@@ -264,6 +336,7 @@ pub(super) fn world_reply(
     bodies: &[&[u8]],
     drain: &crate::serve::drain::Drain,
     self_test: Option<&crate::serve::self_test::SelfTest>,
+    sum_rank_owned: bool,
 ) -> Option<Vec<u8>> {
     let head = match method {
         "GET" => false,
@@ -276,8 +349,8 @@ pub(super) fn world_reply(
     // origins.
     let cors = response_cors_block(first);
     let merged = || {
-        let body =
-            merge_body(first.body(), bodies, self_test).unwrap_or_else(|| first.body().to_vec());
+        let body = merge_body(first.body(), bodies, self_test, sum_rank_owned)
+            .unwrap_or_else(|| first.body().to_vec());
         String::from_utf8_lossy(&body).into_owned()
     };
     if first.status == 200 && drain.draining() {
@@ -670,11 +743,11 @@ mod tests {
         let cases = [
             (
                 "boot self-test",
-                super::world_reply("GET", &first, &[first.body()], &IDLE, Some(&state)),
+                super::world_reply("GET", &first, &[first.body()], &IDLE, Some(&state), false),
             ),
             (
                 "draining",
-                super::world_reply("GET", &first, &[first.body()], &DRAIN, None),
+                super::world_reply("GET", &first, &[first.body()], &DRAIN, None, false),
             ),
         ];
         for (name, answer) in cases {
@@ -770,5 +843,60 @@ mod tests {
 
         world.abort(0, "test done");
         let _ = front.join();
+    }
+
+    #[test]
+    fn merge_body_respects_topology_for_area02_counters_while_folding_seed_readiness() {
+        let body = |ready: bool, prefix_guard: u64, anchors: u64, delta: u64| {
+            format!(
+                "{{\"status\":\"ok\",\"graphs_ready\":{ready},\"graphs_seeded\":1,\
+                 \"graphs_lazy\":0,\"graphs_lazy_reason\":\"none\",\
+                 \"ember_keep_alive_reused_total\":4,\
+                 \"ember_keep_alive_connections_closed_total\":1,\
+                 \"ember_prefix_guard_rejects_total\":{prefix_guard},\
+                 \"ember_anchors_active\":{anchors},\
+                 \"ember_continuations_delta_tokens_saved_total\":{delta},\
+                 \"ember_quarantined_unmapped_graphs_total\":5}}"
+            )
+            .into_bytes()
+        };
+        // 4 identical TP vs DP-EP rank reports (`[100, 100, 100, 100]`): TP keeps
+        // rank 0's request counters (matching `/metrics`) while still folding all-rank
+        // seed readiness; DP-EP sums disjoint rank-owned request counters to 400.
+        let r0 = body(true, 100, 3, 100);
+        let r1 = body(false, 100, 3, 100);
+        let r2 = body(true, 100, 3, 100);
+        let r3 = body(true, 100, 3, 100);
+        let ranks = [r0.as_slice(), r1.as_slice(), r2.as_slice(), r3.as_slice()];
+
+        let tp_merged = super::merge_body(&r0, &ranks, None, false).expect("merge TP health");
+        let tp: serde_json::Value = serde_json::from_slice(&tp_merged).expect("TP JSON");
+        assert_eq!(tp["graphs_ready"], false);
+        assert_eq!(tp["ember_keep_alive_reused_total"], 4);
+        assert_eq!(tp["ember_keep_alive_connections_closed_total"], 1);
+        assert_eq!(tp["ember_prefix_guard_rejects_total"], 100);
+        assert_eq!(tp["ember_anchors_active"], 3);
+        assert_eq!(tp["ember_continuations_delta_tokens_saved_total"], 100);
+        assert_eq!(tp["ember_quarantined_unmapped_graphs_total"], 5);
+
+        let dpep_merged = super::merge_body(&r0, &ranks, None, true).expect("merge DP-EP health");
+        let dpep: serde_json::Value = serde_json::from_slice(&dpep_merged).expect("DP-EP JSON");
+        assert_eq!(dpep["graphs_ready"], false);
+        assert_eq!(dpep["ember_keep_alive_reused_total"], 4);
+        assert_eq!(dpep["ember_keep_alive_connections_closed_total"], 1);
+        assert_eq!(dpep["ember_prefix_guard_rejects_total"], 400);
+        assert_eq!(dpep["ember_anchors_active"], 3);
+        assert_eq!(dpep["ember_continuations_delta_tokens_saved_total"], 400);
+        assert_eq!(dpep["ember_quarantined_unmapped_graphs_total"], 5);
+
+        // Heterogeneous DP-EP ranks still sum disjoint counters and keep rank 0 anchors.
+        let rank0 = body(true, 2, 3, 100);
+        let rank1 = body(true, 3, 4, 200);
+        let merged =
+            super::merge_body(&rank0, &[&rank0, &rank1], None, true).expect("merge health");
+        let body: serde_json::Value = serde_json::from_slice(&merged).expect("merged JSON");
+        assert_eq!(body["ember_prefix_guard_rejects_total"], 5);
+        assert_eq!(body["ember_anchors_active"], 3);
+        assert_eq!(body["ember_continuations_delta_tokens_saved_total"], 300);
     }
 }

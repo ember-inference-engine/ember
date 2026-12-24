@@ -631,6 +631,11 @@ pub(crate) struct Live {
     /// package whose own template owns the tool syntax. Lane-local state: no
     /// sibling can see or advance it.
     pub(crate) native: Option<NativeStream>,
+    /// Standalone speculative packed-mask lane for structured-output requests
+    /// (`response_format`) without `tools`. When `tools` are also present, the
+    /// unified mask lane lives in `native.mask`; callers should use
+    /// [`Live::packed_mask`] / [`Live::packed_mask_mut`].
+    pub(crate) packed_mask: Option<Box<mtp::packed_mask::MaskLane>>,
     /// Whether reasoning is expected, and whether its close marker was seen.
     pub(crate) reasoning_expected: bool,
     /// Optional request-level prefix-cache namespace salt (`"cache_salt"` and/or
@@ -899,6 +904,7 @@ pub(crate) struct MigratedLive {
     grammar: Option<crate::grammar_serve::GrammarLane>,
     tool: bool,
     native: Option<NativeStream>,
+    packed_mask: Option<Box<mtp::packed_mask::MaskLane>>,
     reasoning_expected: bool,
     cache_salt: Option<crate::prefix_cache::CacheSalt>,
     logprob_answer_started: bool,
@@ -982,6 +988,7 @@ impl MigratedLive {
             grammar,
             tool,
             native,
+            packed_mask,
             reasoning_expected,
             cache_salt,
             logprob_answer_started,
@@ -1085,6 +1092,7 @@ impl MigratedLive {
             grammar,
             tool,
             native,
+            packed_mask,
             reasoning_expected,
             cache_salt,
             logprob_answer_started,
@@ -1162,6 +1170,7 @@ impl MigratedLive {
             grammar: self.grammar,
             tool: self.tool,
             native: self.native,
+            packed_mask: self.packed_mask,
             reasoning_expected: self.reasoning_expected,
             cache_salt: self.cache_salt,
             logprob_answer_started: self.logprob_answer_started,

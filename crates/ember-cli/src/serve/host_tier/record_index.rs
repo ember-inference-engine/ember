@@ -161,7 +161,6 @@ impl HostRecordStore {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.len

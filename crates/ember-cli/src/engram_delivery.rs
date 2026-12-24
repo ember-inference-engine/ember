@@ -785,9 +785,15 @@ struct PaddedAtomicUsize(AtomicUsize);
 
 const JOB_RING_SLOTS: usize = PREFETCH_QUEUE_DEPTH;
 const JOB_RING_MASK: usize = JOB_RING_SLOTS - 1;
-/// Short user-space spin before parking on the condvar; absorbs back-to-back
-/// decode rounds without a futex round-trip while staying idle when quiet.
+/// User-space spin budget while the consumer is in an active/bursty queue
+/// state, absorbing back-to-back decode rounds without a futex round-trip.
 const WORKER_RECV_SPINS: u32 = 1024;
+/// Short consumer spin after an empty queue actually parked the worker: once a
+/// mailbox worker has gone idle, a 1024-iteration pause loop only burns host
+/// CPU between device steps without catching anything (the next job is a
+/// condvar wake or arrives after the loop). A short probe still catches an
+/// immediate producer store, and the Dekker recheck below closes the park race.
+const WORKER_IDLE_RECV_SPINS: u32 = 64;
 /// Short producer spin when the bounded queue is full or in capacity-0
 /// rendezvous mode before parking on the producer condvar.
 const PRODUCER_SEND_SPINS: u32 = 256;
@@ -979,7 +985,11 @@ impl Drop for JobSender {
 /// single-consumer ownership at compile time.
 struct JobReceiver {
     queue: Arc<JobQueue>,
-    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+    /// Current spin budget before parking. Reset high whenever a backlog is
+    /// observed or a producer arrives during the spin probe, and lowered to
+    /// [`WORKER_IDLE_RECV_SPINS`] once a quiet empty queue has actually parked
+    /// the worker.
+    recv_spin: std::cell::Cell<u32>,
 }
 
 impl JobReceiver {
@@ -987,7 +997,14 @@ impl JobReceiver {
         let q = &*self.queue;
         let head = q.head.0.load(Ordering::Relaxed);
         loop {
-            if head != q.tail.0.load(Ordering::Acquire) {
+            let tail = q.tail.0.load(Ordering::Acquire);
+            if head != tail {
+                // A backlog behind the item being popped means the producer is
+                // still bursting; keep the longer spin budget for the follow-up
+                // receive so the burst stays off the condvar.
+                if head.wrapping_add(1) != tail {
+                    self.recv_spin.set(WORKER_RECV_SPINS);
+                }
                 // SAFETY: `head != tail` observed with `Acquire` proves the
                 // producer finished writing `slots[head & JOB_RING_MASK]` and
                 // will not overwrite it until `head` advances with `Release`.
@@ -1005,7 +1022,7 @@ impl JobReceiver {
                 return None;
             }
             let mut found = false;
-            for _ in 0..WORKER_RECV_SPINS {
+            for _ in 0..self.recv_spin.get() {
                 std::hint::spin_loop();
                 if head != q.tail.0.load(Ordering::Acquire) || q.closed.load(Ordering::Acquire) {
                     found = true;
@@ -1013,6 +1030,9 @@ impl JobReceiver {
                 }
             }
             if found {
+                // A producer arrived inside the active spin window; keep the
+                // longer budget for the next empty check.
+                self.recv_spin.set(WORKER_RECV_SPINS);
                 continue;
             }
             let mut guard = q
@@ -1027,6 +1047,8 @@ impl JobReceiver {
                 q.consumer_parked.store(false, Ordering::Relaxed);
                 continue;
             }
+            // A producer racing the park recheck above did not leave us idle.
+            self.recv_spin.set(WORKER_IDLE_RECV_SPINS);
             guard = q
                 .consumer_cv
                 .wait(guard)
@@ -1064,7 +1086,7 @@ fn job_channel(capacity: usize) -> (JobSender, JobReceiver) {
         },
         JobReceiver {
             queue,
-            _not_sync: std::marker::PhantomData,
+            recv_spin: std::cell::Cell::new(WORKER_RECV_SPINS),
         },
     )
 }
@@ -3866,7 +3888,7 @@ impl MailboxDelivery {
     }
 }
 
-use wait_predictor::{ring_poll_sleep, WaitPredictor};
+use wait_predictor::WaitPredictor;
 #[cfg(test)]
 use wait_predictor::{MAX_PREDICTED_SPIN, MIN_PREDICTED_SPIN, WAIT_HISTORY};
 
@@ -4474,7 +4496,7 @@ fn process_job_with_state(
         // the graph stores the ring flag with release semantics and the worker
         // reads it with acquire.
         let flag = unsafe { AtomicI64::from_ptr(setup.ring_flag as *mut i64) };
-        let predicted = wait_predictor.spin_window(job.rows);
+        let poll_sleep = wait_predictor.poll_schedule(job.rows);
         let mut timed_out = false;
         let mut spins = 0u32;
         while flag.load(Ordering::Acquire) != job.sequence {
@@ -4507,7 +4529,7 @@ fn process_job_with_state(
                 timed_out = true;
                 break;
             }
-            if let Some(dur) = ring_poll_sleep(elapsed, predicted) {
+            if let Some(dur) = poll_sleep(elapsed) {
                 // A device store cannot wake a host futex. Sleep with tight
                 // timer slack until the predicted publication window opens.
                 let rem_timeout = setup.ring_timeout.saturating_sub(elapsed);

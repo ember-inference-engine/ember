@@ -1470,6 +1470,11 @@ impl Tokenizer {
         &self.added
     }
 
+    #[inline]
+    pub(crate) fn uid(&self) -> u64 {
+        self.uid
+    }
+
     /// Token string for an id (added tokens included).
     #[inline]
     pub fn token(&self, id: u32) -> Option<&str> {

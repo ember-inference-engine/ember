@@ -6,11 +6,14 @@ use super::*;
 /// holds at most the current step's launches and their predecessor.
 const MAX_DENSE_LAUNCH_TRACE: usize = 64;
 
+mod prepared;
 mod resident;
+#[cfg(test)]
+use resident::can_skip_plan_grammar_masks;
 pub(crate) use resident::DenseResident;
 use resident::{
-    can_skip_plan_grammar_masks, is_dense_resident_eligible, pack_dense_step_from_raw,
-    DenseRawMeta, DenseWriteSource, ZERO_STAGING_PAGE,
+    is_dense_resident_eligible, pack_dense_step_from_raw, DenseRawMeta, DenseWriteSource,
+    ZERO_STAGING_PAGE,
 };
 #[cfg(test)]
 use resident::{
@@ -57,12 +60,29 @@ impl Live {
     }
 }
 
+// A device pending page does not exclude an additional host token input.
+// On decode even PromptToken (7) reads lane.pending, just like PendingToken
+// (8) and PromptAndPendingToken (9). A successor cannot know that token yet.
+fn hosts_decode_token(contract: &ember_core::GraphContract) -> bool {
+    contract
+        .inputs
+        .iter()
+        .any(|input| matches!(input.source, 7..=9))
+}
+
 impl Serving {
+    // Pure host planning never touches a completion row. Only an actual
+    // successor launch needs a second frame and an addressable frame index.
+    #[inline]
+    pub(super) fn dense_host_preview_allowed(&self) -> bool {
+        !self.deterministic && !self.admission_join_active && self.logits_dump.is_none()
+    }
+
     /// O(1) boot/wave preconditions for a prefetched dense step, evaluated
     /// before collecting eligible lanes or scanning `model.graphs`.
     #[inline]
     pub(crate) fn dense_lookahead_boot_possible(&self) -> bool {
-        if self.deterministic || self.admission_join_active || self.logits_dump.is_some() {
+        if !self.dense_host_preview_allowed() {
             return false;
         }
         let (has_session, frames, frame_index) = self.lookahead_completion_facts();
@@ -120,10 +140,7 @@ impl Serving {
         };
         contract.pending_token.as_deref() == Some("request_pending_token")
             && crate::contract_stage::consumes_pending_page(contract)
-            && !contract
-                .inputs
-                .iter()
-                .any(|input| input.source == 8 || input.source == 9)
+            && !hosts_decode_token(contract)
     }
 
     /// Whether the dense path can launch the next step before committing this
@@ -283,11 +300,7 @@ impl Serving {
         if !crate::contract_stage::consumes_pending_page(contract) {
             return Some("the decode graph does not consume the pending page");
         }
-        if contract
-            .inputs
-            .iter()
-            .any(|input| input.source == 8 || input.source == 9)
-        {
+        if hosts_decode_token(contract) {
             return Some("the decode graph hosts the pending token as an input");
         }
         None
@@ -547,33 +560,54 @@ impl Serving {
         // `plan_graph` so unconstrained `sampling_grammar_mask` rows (up to
         // 517-993 KiB/step) are never allocated and discarded in `fr.writes`.
         let words = self.grammar.as_ref().map_or(0, |boot| boot.mask_words);
-        let skip_grammar_slots = if words > 0 && can_skip_plan_grammar_masks(&self.contracts, graph)
+        let (padded_rows, skip_grammar_slots) =
+            prepared::dense_frame_shape(self, graph, live.len());
+        // The DP-EP dense step can prepare the next host frame during its GPU
+        // window (prepared.rs). A hit skips only the CPU frame build; every
+        // staging, resident-packing and launch step below is unchanged.
+        let prepared_hit = if extra_steps == 0
+            && self.dense_resident.prepared.is_some()
+            && self.dense_lookahead_graph_possible(lanes.len(), graph, true)
         {
-            ember_core::stage_contract::SlotMask::ALL
-        } else {
-            ember_core::stage_contract::SlotMask::EMPTY
-        };
-        let graph_width = crate::decode_batch::graph_width(graph).map_or(0, |width| width as usize);
-        let padded_rows = self.decode_wave.padded()
-            || ((self.decode_wave.cover() || self.is_dp_ep_world()) && graph_width > live.len());
-        let (mut fr, report) = {
-            let compiled =
-                self.dense_resident
-                    .compiled_graph(graph, &self.contracts, &self.s.plan)?;
-            crate::contract_stage::decode_batch_compiled_refs_skip_grammar(
-                compiled,
-                &self.contracts,
-                &self.s.plan,
+            prepared::take_prepared_for_launch(
+                &mut self.dense_resident.prepared,
+                self.generation,
                 graph,
                 lanes,
                 sampling,
                 budget,
                 &self.eos,
                 sequence,
-                staging,
                 padded_rows,
                 skip_grammar_slots,
-            )?
+            )
+        } else {
+            if extra_steps != 0 {
+                self.dense_resident.prepared = None;
+            }
+            None
+        };
+        let (mut fr, report) = match prepared_hit {
+            Some(hit) => hit,
+            None => {
+                let compiled =
+                    self.dense_resident
+                        .compiled_graph(graph, &self.contracts, &self.s.plan)?;
+                crate::contract_stage::decode_batch_compiled_refs_skip_grammar(
+                    compiled,
+                    &self.contracts,
+                    &self.s.plan,
+                    graph,
+                    lanes,
+                    sampling,
+                    budget,
+                    &self.eos,
+                    sequence,
+                    staging,
+                    padded_rows,
+                    skip_grammar_slots,
+                )?
+            }
         };
         let plan_us = since(t_plan);
         let t_stage = clock();
@@ -976,6 +1010,8 @@ impl Serving {
             // no width. A failure above returns before this, so a launch that
             // cannot be drained leaves no map entry.
             let rows = live.len();
+            let graph_width =
+                crate::decode_batch::graph_width(graph).map_or(0, |width| width as usize);
             let pad = graph_width.saturating_sub(rows);
             self.dense_launch_graphs.insert(
                 sequence,

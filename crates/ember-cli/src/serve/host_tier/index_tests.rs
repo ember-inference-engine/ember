@@ -27,6 +27,7 @@ impl Serving {
                 pages_kind: peer.entry.pages_kind,
                 backing_key: Some(peer.entry.backing_key),
                 peer_sourced: true,
+                session: peer.entry.session.clone(),
             };
             self.host_tier.inflight_bytes =
                 self.host_tier.inflight_bytes.saturating_add(record.bytes());
@@ -105,6 +106,7 @@ impl Serving {
             lease,
             ids_i32,
             slot,
+            cancelled: false,
         }
     }
 
@@ -1141,6 +1143,7 @@ fn finish_parked_record_declined_insert_does_not_mark_published_or_emit_stored_e
         pages_kind: RecordPages::Full,
         backing_key: Some(bk),
         peer_sourced: false,
+        session: None,
     };
 
     // Seed an orphaned parked `Delta` whose base origin is absent from both
@@ -1178,6 +1181,7 @@ fn finish_parked_record_declined_insert_does_not_mark_published_or_emit_stored_e
         },
         backing_key: None,
         peer_sourced: false,
+        session: None,
     }));
     // Set `bound = None` so `insert_record` declines immediately without
     // evicting `records`, isolating the post-decline `prune_orphaned_deltas` call.
@@ -1352,6 +1356,7 @@ fn host_tier_hot_path_bench() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         };
         assert!(rank0.host_tier.insert_record(rec));
         session_origins.push(origin);
@@ -1372,6 +1377,7 @@ fn host_tier_hot_path_bench() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         }));
     }
 
@@ -1401,6 +1407,7 @@ fn host_tier_hot_path_bench() {
             pages_kind: RecordPages::Full,
             backing_key: bk,
             peer_sourced: false,
+            session: None,
         }));
     }
     rank0.sync_shared_host_tier();
@@ -1500,6 +1507,7 @@ fn host_tier_hot_path_bench() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         });
     }
     let dropped_before = rank0.host_tier.dropped;
@@ -1565,6 +1573,7 @@ fn host_tier_hot_path_bench() {
                 pages_kind: RecordPages::Full,
                 backing_key: None,
                 peer_sourced: false,
+                session: None,
             },
         );
     }
@@ -1898,6 +1907,7 @@ fn host_tier_radix_lru_and_prepark_10k_op_differential_oracle() {
                     pages_kind: RecordPages::Full,
                     backing_key: rank0.entry_backing_key(&meta, ROW_BYTES),
                     peer_sourced: false,
+                    session: None,
                 };
                 let inserted = rank0.host_tier.insert_record(rec);
                 expected_mru_origins = rank0.host_tier.records.iter().map(|r| r.origin).collect();
@@ -1941,6 +1951,7 @@ fn host_tier_radix_lru_and_prepark_10k_op_differential_oracle() {
                     pages_kind: RecordPages::Full,
                     backing_key: rank1.entry_backing_key(&meta, ROW_BYTES),
                     peer_sourced: false,
+                    session: None,
                 };
                 let _ = rank1.host_tier.insert_record(rec);
                 rank0.sync_shared_host_tier();
@@ -2071,6 +2082,7 @@ fn host_tier_radix_lru_and_prepark_10k_op_differential_oracle() {
                 pages_kind: RecordPages::Full,
                 backing_key: None,
                 peer_sourced: false,
+                session: None,
             },
         );
         let e_drop = &rank0.cached[2];
@@ -2088,6 +2100,7 @@ fn host_tier_radix_lru_and_prepark_10k_op_differential_oracle() {
                 pages_kind: RecordPages::Full,
                 backing_key: None,
                 peer_sourced: false,
+                session: None,
             },
         );
         // Rekey entry 1 to a new slot while preserving `seq`, and remove entry 2.
@@ -2206,6 +2219,7 @@ fn park_one_victim_declined_insert_leaves_claim_unpublished_and_emits_declined_e
             pages_kind: RecordPages::Full,
             backing_key: Some(bk),
             peer_sourced: false,
+            session: None,
         },
     });
 
@@ -2332,6 +2346,7 @@ fn insert_record_prunes_indexed_ancestor_behind_superseded_chainless_delta() {
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     }));
 
     assert_eq!(

@@ -278,6 +278,20 @@ fn try_retire_parked_subtree_leaves_suffix_visible_and_polls_async_pin_watcher()
         .expect("acquire hydration")
         .expect("rank 1 must pin rank 0 slot 11");
     assert!(dm.is_parked_slot_p2p_pinned(0, 11));
+    assert_eq!(dm.pinned_parked_snapshot_rows_for_rank(0), vec![11]);
+    assert!(dm.pinned_parked_snapshot_rows_for_rank(1).is_empty());
+
+    // The child pin protects its parent on the owner only. Reuse scratch
+    // across ranks to catch stale generation flags as well as missing roots.
+    let mut dense = VmmLiveScratch::new();
+    for rank in [0, 1] {
+        assert!(dense.try_build_dense(&serving.cached, Some(&dm), rank, None, &runtime));
+        let sparse = SparseSlotGraph::build(&serving.cached, Some(&dm), rank, None, &runtime);
+        for slot in [10, 11] {
+            assert_eq!(dense.dense_slot_blocked(slot), rank == 0);
+            assert_eq!(sparse.p2p_pinned_subtrees.contains(&slot), rank == 0);
+        }
+    }
 
     // Leading negative slot is skipped; pinned slot 11 stops traversal before
     // slot 10, leaving slot 10 visible and epoch unchanged.
@@ -349,4 +363,205 @@ fn try_retire_parked_subtree_leaves_suffix_visible_and_polls_async_pin_watcher()
         SubtreeRetireStatus::Ready { retired_any: false }
     );
     dm.unregister_async_wide_pin_watcher(&watcher);
+}
+
+#[test]
+fn demotion_keeps_both_parents_of_a_pinned_descendants_aliased_slot() {
+    let pool = PagePool::with_tiers(8, 8, KvHygiene::Off, PageAllocPolicy::Buddy);
+    let runtime = VmmTierRuntime::new_mock(
+        test_planes(8, 8),
+        8,
+        8,
+        0xFACE,
+        Some(&pool),
+        VmmTierRuntimeConfig::default(),
+    )
+    .unwrap();
+    let chain = std::sync::Arc::new(crate::session_cache::BlockChain::new(16, [7; 32], &[4; 16]));
+    let keys = std::collections::HashSet::from([(chain.domain(), *chain.hashes().last().unwrap())]);
+    let ctx = EvictionContext::default().with_pinned_anchors(Some(&keys));
+    let mut cached = std::collections::VecDeque::new();
+    for (slot, parent) in [
+        (10, None),
+        (20, None),
+        (30, Some(10)),
+        (30, Some(20)),
+        (40, Some(30)),
+        (50, None),
+    ] {
+        let lease = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
+        let seq = cached.len() as u64 + 1;
+        let mut entry = make_cached_entry(
+            slot,
+            seq,
+            seq,
+            vec![seq as u32; 16],
+            vec![lease.pages()[0] as i32],
+            lease,
+            parent,
+            false,
+            false,
+        );
+        entry.chain = (slot == 40).then(|| std::sync::Arc::clone(&chain));
+        cached.push_back(entry);
+    }
+    let mut scratch = VmmLiveScratch::new();
+    for _ in 0..2 {
+        assert!(scratch.try_build_dense(&cached, None, 0, None, &runtime));
+        let gen_id = scratch.next_visit_gen();
+        scratch.mark_pinned_anchor_ancestors_dense(&cached, &ctx, gen_id);
+        let mut sparse = SparseSlotGraph::build(&cached, None, 0, None, &runtime);
+        sparse.mark_pinned_anchor_subtrees(&cached, &ctx, &mut scratch.subtree_slots);
+        for slot in [10, 20, 30, 40, 50] {
+            assert_eq!(scratch.dense_slot_demote_blocked(slot, gen_id), slot != 50);
+            assert_eq!(sparse.is_demote_blocked(slot), slot != 50);
+        }
+        assert!(scratch.try_build_dense(&cached, None, 0, Some(40), &runtime));
+        let active = SparseSlotGraph::build(&cached, None, 0, Some(40), &runtime);
+        for slot in [10, 20, 30, 40, 50] {
+            assert_eq!(scratch.dense_slot_blocked(slot), slot != 50);
+            assert_eq!(active.is_blocked(slot), slot != 50);
+        }
+        cached.swap(2, 3);
+    }
+}
+
+#[test]
+fn vmm_cold_demotion_protects_pinned_anchor_and_ancestor_chain_in_dense_and_sparse_graphs() {
+    // Exercise both dense (`slot < LIVE_DENSE_SLOT_LIMIT`) and sparse
+    // (`slot >= LIVE_DENSE_SLOT_LIMIT`) slot graphs.
+    for (slot_parent, slot_child, slot_sibling) in
+        [(10i64, 11i64, 12i64), (70_000i64, 70_001i64, 70_002i64)]
+    {
+        // 8 VRAM pages + 16 Host-VMM pages; demote when >= 75% VRAM used (6/8)
+        // down to 50% (4/8), the same geometry as the active-prepark guard.
+        let pool = PagePool::with_tiers(8, 16, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut cfg = VmmTierRuntimeConfig::default();
+        cfg.policy.demote_high_water_bps = 7_500;
+        cfg.policy.demote_low_water_bps = 5_000;
+        cfg.policy.promote_min_vram_free_bps = 2_500;
+        cfg.policy.max_demote_bytes_per_step = 4 * 65_536;
+        cfg.policy.max_promote_bytes_per_step = 4 * 65_536;
+        let mut runtime =
+            VmmTierRuntime::new_mock(test_planes(8, 16), 8, 16, 0xFACE, Some(&pool), cfg)
+                .expect("mock vmm runtime");
+        let mut backend = MockLiveVmmBackend::new();
+
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.page_tokens = 16;
+        serving.stream = 0xBEEF;
+        serving.kv_pool = Some(pool.clone());
+
+        let root_tokens: Vec<u32> = (0..32).collect();
+        let child_tokens: Vec<u32> = (0..64).collect();
+        let sibling_tokens: Vec<u32> = (1000..1032).collect();
+        let domain = [0x5a; 32];
+        let root_chain = crate::session_cache::BlockChain::new(16, domain, &root_tokens);
+        let child_chain = crate::session_cache::BlockChain::new(16, domain, &child_tokens);
+        let sibling_chain = crate::session_cache::BlockChain::new(16, domain, &sibling_tokens);
+        let pin_key = (
+            child_chain.domain(),
+            *child_chain.hashes().last().expect("child chain tip"),
+        );
+        // Pin the child anchor through the real #2658 continuation store.
+        serving
+            .continuations
+            .create_or_append(
+                &serde_json::json!({
+                    "name": "pinned-chain",
+                    "messages": [{"role": "user", "content": "anchor"}],
+                    "pinned": true
+                }),
+                None,
+                "pinned-scope",
+                "",
+                1_000,
+                |_msgs, _tools, _salt, _pinned, _ids| crate::serve::continuations::PinBasis {
+                    token_count: child_tokens.len(),
+                    pin_keys: vec![pin_key],
+                },
+            )
+            .expect("pin child continuation anchor");
+
+        let p_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let p_pages: Vec<i32> = p_lease.pages().iter().map(|&p| p as i32).collect();
+        let c_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let mut c_pages = p_pages.clone();
+        c_pages.extend(c_lease.pages().iter().map(|&p| p as i32));
+        let s_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let s_pages: Vec<i32> = s_lease.pages().iter().map(|&p| p as i32).collect();
+
+        let mut parent = make_cached_entry(
+            slot_parent,
+            1,
+            1,
+            root_tokens,
+            p_pages.clone(),
+            p_lease,
+            None,
+            false,
+            false,
+        );
+        parent.chain = Some(std::sync::Arc::new(root_chain));
+        let mut child = make_cached_entry(
+            slot_child,
+            2,
+            2,
+            child_tokens,
+            c_pages.clone(),
+            c_lease,
+            Some(slot_parent),
+            false,
+            false,
+        );
+        child.chain = Some(std::sync::Arc::new(child_chain));
+        let mut sibling = make_cached_entry(
+            slot_sibling,
+            3,
+            100,
+            sibling_tokens,
+            s_pages.clone(),
+            s_lease,
+            None,
+            false,
+            false,
+        );
+        sibling.chain = Some(std::sync::Arc::new(sibling_chain));
+        serving.cached.push_back(parent);
+        serving.cached.push_back(child);
+        serving.cached.push_back(sibling);
+
+        let rep = serving.step_vmm_tier_maintenance_with(&mut runtime, &pool, &mut backend);
+        assert_eq!(
+            rep.pages_demoted, 2,
+            "only the unpinned sibling may demote; pinned child and its parent must stay in VRAM"
+        );
+        let cur_parent = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == slot_parent)
+            .unwrap();
+        let cur_child = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == slot_child)
+            .unwrap();
+        let cur_sibling = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == slot_sibling)
+            .unwrap();
+        assert_eq!(
+            cur_parent.pages, p_pages,
+            "ancestor of pinned anchor must keep exact VRAM pages"
+        );
+        assert_eq!(
+            cur_child.pages, c_pages,
+            "pinned anchor leaf must keep exact VRAM pages"
+        );
+        assert!(
+            cur_sibling.pages.iter().all(|&p| p >= 8),
+            "unrelated idle sibling must demote to Host-VMM"
+        );
+    }
 }

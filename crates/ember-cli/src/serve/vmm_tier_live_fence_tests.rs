@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[test]
 fn lazy_compute_stream_fence_skips_cold_demotion_and_fences_only_unsettled_hit_or_eviction() {
@@ -222,7 +223,7 @@ fn centralized_lazy_eviction_fence_covers_capacity_ring_and_lease_release_paths(
         let mut guard = backend.borrow_mut();
         let d2 = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
         match runtime
-            .commit_wave_event(vec![d2], Vec::new(), vec![15], &mut *guard)
+            .commit_wave_event(vec![d2], Vec::new(), None, vec![15], &mut *guard)
             .unwrap()
         {
             crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(ev) => ev,
@@ -323,7 +324,7 @@ fn centralized_lazy_eviction_fence_covers_capacity_ring_and_lease_release_paths(
             .test_vmm_runtime
             .as_mut()
             .unwrap()
-            .commit_wave_event(vec![d3], Vec::new(), vec![16], &mut *guard)
+            .commit_wave_event(vec![d3], Vec::new(), None, vec![16], &mut *guard)
             .unwrap()
         {
             crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(ev) => ev,
@@ -353,7 +354,7 @@ fn centralized_lazy_eviction_fence_covers_capacity_ring_and_lease_release_paths(
             .test_vmm_runtime
             .as_mut()
             .unwrap()
-            .commit_wave_event(vec![d4], Vec::new(), vec![17], &mut *guard)
+            .commit_wave_event(vec![d4], Vec::new(), None, vec![17], &mut *guard)
             .unwrap()
         {
             crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(ev) => ev,
@@ -1161,4 +1162,286 @@ fn vmm_migration_preserves_unrelated_prepark_watch_clears_descendant_watch_and_s
         !serving.host_tier.test_has_prepark_watch(),
         "migrating ancestor slot 20 must clear descendant slot 21's PreparkWatch"
     );
+}
+
+fn live_promotion_test_lane_report(
+    slot: usize,
+    page_ids: Vec<u32>,
+) -> crate::dual_mode::live::DualModeLaneReport {
+    crate::dual_mode::live::DualModeLaneReport {
+        lane_id: 1,
+        owner_rank: 0,
+        slot,
+        narrow_slot: None,
+        generation: 1,
+        consumed_tokens: 16,
+        pending_token: Some(7),
+        penalties_active: false,
+        sampling: Some(ember_core::stage::Sampling::default()),
+        budget: 16,
+        eos_count: 1,
+        grammar_mask: None,
+        is_prefill: false,
+        next_narrow_prefill: None,
+        next_narrow_resume: None,
+        next_wide_prefill_graph: None,
+        mirrored_on_peers: false,
+        is_spec_ready: true,
+        is_dense_ready: false,
+        spec_ceiling: 4,
+        width_one: false,
+        mask: None,
+        block_digests: Arc::from(Vec::<crate::session_cache::BlockDigest>::new()),
+        page_ids,
+    }
+}
+
+fn live_promotion_test_join(
+    prefix_pages: Vec<u32>,
+) -> crate::dual_mode::live::NarrowJoinAnnouncement {
+    crate::dual_mode::live::NarrowJoinAnnouncement {
+        lane_id: 9,
+        owner_rank: 0,
+        owner_local_slot: 10,
+        generation: 1,
+        prompt_tokens: Arc::new(vec![1, 2, 3, 4]),
+        prompt_blocks: Arc::from(Vec::<crate::session_cache::BlockDigest>::new()),
+        owner_local_prefix_len: 16,
+        owner_local_snapshot_row: Some(10),
+        owner_local_prefix_pages: prefix_pages,
+        owner_exact_resume: false,
+        sampling: ember_core::stage::Sampling::default(),
+        budget: 16,
+        eos_count: 1,
+        penalties_active: false,
+        is_mtp: false,
+        has_narrow_prefill: false,
+        grammar_mask: None,
+    }
+}
+
+#[test]
+fn vmm_report_promotion_overlap_gate_uses_exact_promoted_pages_and_fails_closed_on_unknown_evidence(
+) {
+    let pool = PagePool::with_tiers(16, 16, KvHygiene::Off, PageAllocPolicy::Buddy);
+    let mut runtime = VmmTierRuntime::new_mock(
+        test_planes(16, 16),
+        16,
+        16,
+        0xF00D,
+        Some(&pool),
+        VmmTierRuntimeConfig::default(),
+    )
+    .expect("runtime");
+    let mut backend = MockLiveVmmBackend::new();
+    let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+    serving.page_tokens = 16;
+    serving.stream = 0xBEEF;
+    serving.kv_pool = Some(pool.clone());
+
+    // Two cached-prefix aliases share slot 7 in both orders. Exact promoted
+    // destination page ids come from the in-flight event, not from whichever
+    // alias happens to be visited first in the ring.
+    let alias_first_l = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
+    let alias_first_pid = u32::try_from(alias_first_l.pages()[0]).unwrap();
+    let alias_second_l = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
+    let alias_second_pid = u32::try_from(alias_second_l.pages()[0]).unwrap();
+    assert_ne!(alias_first_pid, alias_second_pid);
+    serving.cached.push_back(make_cached_entry(
+        7,
+        1,
+        10,
+        (1..17).collect(),
+        vec![alias_first_pid as i32],
+        alias_first_l,
+        None,
+        false,
+        false,
+    ));
+    serving.cached.push_back(make_cached_entry(
+        7,
+        2,
+        20,
+        (17..33).collect(),
+        vec![alias_second_pid as i32],
+        alias_second_l,
+        None,
+        false,
+        false,
+    ));
+
+    let ev1 = match runtime
+        .commit_wave_event(
+            Vec::new(),
+            vec![7],
+            Some(vec![alias_second_pid]),
+            Vec::new(),
+            &mut backend,
+        )
+        .unwrap()
+    {
+        crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(ev) => ev,
+        other => panic!("expected recorded promotion event, got {other:?}"),
+    };
+    serving.s.test_vmm_runtime = Some(runtime);
+
+    let mut disjoint_report = crate::dual_mode::live::DualModeRankReport::default();
+    disjoint_report
+        .lanes
+        .push(live_promotion_test_lane_report(7, vec![9_999]));
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&disjoint_report));
+
+    let mut overlapping_report = crate::dual_mode::live::DualModeRankReport::default();
+    overlapping_report
+        .lanes
+        .push(live_promotion_test_lane_report(7, vec![alias_second_pid]));
+    assert!(serving.vmm_report_requires_promotion_peer_read_fence(&overlapping_report));
+
+    let mut other_alias_report = crate::dual_mode::live::DualModeRankReport::default();
+    other_alias_report
+        .lanes
+        .push(live_promotion_test_lane_report(7, vec![alias_first_pid]));
+    assert!(
+        !serving.vmm_report_requires_promotion_peer_read_fence(&other_alias_report),
+        "only the exact promoted alias destination needs a fence"
+    );
+
+    let mut join_overlap_report = crate::dual_mode::live::DualModeRankReport::default();
+    join_overlap_report
+        .new_joins
+        .push(live_promotion_test_join(vec![alias_second_pid]));
+    assert!(serving.vmm_report_requires_promotion_peer_read_fence(&join_overlap_report));
+
+    let mut join_disjoint_report = crate::dual_mode::live::DualModeRankReport::default();
+    join_disjoint_report
+        .new_joins
+        .push(live_promotion_test_join(vec![9_999]));
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&join_disjoint_report));
+
+    // No advertised report pages keep the original zero-settle fast path.
+    let empty_report = crate::dual_mode::live::DualModeRankReport::default();
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&empty_report));
+
+    // Retire event 1 and commit the opposite alias destination as event 2.
+    let mut runtime = serving.s.test_vmm_runtime.take().unwrap();
+    backend.completed_events.insert(ev1);
+    assert_eq!(runtime.poll_retirements(&mut backend).unwrap(), 0);
+    assert!(!runtime.has_unsettled_promotions());
+    assert!(matches!(
+        runtime
+            .commit_wave_event(
+                Vec::new(),
+                vec![7],
+                Some(vec![alias_first_pid]),
+                Vec::new(),
+                &mut backend,
+            )
+            .unwrap(),
+        crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(_)
+    ));
+    serving.s.test_vmm_runtime = Some(runtime);
+    assert!(serving.vmm_report_requires_promotion_peer_read_fence(&other_alias_report));
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&overlapping_report));
+
+    // Overlapping waves may share destinations. A later wave must not
+    // replace the first one's evidence, even with duplicate page ids.
+    let mut runtime = serving.s.test_vmm_runtime.take().unwrap();
+    let _ = runtime
+        .commit_wave_event(
+            Vec::new(),
+            vec![9],
+            Some(vec![alias_second_pid, alias_first_pid, alias_second_pid]),
+            Vec::new(),
+            &mut backend,
+        )
+        .unwrap();
+    let mut expected = [alias_first_pid, alias_second_pid];
+    expected.sort_unstable();
+    let (known, complete) = runtime.unsettled_promoted_page_ids();
+    assert!(complete);
+    assert_eq!(known.as_ref(), expected.as_slice());
+    serving.s.test_vmm_runtime = Some(runtime);
+    assert!(serving.vmm_report_requires_promotion_peer_read_fence(&other_alias_report));
+    assert!(serving.vmm_report_requires_promotion_peer_read_fence(&overlapping_report));
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&disjoint_report));
+
+    // An additional unsettled promotion with no exact destination page evidence
+    // makes the snapshot incomplete: any non-empty report must fail closed.
+    let mut runtime = serving.s.test_vmm_runtime.take().unwrap();
+    let _ = runtime
+        .commit_wave_event(Vec::new(), vec![8], None, Vec::new(), &mut backend)
+        .unwrap();
+    let (known_pages, complete) = runtime.unsettled_promoted_page_ids();
+    assert!(!complete);
+    assert_eq!(known_pages.as_ref(), expected.as_slice());
+    serving.s.test_vmm_runtime = Some(runtime);
+    assert!(
+        serving.vmm_report_requires_promotion_peer_read_fence(&disjoint_report),
+        "mixed known/unknown promotion evidence must fail closed"
+    );
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&empty_report));
+}
+
+#[test]
+fn vmm_report_failed_event_sync_taint_forces_fence_for_disjoint_nonempty_report() {
+    let pool = PagePool::with_tiers(16, 16, KvHygiene::Off, PageAllocPolicy::Buddy);
+    let mut runtime = VmmTierRuntime::new_mock(
+        test_planes(16, 16),
+        16,
+        16,
+        0xF00E,
+        Some(&pool),
+        VmmTierRuntimeConfig::default(),
+    )
+    .expect("runtime");
+    let mut backend = MockLiveVmmBackend::new();
+    let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+    serving.page_tokens = 16;
+    serving.stream = 0xBEEF;
+    serving.kv_pool = Some(pool.clone());
+
+    let _ = runtime
+        .commit_wave_event(
+            Vec::new(),
+            vec![7],
+            Some(vec![10]),
+            Vec::new(),
+            &mut backend,
+        )
+        .unwrap();
+    backend.fail_event_sync = true;
+    assert!(runtime.drain_unsettled_promotions(&mut backend).is_err());
+    assert!(runtime.has_permanently_unsettled_promotions());
+    backend.fail_event_sync = false;
+
+    let healthy_event = match runtime
+        .commit_wave_event(
+            Vec::new(),
+            vec![8],
+            Some(vec![20]),
+            Vec::new(),
+            &mut backend,
+        )
+        .unwrap()
+    {
+        crate::session::vmm_controller::VmmWaveCommitOutcome::Recorded(ev) => ev,
+        other => panic!("expected recorded healthy promotion event, got {other:?}"),
+    };
+    backend.completed_events.insert(healthy_event);
+    assert_eq!(runtime.poll_retirements(&mut backend).unwrap(), 0);
+    assert!(runtime.has_permanently_unsettled_promotions());
+    let (_known_pages, complete) = runtime.unsettled_promoted_page_ids();
+    assert!(!complete);
+
+    serving.s.test_vmm_runtime = Some(runtime);
+    let mut disjoint_report = crate::dual_mode::live::DualModeRankReport::default();
+    disjoint_report
+        .lanes
+        .push(live_promotion_test_lane_report(8, vec![9_999]));
+    assert!(
+        serving.vmm_report_requires_promotion_peer_read_fence(&disjoint_report),
+        "permanent event_sync taint must force the original settlement path"
+    );
+    let empty_report = crate::dual_mode::live::DualModeRankReport::default();
+    assert!(!serving.vmm_report_requires_promotion_peer_read_fence(&empty_report));
 }

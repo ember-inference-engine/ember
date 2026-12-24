@@ -552,7 +552,7 @@ fn wide_and_narrow_stops_only_waves_skip_mask_pool_and_match_serial() {
             .publish_ready_with(
                 row,
                 4,
-                Some(&val_snap),
+                Some(ActiveLane::Shared(&val_snap)),
                 |_, _, out| {
                     out.extend_from_slice(&warm_drafts);
                     Ok(())
@@ -568,7 +568,7 @@ fn wide_and_narrow_stops_only_waves_skip_mask_pool_and_match_serial() {
             .publish_ready_with(
                 row,
                 4,
-                Some(&val_snap),
+                Some(ActiveLane::Shared(&val_snap)),
                 |_, _, out| {
                     out.extend_from_slice(&warm_drafts);
                     Ok(())

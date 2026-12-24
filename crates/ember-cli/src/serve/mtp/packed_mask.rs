@@ -9,6 +9,13 @@ use ember_core::tool_parser::{
 };
 use std::sync::Arc;
 
+mod staging_copy;
+mod structured;
+
+use self::structured::{
+    cached_structured_vocab, StructuredMaskState, StructuredVocab, ToolsOrStructuredState,
+};
+
 type Vocabulary = DsmlMaskVocabulary<Arc<ember_core::Tokenizer>>;
 
 struct VocabCacheSlot {
@@ -59,20 +66,11 @@ pub(crate) struct PublishRow<'a> {
     pub(crate) lane: Option<&'a mut MaskLane>,
 }
 
-/// Independent of publication: buffered streams, stops and SSE holdbacks do not
-/// change the token prefix against which the target verifies its drafts.
-///
-/// On a thinking-on stream the lane follows the served projection's parser
-/// input: tool grammar starts at the first marked tool marker, before any
-/// reasoning close, and a boundary close is never fed.
+/// Per-lane DSML parser and thinking-preamble state.
 #[derive(Clone)]
-pub(crate) struct MaskLane {
-    parser: NativeParser,
-    undecoded: Vec<u8>,
-    stop_ids: Arc<[u32]>,
-    committed: usize,
-    identity: Option<(i64, i64)>,
-    retired: bool,
+pub(super) struct DsmlMaskState {
+    pub(super) parser: NativeParser,
+    pub(super) undecoded: Vec<u8>,
     /// The prompt-opened reasoning block before the first marked tool marker.
     preamble: Option<Preamble>,
     /// The parser moved to the first marked tool marker, where the served
@@ -84,255 +82,32 @@ pub(crate) struct MaskLane {
     skip_newlines: bool,
 }
 
-/// A thinking-on stream's prompt-opened reasoning block.
-#[derive(Clone)]
-struct Preamble {
-    /// The visible text ends in a plain `<`: the byte a marked `<|DSML|`
-    /// marker starts with.
-    lt: bool,
-}
-
-impl std::fmt::Debug for MaskLane {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MaskLane")
-            .field("identity", &self.identity)
-            .field("committed", &self.committed)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MaskLane {
-    pub(crate) fn new(
-        config: &ParserConfig,
-        reasoning: bool,
-        eos: &[u32],
-        stops: &[Vec<u32>],
-    ) -> Option<Box<Self>> {
-        if !matches!(config.format, NativeToolFormat::Dsml { .. }) {
-            return None;
-        }
-        let starts_in_reasoning = reasoning && !config.starts_in_tool_calls;
-        let mut config = config.clone();
+impl DsmlMaskState {
+    pub(super) fn from_config(mut config: ParserConfig, starts_in_reasoning: bool) -> Self {
         config.starts_in_reasoning = starts_in_reasoning;
-        let mut stop_ids = eos.to_vec();
-        stop_ids.extend(stops.iter().filter_map(|seq| match seq.as_slice() {
-            [id] => Some(*id),
-            _ => None,
-        }));
-        Some(Box::new(Self {
+        Self {
             parser: NativeParser::new_mask_only(config),
             undecoded: Vec::new(),
-            stop_ids: stop_ids.into(),
-            committed: 0,
-            identity: None,
-            retired: false,
             preamble: starts_in_reasoning.then_some(Preamble { lt: false }),
             tool_first: false,
             boundary: None,
             skip_newlines: false,
-        }))
-    }
-
-    /// True while this lane's incremental DSML parser has not retired.
-    pub(in crate::serve) fn is_active(&self) -> bool {
-        !self.retired
-    }
-
-    /// True when this lane's incremental DSML parser is caught up to a
-    /// committed output slice of length `committed_len`.
-    #[inline]
-    pub(in crate::serve) fn is_caught_up(&self, committed_len: usize) -> bool {
-        self.committed == committed_len
-    }
-
-    /// True when this lane is retired or currently outside any open DSML frame
-    /// in a state where plain (non-visible-added) draft and SA tail tokens keep
-    /// every target row provably `AllOnes`.
-    #[inline]
-    pub(in crate::serve) fn sa_base_unconstrained(&self) -> bool {
-        self.retired || self.parser.plain_drafts_unconstrained()
-    }
-
-    /// When this lane is active inside `Mode::DsmlValue` with an empty UTF-8
-    /// carry buffer and plain tag-prefix state, returns `Some((max_extra_bytes,
-    /// stop_ids))` such that any sequence of non-stop, non-added plain UTF-8
-    /// draft + SA tokens within `max_extra_bytes` keeps every target row
-    /// (`0..layout.width`) provably `DraftMaskRows::StopsOnly`.
-    #[inline]
-    pub(in crate::serve) fn sa_value_stops_only_headroom(&self) -> Option<(usize, &[u32])> {
-        if self.retired {
-            return None;
         }
-        self.parser
-            .dsml_value_sa_byte_headroom(&self.undecoded)
-            .map(|bytes| (bytes, self.stop_ids.as_ref()))
     }
 
-    /// True when this lane can legally accept SA tail extensions (either
-    /// unconstrained `AllOnes` or `Mode::DsmlValue` `StopsOnly`).
-    #[inline]
-    pub(in crate::serve) fn sa_base_eligible(&self) -> bool {
-        self.sa_base_unconstrained() || self.sa_value_stops_only_headroom().is_some()
+    pub(super) fn from_config_tool_first(mut config: ParserConfig) -> Self {
+        config.starts_in_reasoning = false;
+        Self {
+            parser: NativeParser::new_mask_only(config),
+            undecoded: Vec::new(),
+            preamble: None,
+            tool_first: true,
+            boundary: None,
+            skip_newlines: false,
+        }
     }
 
-    /// Conservative pre-launch SA eligibility check before Phase-1 shadow
-    /// `catch_up`: returns `true` when the lane is retired, has uncommitted
-    /// tokens that may transition into an SA-eligible state during shadow
-    /// catch-up, or is already in an SA-eligible base state (`AllOnes` or
-    /// `Mode::DsmlValue` `StopsOnly`).
-    #[inline]
-    pub(in crate::serve) fn may_allow_sa(&self, committed_len: usize) -> bool {
-        self.retired || self.committed != committed_len || self.sa_base_eligible()
-    }
-
-    /// Exact midpoint SA mask policy after Phase-1 shadow `catch_up`: returns
-    /// `Unmasked` if retired, `Forbidden` if not caught up or inside a
-    /// constrained DSML header/marker state, `AllOnesPlain` outside open frames,
-    /// or `DsmlValueStopsOnly` inside `Mode::DsmlValue` with byte headroom.
-    #[inline]
-    pub(in crate::serve) fn sa_midpoint_policy(
-        &self,
-        committed_len: usize,
-    ) -> crate::mtp_serve::sa_tail::SaMaskPolicy<'_> {
-        use crate::mtp_serve::sa_tail::SaMaskPolicy;
-        if !self.is_active() {
-            return SaMaskPolicy::Unmasked;
-        }
-        if !self.is_caught_up(committed_len) {
-            return SaMaskPolicy::Forbidden;
-        }
-        if self.sa_base_unconstrained() {
-            return SaMaskPolicy::AllOnesPlain;
-        }
-        if let Some((max_extra_bytes, stop_ids)) = self.sa_value_stops_only_headroom() {
-            return SaMaskPolicy::DsmlValueStopsOnly {
-                max_extra_bytes,
-                stop_ids,
-            };
-        }
-        SaMaskPolicy::Forbidden
-    }
-
-    /// Maximum prefix of `sa_candidates` that can extend `prop_drafts` while
-    /// keeping every target mask row provably `AllOnes` (`u32::MAX`) or
-    /// `StopsOnly` (`!stop_ids`) across `PackedMasks`'s `layout.width` stride.
-    #[cfg(test)]
-    #[must_use]
-    pub(in crate::serve) fn allowed_sa_extension(
-        &self,
-        tokenizer: &ember_core::Tokenizer,
-        prop_drafts: &[u32],
-        sa_candidates: &[u32],
-    ) -> usize {
-        use crate::mtp_serve::sa_tail::SaTokenClass;
-        let policy = self.sa_midpoint_policy(self.committed);
-        let classify = |id| SaTokenClass::classify(tokenizer, id);
-        let Some(rem_bytes) = policy.validate_prop_drafts(prop_drafts, &classify) else {
-            return 0;
-        };
-        policy.allowed_sa_prefix(rem_bytes, sa_candidates, &classify)
-    }
-
-    /// True when every target row (`0..limit`) produced for this lane is
-    /// provably `AllOnes` regardless of which Phase-1 drafts (`0..limit - 1`)
-    /// `packed-proposal` emits. Matches `DsmlMaskVocabulary::drafts_unconstrained`
-    /// conservatively so waves whose lanes are all draft-independent can skip
-    /// `packed_drafts` reads and stream-chain Phase 1 -> Phase 2 with zero
-    /// midpoint sync.
-    pub(in crate::serve) fn is_unconditionally_unconstrained(&self, limit: usize) -> bool {
-        if self.retired {
-            return true;
-        }
-        if self.parser.dsml_frame_open() {
-            return false;
-        }
-        if limit <= 1 {
-            return true;
-        }
-        if self.parser.in_reasoning() {
-            return match &self.preamble {
-                None => limit <= 4,
-                Some(preamble) => !preamble.lt && self.undecoded.is_empty() && limit <= 2,
-            };
-        }
-        false
-    }
-
-    pub(in crate::serve) fn needs_prefill_overlay(&self) -> bool {
-        self.parser.dsml_frame_open()
-    }
-
-    /// Follow this request when its owner moves it to a world-agreed slot.
-    pub(in crate::serve) fn move_slot(
-        &mut self,
-        old: i64,
-        new: i64,
-        generation: i64,
-    ) -> Result<()> {
-        self.move_slot_with_generation(old, generation, new, generation)
-    }
-
-    /// Follow this request when its owner moves it to a world-agreed slot
-    /// and/or advances its device `Generation[slot]` epoch during dual-mode
-    /// Phase-2c `restore*` or `NarrowJoin`.
-    pub(in crate::serve) fn move_slot_with_generation(
-        &mut self,
-        old: i64,
-        old_generation: i64,
-        new: i64,
-        new_generation: i64,
-    ) -> Result<()> {
-        if let Some(identity) = &mut self.identity {
-            anyhow::ensure!(
-                *identity == (old, old_generation),
-                "DSML slot move belongs to a different request"
-            );
-            *identity = (new, new_generation);
-        }
-        Ok(())
-    }
-
-    fn catch_up(
-        &mut self,
-        vocab: &Vocabulary,
-        tokenizer: &ember_core::Tokenizer,
-        identity: (i64, i64),
-        text: &[u32],
-    ) -> Result<()> {
-        if self.identity == Some(identity) && self.committed == text.len() {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            self.identity.get_or_insert(identity) == &identity,
-            "DSML parser belongs to a different request generation"
-        );
-        let suffix = text
-            .get(self.committed..)
-            .context("DSML committed prefix moved backwards")?;
-        if !self.retired {
-            for &id in suffix {
-                if self.advance(vocab, tokenizer, id).is_err() {
-                    anyhow::ensure!(
-                        tokenizer.token_bytes_slice(id).is_some() || tokenizer.is_special(id),
-                        "committed DSML token {id} is absent from the package tokenizer"
-                    );
-                    // The actual native projection owns malformed-frame handling.
-                    // Once it cannot parse the prefix there is no further DSML
-                    // state to constrain, here or in a hypothetical continuation.
-                    self.retired = true;
-                    break;
-                }
-            }
-        }
-        self.committed = text.len();
-        Ok(())
-    }
-
-    /// Advance the grammar through one committed token, feeding the parser
-    /// what the served projection feeds its own. On a thinking-on stream the
-    /// projection starts its parser at the first marked tool marker, before
-    /// any reasoning close, and resumes after a close that is a boundary.
-    fn advance(
+    pub(super) fn advance(
         &mut self,
         vocab: &Vocabulary,
         tokenizer: &ember_core::Tokenizer,
@@ -394,11 +169,577 @@ impl MaskLane {
     }
 }
 
+#[derive(Clone)]
+enum MaskMode {
+    Dsml(Box<DsmlMaskState>),
+    Structured(Box<StructuredMaskState>),
+    ToolsOrStructured(Box<ToolsOrStructuredState>),
+}
+
+/// Independent of publication: buffered streams, stops and SSE holdbacks do not
+/// change the token prefix against which the target verifies its drafts.
+///
+/// Covers DSML tool frames, structured outputs (`response_format`), and
+/// combined `tools + response_format` on one unified speculative mask plane.
+#[derive(Clone)]
+pub(crate) struct MaskLane {
+    stop_ids: Arc<[u32]>,
+    committed: usize,
+    identity: Option<(i64, i64)>,
+    retired: bool,
+    mode: MaskMode,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MaskLane>();
+};
+
+/// A thinking-on stream's prompt-opened reasoning block.
+#[derive(Clone)]
+struct Preamble {
+    /// The visible text ends in a plain `<`: the byte a marked `<|DSML|`
+    /// marker starts with.
+    lt: bool,
+}
+
+impl std::fmt::Debug for MaskLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskLane")
+            .field("identity", &self.identity)
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+fn collect_stop_ids(eos: &[u32], stops: &[Vec<u32>]) -> Arc<[u32]> {
+    let mut stop_ids = eos.to_vec();
+    stop_ids.extend(stops.iter().filter_map(|seq| match seq.as_slice() {
+        [id] => Some(*id),
+        _ => None,
+    }));
+    stop_ids.into()
+}
+
+impl MaskLane {
+    pub(crate) fn new(
+        config: &ParserConfig,
+        reasoning: bool,
+        eos: &[u32],
+        stops: &[Vec<u32>],
+    ) -> Option<Box<Self>> {
+        if !matches!(config.format, NativeToolFormat::Dsml { .. }) {
+            return None;
+        }
+        let starts_in_reasoning = reasoning && !config.starts_in_tool_calls;
+        Some(Box::new(Self {
+            stop_ids: collect_stop_ids(eos, stops),
+            committed: 0,
+            identity: None,
+            retired: false,
+            mode: MaskMode::Dsml(Box::new(DsmlMaskState::from_config(
+                config.clone(),
+                starts_in_reasoning,
+            ))),
+        }))
+    }
+
+    /// Build a speculative packed-mask lane for a pure `response_format`
+    /// (`json_object` / `json_schema`) request, optionally preceded by
+    /// prompt-opened `<think>...</think>` reasoning.
+    pub(crate) fn new_structured(
+        req: ember_core::grammar::GrammarRequest,
+        reasoning: bool,
+        tokenizer: &ember_core::Tokenizer,
+        eos: &[u32],
+        stops: &[Vec<u32>],
+    ) -> Result<Box<Self>> {
+        let state = StructuredMaskState::new(req, reasoning, tokenizer.has_close_provenance())?;
+        anyhow::ensure!(
+            !state.is_complete_initial(),
+            "the grammar admits no token at admission; the request is unsatisfiable"
+        );
+        Ok(Box::new(Self {
+            stop_ids: collect_stop_ids(eos, stops),
+            committed: 0,
+            identity: None,
+            retired: false,
+            mode: MaskMode::Structured(Box::new(state)),
+        }))
+    }
+
+    /// Build a speculative packed-mask lane for combined `tools` +
+    /// `response_format` on a DSML frontend. `required` / named tool choices
+    /// delegate to pure DSML enforcement; `auto` enters the disjoint `<` DSML
+    /// vs JSON schema choice state.
+    pub(crate) fn new_tools_or_structured(
+        config: &ParserConfig,
+        req: ember_core::grammar::GrammarRequest,
+        reasoning: bool,
+        tokenizer: &Arc<ember_core::Tokenizer>,
+        eos: &[u32],
+        stops: &[Vec<u32>],
+    ) -> Result<Box<Self>> {
+        if !matches!(config.format, NativeToolFormat::Dsml { .. }) {
+            return Self::new_structured(req, reasoning, tokenizer, eos, stops);
+        }
+        if config.require_call || config.selected_tool.is_some() || config.starts_in_tool_calls {
+            return Self::new(config, reasoning, eos, stops)
+                .context("DSML ParserConfig must build a DSML mask lane");
+        }
+        let stop_ids = collect_stop_ids(eos, stops);
+        let svocab = cached_structured_vocab(tokenizer);
+        let state =
+            ToolsOrStructuredState::new(config, req, reasoning, &svocab, stop_ids.as_ref())?;
+        Ok(Box::new(Self {
+            stop_ids,
+            committed: 0,
+            identity: None,
+            retired: false,
+            mode: MaskMode::ToolsOrStructured(Box::new(state)),
+        }))
+    }
+
+    /// True while this lane's incremental mask state has not retired.
+    pub(in crate::serve) fn is_active(&self) -> bool {
+        !self.retired
+    }
+
+    /// True when this lane carries a structured-output (`response_format`)
+    /// constraint (pure or combined with `tools`).
+    #[inline]
+    pub(in crate::serve) fn is_structured(&self) -> bool {
+        matches!(
+            self.mode,
+            MaskMode::Structured(_) | MaskMode::ToolsOrStructured(_)
+        )
+    }
+
+    /// True when this lane's incremental parser is caught up to a committed
+    /// output slice of length `committed_len`.
+    #[inline]
+    pub(in crate::serve) fn is_caught_up(&self, committed_len: usize) -> bool {
+        self.committed == committed_len
+    }
+
+    /// True when this lane is retired or currently outside any open DSML frame
+    /// in a state where plain (non-visible-added) draft and SA tail tokens keep
+    /// every target row provably `AllOnes`.
+    #[inline]
+    pub(in crate::serve) fn sa_base_unconstrained(&self) -> bool {
+        if self.retired {
+            return true;
+        }
+        match &self.mode {
+            MaskMode::Dsml(dsml) => dsml.parser.plain_drafts_unconstrained(),
+            MaskMode::Structured(_) | MaskMode::ToolsOrStructured(_) => false,
+        }
+    }
+
+    /// When this lane is active inside `Mode::DsmlValue` with an empty UTF-8
+    /// carry buffer and plain tag-prefix state, returns `Some((max_extra_bytes,
+    /// stop_ids))` such that any sequence of non-stop, non-added plain UTF-8
+    /// draft + SA tokens within `max_extra_bytes` keeps every target row
+    /// (`0..layout.width`) provably `DraftMaskRows::StopsOnly`.
+    #[inline]
+    pub(in crate::serve) fn sa_value_stops_only_headroom(&self) -> Option<(usize, &[u32])> {
+        if self.retired {
+            return None;
+        }
+        match &self.mode {
+            MaskMode::Dsml(dsml) => dsml
+                .parser
+                .dsml_value_sa_byte_headroom(&dsml.undecoded)
+                .map(|bytes| (bytes, self.stop_ids.as_ref())),
+            MaskMode::Structured(_) | MaskMode::ToolsOrStructured(_) => None,
+        }
+    }
+
+    /// True when this lane can legally accept SA tail extensions (either
+    /// unconstrained `AllOnes` or `Mode::DsmlValue` `StopsOnly`).
+    #[inline]
+    pub(in crate::serve) fn sa_base_eligible(&self) -> bool {
+        self.sa_base_unconstrained() || self.sa_value_stops_only_headroom().is_some()
+    }
+
+    /// Conservative pre-launch SA eligibility check before Phase-1 shadow
+    /// `catch_up`: returns `true` when the lane is retired, has uncommitted
+    /// tokens that may transition into an SA-eligible state during shadow
+    /// catch-up, or is already in an SA-eligible base state (`AllOnes` or
+    /// `Mode::DsmlValue` `StopsOnly`).
+    #[inline]
+    pub(in crate::serve) fn may_allow_sa(&self, committed_len: usize) -> bool {
+        if self.is_structured() {
+            return self.retired;
+        }
+        self.retired || self.committed != committed_len || self.sa_base_eligible()
+    }
+
+    /// Exact midpoint SA mask policy after Phase-1 shadow `catch_up`: returns
+    /// `Unmasked` if retired, `Forbidden` if not caught up or inside a
+    /// constrained DSML/structured state, `AllOnesPlain` outside open frames,
+    /// or `DsmlValueStopsOnly` inside `Mode::DsmlValue` with byte headroom.
+    #[inline]
+    pub(in crate::serve) fn sa_midpoint_policy(
+        &self,
+        committed_len: usize,
+    ) -> crate::mtp_serve::sa_tail::SaMaskPolicy<'_> {
+        use crate::mtp_serve::sa_tail::SaMaskPolicy;
+        if !self.is_active() {
+            return SaMaskPolicy::Unmasked;
+        }
+        if !self.is_caught_up(committed_len) {
+            return SaMaskPolicy::Forbidden;
+        }
+        if self.sa_base_unconstrained() {
+            return SaMaskPolicy::AllOnesPlain;
+        }
+        if let Some((max_extra_bytes, stop_ids)) = self.sa_value_stops_only_headroom() {
+            return SaMaskPolicy::DsmlValueStopsOnly {
+                max_extra_bytes,
+                stop_ids,
+            };
+        }
+        SaMaskPolicy::Forbidden
+    }
+
+    /// Maximum prefix of `sa_candidates` that can extend `prop_drafts` while
+    /// keeping every target mask row provably `AllOnes` (`u32::MAX`) or
+    /// `StopsOnly` (`!stop_ids`) across `PackedMasks`'s `layout.width` stride.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::serve) fn allowed_sa_extension(
+        &self,
+        tokenizer: &ember_core::Tokenizer,
+        prop_drafts: &[u32],
+        sa_candidates: &[u32],
+    ) -> usize {
+        use crate::mtp_serve::sa_tail::SaTokenClass;
+        let policy = self.sa_midpoint_policy(self.committed);
+        let classify = |id| SaTokenClass::classify(tokenizer, id);
+        let Some(rem_bytes) = policy.validate_prop_drafts(prop_drafts, &classify) else {
+            return 0;
+        };
+        policy.allowed_sa_prefix(rem_bytes, sa_candidates, &classify)
+    }
+
+    /// True when every target row (`0..limit`) produced for this lane is
+    /// provably `AllOnes` regardless of which Phase-1 drafts (`0..limit - 1`)
+    /// `packed-proposal` emits. Matches `DsmlMaskVocabulary::drafts_unconstrained`
+    /// conservatively so waves whose lanes are all draft-independent can skip
+    /// `packed_drafts` reads and stream-chain Phase 1 -> Phase 2 with zero
+    /// midpoint sync.
+    pub(in crate::serve) fn is_unconditionally_unconstrained(&self, limit: usize) -> bool {
+        if self.retired {
+            return true;
+        }
+        let MaskMode::Dsml(dsml) = &self.mode else {
+            return false;
+        };
+        if dsml.parser.dsml_frame_open() {
+            return false;
+        }
+        if limit <= 1 {
+            return true;
+        }
+        if dsml.parser.in_reasoning() {
+            return match &dsml.preamble {
+                None => limit <= 4,
+                Some(preamble) => !preamble.lt && dsml.undecoded.is_empty() && limit <= 2,
+            };
+        }
+        false
+    }
+
+    pub(in crate::serve) fn needs_prefill_overlay(&self) -> bool {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => dsml.parser.dsml_frame_open(),
+            MaskMode::Structured(_) | MaskMode::ToolsOrStructured(_) => !self.retired,
+        }
+    }
+
+    /// Follow this request when its owner moves it to a world-agreed slot.
+    pub(in crate::serve) fn move_slot(
+        &mut self,
+        old: i64,
+        new: i64,
+        generation: i64,
+    ) -> Result<()> {
+        self.move_slot_with_generation(old, generation, new, generation)
+    }
+
+    /// Follow this request when its owner moves it to a world-agreed slot
+    /// and/or advances its device `Generation[slot]` epoch during dual-mode
+    /// Phase-2c `restore*` or `NarrowJoin`.
+    pub(in crate::serve) fn move_slot_with_generation(
+        &mut self,
+        old: i64,
+        old_generation: i64,
+        new: i64,
+        new_generation: i64,
+    ) -> Result<()> {
+        if let Some(identity) = &mut self.identity {
+            anyhow::ensure!(
+                *identity == (old, old_generation),
+                "packed mask slot move belongs to a different request"
+            );
+            *identity = (new, new_generation);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn dsml(&self) -> &DsmlMaskState {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => dsml,
+            _ => panic!("expected DSML MaskLane in test"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dsml_mut(&mut self) -> &mut DsmlMaskState {
+        match &mut self.mode {
+            MaskMode::Dsml(dsml) => dsml,
+            _ => panic!("expected DSML MaskLane in test"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        id: u32,
+    ) -> Result<(), NativeParseError> {
+        self.dsml_mut().advance(vocab, tokenizer, id)
+    }
+
+    fn flush_speculative(&mut self) -> Result<()> {
+        match &mut self.mode {
+            MaskMode::Dsml(_) => Ok(()),
+            MaskMode::Structured(s) => s.flush_speculative(),
+            MaskMode::ToolsOrStructured(t) => t.flush_speculative(),
+        }
+    }
+
+    fn catch_up(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        identity: (i64, i64),
+        text: &[u32],
+    ) -> Result<()> {
+        if self.identity == Some(identity) && self.committed == text.len() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.identity.get_or_insert(identity) == &identity,
+            "packed mask parser belongs to a different request generation"
+        );
+        let suffix = text
+            .get(self.committed..)
+            .context("packed mask committed prefix moved backwards")?;
+        if !self.retired {
+            match &mut self.mode {
+                MaskMode::Dsml(dsml) => {
+                    for &id in suffix {
+                        if dsml.advance(vocab, tokenizer, id).is_err() {
+                            anyhow::ensure!(
+                                tokenizer.token_bytes_slice(id).is_some()
+                                    || tokenizer.is_special(id),
+                                "committed DSML token {id} is absent from the package tokenizer"
+                            );
+                            // The actual native projection owns malformed-frame handling.
+                            // Once it cannot parse the prefix there is no further DSML
+                            // state to constrain, here or in a hypothetical continuation.
+                            self.retired = true;
+                            break;
+                        }
+                    }
+                }
+                MaskMode::Structured(s) => {
+                    if s.catch_up(tokenizer, &self.stop_ids, suffix)? {
+                        self.retired = true;
+                    }
+                }
+                MaskMode::ToolsOrStructured(t) => {
+                    if t.catch_up(vocab, tokenizer, &self.stop_ids, suffix)? {
+                        self.retired = true;
+                    }
+                }
+            }
+        }
+        self.committed = text.len();
+        Ok(())
+    }
+
+    fn write_prefill_mask(&self, vocab: &Vocabulary, svocab: &StructuredVocab, row: &mut [u32]) {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => {
+                row.fill(u32::MAX);
+                vocab.write_mask(&dsml.parser, &[], &self.stop_ids, row);
+            }
+            MaskMode::Structured(s) => s.write_prefill_mask(svocab, &self.stop_ids, row),
+            MaskMode::ToolsOrStructured(t) => {
+                t.write_prefill_mask(vocab, svocab, &self.stop_ids, row)
+            }
+        }
+    }
+
+    fn fill_width_one_row(
+        &mut self,
+        vocab: &Vocabulary,
+        svocab: &StructuredVocab,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<DraftMaskRows> {
+        if self.retired {
+            return Ok(DraftMaskRows::AllOnes);
+        }
+        match &mut self.mode {
+            MaskMode::Dsml(dsml) => vocab
+                .prepare_draft_masks(
+                    &dsml.parser,
+                    &dsml.undecoded,
+                    &self.stop_ids,
+                    &[],
+                    out,
+                    words,
+                )
+                .map_err(|error| anyhow::anyhow!("width-1 DSML mask: {}", error.message)),
+            MaskMode::Structured(s) => s.fill_width_one_row(svocab, &self.stop_ids, out),
+            MaskMode::ToolsOrStructured(t) => {
+                t.fill_width_one_row(vocab, svocab, &self.stop_ids, out)
+            }
+        }
+    }
+
+    fn classify_drafts(
+        &self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        drafts: &[u32],
+    ) -> Option<DraftMaskRows> {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => {
+                vocab.classify_draft_masks(&dsml.parser, &dsml.undecoded, &self.stop_ids, drafts)
+            }
+            MaskMode::Structured(s) => s.classify_drafts(tokenizer, &self.stop_ids, drafts),
+            MaskMode::ToolsOrStructured(t) => {
+                t.classify_drafts(vocab, tokenizer, &self.stop_ids, drafts)
+            }
+        }
+    }
+
+    fn prepare_draft_masks_inplace(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<DraftMaskRows> {
+        match &mut self.mode {
+            MaskMode::Dsml(dsml) => vocab
+                .prepare_draft_masks(
+                    &dsml.parser,
+                    &dsml.undecoded,
+                    &self.stop_ids,
+                    drafts,
+                    out,
+                    words,
+                )
+                .map_err(|error| anyhow::anyhow!("{}", error.message)),
+            MaskMode::Structured(s) => {
+                s.prepare_draft_masks_inplace(tokenizer, svocab, &self.stop_ids, drafts, out, words)
+            }
+            MaskMode::ToolsOrStructured(t) => t.prepare_draft_masks_inplace(
+                vocab,
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                out,
+                words,
+            ),
+        }
+    }
+
+    fn prepare_draft_masks_shared(
+        &self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<DraftMaskRows> {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => vocab
+                .prepare_draft_masks(
+                    &dsml.parser,
+                    &dsml.undecoded,
+                    &self.stop_ids,
+                    drafts,
+                    out,
+                    words,
+                )
+                .map_err(|error| anyhow::anyhow!("{}", error.message)),
+            MaskMode::Structured(s) => {
+                s.prepare_draft_masks_shared(tokenizer, svocab, &self.stop_ids, drafts, out, words)
+            }
+            MaskMode::ToolsOrStructured(t) => t.prepare_draft_masks_shared(
+                vocab,
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                out,
+                words,
+            ),
+        }
+    }
+}
+
 impl Live {
+    /// Borrow this lane's active speculative packed-mask state (either
+    /// standalone `response_format` or DSML / combined `tools + response_format`).
+    #[inline]
+    pub(crate) fn packed_mask(&self) -> Option<&MaskLane> {
+        self.packed_mask
+            .as_deref()
+            .or_else(|| self.native.as_ref().and_then(|n| n.mask.as_deref()))
+    }
+
+    /// Mutably borrow this lane's active speculative packed-mask state.
+    #[inline]
+    pub(crate) fn packed_mask_mut(&mut self) -> Option<&mut MaskLane> {
+        if let Some(mask) = self.packed_mask.as_deref_mut() {
+            Some(mask)
+        } else {
+            self.native.as_mut().and_then(|n| n.mask.as_deref_mut())
+        }
+    }
+
+    /// Disjointly borrow both the active packed mask (mutably) and MTP sidecar.
+    #[inline]
+    pub(crate) fn packed_mask_and_mtp(
+        &mut self,
+    ) -> (
+        Option<&mut MaskLane>,
+        Option<&crate::mtp_serve::ServingLane>,
+    ) {
+        let mask = if let Some(mask) = self.packed_mask.as_deref_mut() {
+            Some(mask)
+        } else {
+            self.native.as_mut().and_then(|n| n.mask.as_deref_mut())
+        };
+        (mask, self.mtp.as_ref())
+    }
+
     pub(crate) fn needs_packed_mask(&self) -> bool {
-        self.native
-            .as_ref()
-            .is_some_and(|native| native.mask.is_some())
+        self.packed_mask().is_some()
     }
 }
 
@@ -406,6 +747,46 @@ impl Serving {
     pub(in crate::serve) fn masks_native_request(&self, config: Option<&ParserConfig>) -> bool {
         self.packed_masks.is_some()
             && config.is_some_and(|c| matches!(c.format, NativeToolFormat::Dsml { .. }))
+    }
+
+    /// Build the unified speculative [`MaskLane`] at request admission (DSML
+    /// tools, pure `response_format`, or combined `tools + response_format`).
+    pub(in crate::serve) fn build_admission_mask_lane(
+        &self,
+        native: Option<&ParserConfig>,
+        packed_grammar: Option<ember_core::grammar::GrammarRequest>,
+        reasoning_expected: bool,
+        token_stops: &[Vec<u32>],
+    ) -> Result<Option<Box<MaskLane>>> {
+        if self.packed_masks.is_none() {
+            return Ok(None);
+        }
+        match (native, packed_grammar) {
+            (Some(config), Some(req)) => MaskLane::new_tools_or_structured(
+                config,
+                req,
+                reasoning_expected,
+                &self.tokenizer,
+                &self.eos,
+                token_stops,
+            )
+            .map(Some),
+            (None, Some(req)) => MaskLane::new_structured(
+                req,
+                reasoning_expected,
+                &self.tokenizer,
+                &self.eos,
+                token_stops,
+            )
+            .map(Some),
+            (Some(config), None) => Ok(MaskLane::new(
+                config,
+                reasoning_expected,
+                &self.eos,
+                token_stops,
+            )),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Keep the width-one continuation and its draft state for constrained
@@ -572,7 +953,9 @@ struct PinnedMaskStaging {
 impl Drop for PinnedMaskStaging {
     fn drop(&mut self) {
         if let Some((cuda, stream)) = self.last_upload.take() {
-            let _ = cuda.stream_sync(stream);
+            if cuda.stream_sync(stream).is_err() {
+                self.detach_mirror();
+            }
         }
     }
 }
@@ -625,24 +1008,45 @@ impl PinnedMaskStaging {
         words: &[u32],
     ) -> Result<()> {
         let bytes = words_as_bytes(words);
-        if stream != 0 {
-            if let Some(pinned) = self.ensure_pinned() {
-                let end = plane_byte_offset
-                    .checked_add(bytes.len())
-                    .context("packed mask staging offset overflow")?;
-                anyhow::ensure!(
-                    end <= pinned.len(),
-                    "packed mask staging slice {plane_byte_offset}..{end} exceeds {}",
-                    pinned.len()
-                );
-                pinned.as_mut_slice()[plane_byte_offset..end].copy_from_slice(bytes);
-                wc_sfence(pinned);
-                cuda.copy_htod_async(stream, va, &pinned.as_slice()[plane_byte_offset..end])?;
-                self.last_upload = Some((std::rc::Rc::clone(cuda), stream));
-                return Ok(());
+        let mut writes = staging_copy::Writes::default();
+        // SAFETY: this scope owns the only write and finishes it before
+        // borrowing the mirror for DMA. On unwinding, writes drops first.
+        if !unsafe { self.stage_span(stream, plane_byte_offset, bytes, &mut writes)? } {
+            return cuda.copy_htod(va, bytes);
+        }
+        writes.finish();
+        self.last_upload = Some((std::rc::Rc::clone(cuda), stream));
+        let pinned = self
+            .buf
+            .as_ref()
+            .expect("staged span requires pinned buffer");
+        let result = cuda.copy_htod_async(
+            stream,
+            va,
+            &pinned.as_slice()[plane_byte_offset..plane_byte_offset + bytes.len()],
+        );
+        self.finish_submit(result)
+    }
+
+    fn detach_mirror(&mut self) {
+        // A failed stream fence is not proof of completion. Never reuse or
+        // release a source that a partially submitted upload may still read.
+        if let Some(buf) = self.buf.take() {
+            std::mem::forget(buf);
+        }
+        self.failed = true;
+    }
+
+    fn finish_submit(&mut self, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            // A later run can fail after earlier rows were enqueued, even
+            // on the first batch. Do not retry the copy or hide its error.
+            let (cuda, stream) = self.last_upload.take().expect("tracked before submit");
+            if cuda.stream_sync(stream).is_err() {
+                self.detach_mirror();
             }
         }
-        cuda.copy_htod(va, bytes)
+        result
     }
 
     fn begin_batch(&mut self) {
@@ -656,30 +1060,27 @@ impl PinnedMaskStaging {
         super::wave_upload::push_coalesced_copy(&mut self.batch_copies, va, offset, len);
     }
 
-    fn stage_row(
+    /// # Safety
+    /// Retain exclusive ownership of the mirror until `writes` finishes or
+    /// drops. Stage only disjoint spans between fences.
+    unsafe fn stage_span(
         &mut self,
-        cuda: &std::rc::Rc<ember_cuda::Cuda>,
         stream: u64,
-        plane_byte_offset: usize,
-        va: u64,
-        words: &[u32],
-    ) -> Result<()> {
-        let bytes = words_as_bytes(words);
-        if stream != 0 && self.ensure_pinned().is_some() {
-            let pinned = self.buf.as_mut().expect("checked above");
-            let end = plane_byte_offset
-                .checked_add(bytes.len())
-                .context("packed mask staging offset overflow")?;
-            anyhow::ensure!(
-                end <= pinned.len(),
-                "packed mask staging slice {plane_byte_offset}..{end} exceeds {}",
-                pinned.len()
-            );
-            pinned.as_mut_slice()[plane_byte_offset..end].copy_from_slice(bytes);
-            self.queue_copy(va, plane_byte_offset, bytes.len());
-            return Ok(());
+        offset: usize,
+        bytes: &[u8],
+        writes: &mut staging_copy::Writes,
+    ) -> Result<bool> {
+        if stream == 0 {
+            return Ok(false);
         }
-        cuda.copy_htod(va, bytes)
+        let Some(pinned) = self.ensure_pinned() else {
+            return Ok(false);
+        };
+        let wc = pinned.is_writecombined();
+        // SAFETY: the caller holds the mirror through the guard's fence and
+        // guarantees that no pending write overlaps this span.
+        unsafe { writes.copy(pinned.as_mut_slice(), offset, bytes, wc)? };
+        Ok(true)
     }
 
     fn flush_batch(&mut self, cuda: &std::rc::Rc<ember_cuda::Cuda>, stream: u64) -> Result<()> {
@@ -690,7 +1091,7 @@ impl PinnedMaskStaging {
             .buf
             .as_ref()
             .expect("staged batch copies require pinned buffer");
-        wc_sfence(pinned);
+        self.last_upload = Some((std::rc::Rc::clone(cuda), stream));
         let result = match self.batch_copies.as_slice() {
             &[(va, offset, len)] => {
                 cuda.copy_htod_async(stream, va, &pinned.as_slice()[offset..offset + len])
@@ -707,9 +1108,7 @@ impl PinnedMaskStaging {
             }
         };
         self.batch_copies.clear();
-        result?;
-        self.last_upload = Some((std::rc::Rc::clone(cuda), stream));
-        Ok(())
+        self.finish_submit(result)
     }
 }
 
@@ -719,6 +1118,7 @@ trait MaskBatchSink {
 }
 
 struct PinnedBatchSink<'a> {
+    writes: staging_copy::Writes,
     staging: &'a mut PinnedMaskStaging,
     cuda: &'a std::rc::Rc<ember_cuda::Cuda>,
     stream: u64,
@@ -726,11 +1126,23 @@ struct PinnedBatchSink<'a> {
 
 impl MaskBatchSink for PinnedBatchSink<'_> {
     fn stage_row(&mut self, plane_byte_offset: usize, va: u64, words: &[u32]) -> Result<()> {
-        self.staging
-            .stage_row(self.cuda, self.stream, plane_byte_offset, va, words)
+        let bytes = words_as_bytes(words);
+        // SAFETY: the batch publisher rejects duplicate physical rows. The
+        // sink borrows staging exclusively and owns writes until flush or
+        // scope exit, including exits caused by a later row error.
+        if unsafe {
+            self.staging
+                .stage_span(self.stream, plane_byte_offset, bytes, &mut self.writes)?
+        } {
+            self.staging.queue_copy(va, plane_byte_offset, bytes.len());
+            Ok(())
+        } else {
+            self.cuda.copy_htod(va, bytes)
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.writes.finish();
         self.staging.flush_batch(self.cuda, self.stream)
     }
 }
@@ -745,24 +1157,10 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) }
 }
 
-#[inline]
-fn wc_sfence(pinned: &ember_cuda::Pinned) {
-    #[cfg(target_arch = "x86_64")]
-    if pinned.is_writecombined() {
-        // SAFETY: `_mm_sfence` is part of SSE1, guaranteed present on every
-        // `x86_64` target, and orders prior WC stores before the subsequent
-        // async PCIe DMA submission.
-        unsafe {
-            std::arch::x86_64::_mm_sfence();
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = pinned;
-}
-
 struct PackedMaskState {
     layout: Layout,
     vocabulary: Arc<Vocabulary>,
+    structured_vocab: Arc<StructuredVocab>,
     tokenizer: Arc<ember_core::Tokenizer>,
     scratch: Box<[u32]>,
     /// Words at and beyond this index in `scratch` are already all ones.
@@ -808,6 +1206,11 @@ struct PackedMaskState {
     /// slot re-admitted or re-restored at a newer generation (e.g. dual-mode
     /// widen or slot move) automatically fails closed until armed again.
     width_one_armed_generations: std::collections::HashMap<i64, i64>,
+    /// Optional `llguidance` grammar engine attached when every active
+    /// proposal graph binds `sampling_grammar_mask`, enabling speculative
+    /// `response_format` (`json_object` / `json_schema`) and combined
+    /// `tools + response_format` on this packed-mask plane.
+    grammar_engine: Option<ember_core::grammar::GrammarEngine>,
 }
 
 pub(crate) struct PackedMasks {
@@ -890,6 +1293,7 @@ impl PackedMasks {
         Ok(Self {
             state: PackedMaskState {
                 vocabulary: cached_vocabulary(&tokenizer),
+                structured_vocab: cached_structured_vocab(&tokenizer),
                 tokenizer,
                 scratch: vec![u32::MAX; stride].into_boxed_slice(),
                 scratch_tail_ones_from: 0,
@@ -906,6 +1310,7 @@ impl PackedMasks {
                 mask_pool: None,
                 width_one_attested: false,
                 width_one_armed_generations: std::collections::HashMap::new(),
+                grammar_engine: None,
                 layout,
             },
             staging: PinnedMaskStaging::new(plane_bytes),
@@ -915,6 +1320,22 @@ impl PackedMasks {
 
     pub(crate) fn width_one_attested(&self) -> bool {
         self.state.width_one_attested
+    }
+
+    /// Attach an initialized `llguidance` grammar engine for speculative
+    /// structured outputs (`response_format`) on this attested packed-mask
+    /// plane. Requires matching mask width.
+    pub(crate) fn attach_grammar_engine(&mut self, engine: ember_core::grammar::GrammarEngine) {
+        if engine.mask_words() == self.state.layout.words {
+            self.state.grammar_engine = Some(engine);
+        }
+    }
+
+    /// The attached `llguidance` grammar engine for speculative structured
+    /// outputs, when proposals were attested to bind `sampling_grammar_mask`.
+    #[inline]
+    pub(crate) fn grammar_engine(&self) -> Option<&ember_core::grammar::GrammarEngine> {
+        self.state.grammar_engine.as_ref()
     }
 
     pub(crate) fn is_width_one_armed(&self, slot: i64, generation: i64) -> bool {
@@ -938,11 +1359,30 @@ impl PackedMasks {
         if !self.state.width_one_attested || !lane.needs_packed_mask() {
             return None;
         }
-        let mask_lane = lane.native.as_ref()?.mask.as_deref()?;
+        let mask_lane = lane.packed_mask()?;
         if lane.mtp.is_none() && mask_lane.needs_prefill_overlay() {
             return None;
         }
         Some(self.state.all_ones[..self.state.layout.words].to_vec())
+    }
+
+    /// Build the packed first-token (`sampling_grammar_mask`) row for a lane
+    /// whose `needs_prefill_overlay()` is true (used by packed-prefill and
+    /// Narrow prefill/admission).
+    pub(in crate::serve) fn build_prefill_mask_row(&self, lane: &MaskLane) -> Vec<u32> {
+        let mut row = vec![u32::MAX; self.state.layout.words];
+        lane.write_prefill_mask(
+            &self.state.vocabulary,
+            &self.state.structured_vocab,
+            &mut row,
+        );
+        row
+    }
+
+    /// Declared packed-mask row width in `u32` words.
+    #[inline]
+    pub(in crate::serve) fn mask_words(&self) -> usize {
+        self.state.layout.words
     }
 
     /// Record that `(slot, generation)` completed a rank-local `init*`/`restore*`
@@ -1157,10 +1597,7 @@ impl PackedMasks {
         if needs_overlay {
             self.state.scratch_tail_ones_from = self.state.scratch_tail_ones_from.max(words);
             let row = &mut self.state.scratch[..words];
-            row.fill(u32::MAX);
-            self.state
-                .vocabulary
-                .write_mask(&lane.parser, &[], &lane.stop_ids, row);
+            lane.write_prefill_mask(&self.state.vocabulary, &self.state.structured_vocab, row);
             if !state
                 .local_launches
                 .overlay_prefill_row(k, slot, row, admission, sampling, false)
@@ -1207,6 +1644,7 @@ impl PackedMasks {
             (slot, generation),
             text,
         )?;
+        lane.flush_speculative()?;
         Ok((!lane.retired).then(|| Arc::new(lane.clone())))
     }
 
@@ -1235,6 +1673,7 @@ impl PackedMasks {
         }
         self.staging.begin_batch();
         let mut sink = PinnedBatchSink {
+            writes: staging_copy::Writes::default(),
             staging: &mut self.staging,
             cuda: &s.cuda,
             stream,
@@ -1285,20 +1724,41 @@ impl PackedMasks {
         stream: u64,
         rows: &mut [PublishRow<'_>],
     ) -> Result<()> {
+        let _ = self.publish_batch_reporting_upload(s, stream, rows)?;
+        Ok(())
+    }
+
+    /// Like [`Self::publish_batch`], returning `Ok(true)` iff at least one
+    /// changed row uploaded bytes onto `stream`.
+    pub(in crate::serve) fn publish_batch_reporting_upload(
+        &mut self,
+        s: &crate::Session,
+        stream: u64,
+        rows: &mut [PublishRow<'_>],
+    ) -> Result<bool> {
         match rows {
-            [] => Ok(()),
-            [only] => self.publish(
-                s,
-                stream,
-                only.row,
-                only.limit,
-                only.identity,
-                only.text,
-                only.lane.as_deref_mut(),
-            ),
+            [] => Ok(false),
+            [only] => {
+                let staging = &mut self.staging;
+                let mut uploaded = false;
+                self.state.publish_with(
+                    only.row,
+                    only.limit,
+                    only.identity,
+                    only.text,
+                    only.lane.as_deref_mut(),
+                    |src, count, drafts| read_packed_drafts(s, src, count, drafts),
+                    |plane_byte_offset, va, words| {
+                        uploaded = true;
+                        staging.upload(&s.cuda, stream, plane_byte_offset, va, words)
+                    },
+                )?;
+                Ok(uploaded)
+            }
             many => {
                 self.staging.begin_batch();
                 let mut sink = PinnedBatchSink {
+                    writes: staging_copy::Writes::default(),
                     staging: &mut self.staging,
                     cuda: &s.cuda,
                     stream,
@@ -1308,8 +1768,23 @@ impl PackedMasks {
                     |src, count, drafts| read_packed_drafts(s, src, count, drafts),
                     |src, count, raw| read_packed_drafts_span_i32(s, src, count, raw),
                     &mut sink,
-                )
+                )?;
+                Ok(!self.state.submitted_rows.is_empty())
             }
+        }
+    }
+
+    /// Fail-closed rollback after a pre-sync shadow mask publication whose
+    /// Phase-1 stream wait failed: the device rows may not hold the bytes the
+    /// host resident shadow records, and the mirrored upload is unproven.
+    pub(in crate::serve) fn abort_shadow_publish(&mut self) {
+        for row in &mut self.state.resident {
+            *row = ResidentRow::Unknown;
+        }
+        self.state.neutral.fill(false);
+        self.staging.batch_copies.clear();
+        if self.staging.last_upload.take().is_some() {
+            self.staging.detach_mirror();
         }
     }
 
@@ -1478,7 +1953,7 @@ impl PackedMaskState {
         self.publish_ready_with(
             row,
             limit,
-            lane.as_deref().filter(|l| !l.retired),
+            lane.filter(|l| !l.retired).map(ActiveLane::Mut),
             read,
             upload,
         )
@@ -1505,7 +1980,9 @@ impl PackedMaskState {
             self.publish_ready_with(
                 row,
                 limit,
-                item.and_then(|c| c.mask.as_deref()),
+                item.and_then(|c| c.mask.as_deref())
+                    .filter(|l| !l.retired)
+                    .map(ActiveLane::Shared),
                 &mut read,
                 &mut upload,
             )?;
@@ -1609,7 +2086,10 @@ impl PackedMaskState {
                 for row in 0..batch {
                     let item = cohort.get(row);
                     let limit = item.map_or(1, |c| c.desired_tokens.min(max_width));
-                    let lane = item.and_then(|c| c.mask.as_deref()).filter(|l| !l.retired);
+                    let lane = item
+                        .and_then(|c| c.mask.as_deref())
+                        .filter(|l| !l.retired)
+                        .map(ActiveLane::Shared);
                     let mut staged = false;
                     self.publish_ready_with(
                         row,
@@ -1699,6 +2179,7 @@ impl PackedMaskState {
             match classify_active_row(
                 &layout,
                 &self.vocabulary,
+                &self.tokenizer,
                 &self.resident[row],
                 lane,
                 limit,
@@ -1714,7 +2195,7 @@ impl PackedMaskState {
                         entry_idx: row,
                         row,
                         limit,
-                        lane,
+                        lane: ActiveLane::Shared(lane),
                         drafts,
                         resident,
                         outcome: None,
@@ -1735,6 +2216,8 @@ impl PackedMaskState {
             stride,
             workers,
             &self.vocabulary,
+            &self.structured_vocab,
+            &self.tokenizer,
             &mut self.mask_pool,
             &mut self.scratch,
             &mut self.scratch_tail_ones_from,
@@ -1881,7 +2364,7 @@ impl PackedMaskState {
         &mut self,
         row: usize,
         limit: usize,
-        lane: Option<&MaskLane>,
+        mut lane: Option<ActiveLane<'_>>,
         read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
         mut upload: impl FnMut(usize, u64, &[u32]) -> Result<()>,
     ) -> Result<()> {
@@ -1892,8 +2375,8 @@ impl PackedMaskState {
         if neutral && self.neutral[row] {
             return Ok(());
         }
-        let masks = if let Some(lane) = &lane {
-            if lane.is_unconditionally_unconstrained(limit) {
+        let masks = if let Some(lane_ref) = lane.as_mut() {
+            if lane_ref.as_ref().is_unconditionally_unconstrained(limit) {
                 DraftMaskRows::AllOnes
             } else {
                 self.drafts.clear();
@@ -1923,16 +2406,16 @@ impl PackedMaskState {
                     );
                 }
                 self.scratch_tail_ones_from = self.scratch_tail_ones_from.max(len);
-                self.vocabulary
+                lane_ref
                     .prepare_draft_masks(
-                        &lane.parser,
-                        &lane.undecoded,
-                        &lane.stop_ids,
+                        &self.vocabulary,
+                        &self.tokenizer,
+                        &self.structured_vocab,
                         &self.drafts,
                         &mut self.scratch[..len],
                         l.words,
                     )
-                    .map_err(|error| anyhow::anyhow!("packed DSML row {row}: {}", error.message))?
+                    .with_context(|| format!("packed mask row {row}"))?
             }
         } else {
             DraftMaskRows::AllOnes
@@ -1979,7 +2462,10 @@ impl PackedMaskState {
             return Ok(());
         }
 
-        let lane = lane.expect("constrained branch requires an active mask lane");
+        let lane = lane
+            .as_ref()
+            .map(ActiveLane::as_ref)
+            .expect("constrained branch requires an active mask lane");
         let stops_only = if let DraftMaskRows::StopsOnly(n) = masks {
             let eff_n = effective_stops_only_rows(l, lane, limit, n);
             if let Some(range) =
@@ -2300,21 +2786,31 @@ impl PackedMaskState {
         // without mutating resident shadows. Steady `AllOnes` and `StopsOnly` rows
         // skip `MaskWorkerPool` completely (and resized `StopsOnly` rows patch
         // inline in Phase 3); only rows requiring bitmap work enter `work`,
-        // keeping single-heavy waves inline and balancing multi-heavy waves
-        // evenly across helpers.
+        // receiving exclusive `&mut MaskLane` so structured lanes advance in
+        // place with zero per-round `deep_clone()`.
+        let rows_len = rows.len();
         let drafts_flat: &[u32] = &self.drafts;
         self.parallel_resizes.clear();
         let mut work: Vec<ActiveWork<'_>> = Vec::new();
-        for &(entry_idx, _, draft_lo, draft_hi) in &self.parallel_active {
-            let entry = &rows[entry_idx];
+        let mut active_pos = 0usize;
+        for (entry_idx, entry) in rows.iter_mut().enumerate() {
+            let Some(&(next_idx, _, draft_lo, draft_hi)) = self.parallel_active.get(active_pos)
+            else {
+                break;
+            };
+            if next_idx != entry_idx {
+                continue;
+            }
+            active_pos += 1;
             let lane = entry
                 .lane
-                .as_deref()
+                .as_deref_mut()
                 .expect("active index names a live mask lane");
             let drafts = &drafts_flat[draft_lo..draft_hi];
             match classify_active_row(
                 &layout,
                 &self.vocabulary,
+                &self.tokenizer,
                 &self.resident[entry.row],
                 lane,
                 entry.limit,
@@ -2331,7 +2827,7 @@ impl PackedMaskState {
                         entry_idx,
                         row: entry.row,
                         limit: entry.limit,
-                        lane,
+                        lane: ActiveLane::Mut(lane),
                         drafts,
                         resident,
                         outcome: None,
@@ -2341,8 +2837,9 @@ impl PackedMaskState {
         }
         if work.is_empty()
             && self.parallel_resizes.is_empty()
-            && self.parallel_active.len() == rows.len()
+            && self.parallel_active.len() == rows_len
         {
+            drop(work);
             for entry in rows.iter() {
                 self.neutral[entry.row] = false;
             }
@@ -2354,6 +2851,8 @@ impl PackedMaskState {
             stride,
             workers,
             &self.vocabulary,
+            &self.structured_vocab,
+            &self.tokenizer,
             &mut self.mask_pool,
             &mut self.scratch,
             &mut self.scratch_tail_ones_from,
@@ -2570,6 +3069,7 @@ fn effective_stops_only_rows(layout: &Layout, lane: &MaskLane, limit: usize, n: 
 fn classify_active_row(
     layout: &Layout,
     vocabulary: &Vocabulary,
+    tokenizer: &ember_core::Tokenizer,
     resident: &ResidentRow,
     lane: &MaskLane,
     limit: usize,
@@ -2585,7 +3085,7 @@ fn classify_active_row(
             FastRowClass::NeedsWork
         };
     }
-    match vocabulary.classify_draft_masks(&lane.parser, &lane.undecoded, &lane.stop_ids, drafts) {
+    match lane.classify_drafts(vocabulary, tokenizer, drafts) {
         Some(DraftMaskRows::AllOnes) if matches!(resident, ResidentRow::AllOnes) => {
             FastRowClass::NoOp
         }
@@ -2610,6 +3110,8 @@ fn execute_active_work(
     stride: usize,
     workers: usize,
     vocabulary: &Vocabulary,
+    structured_vocab: &StructuredVocab,
+    tokenizer: &ember_core::Tokenizer,
     mask_pool: &mut Option<MaskWorkerPool>,
     scratch: &mut Box<[u32]>,
     scratch_tail_ones_from: &mut usize,
@@ -2626,9 +3128,11 @@ fn execute_active_work(
             item.outcome = Some(compute_active_mask_row(
                 &layout,
                 vocabulary,
+                structured_vocab,
+                tokenizer,
                 item.row,
                 item.limit,
-                item.lane,
+                &mut item.lane,
                 item.drafts,
                 &mut item.resident,
                 scratch,
@@ -2643,6 +3147,8 @@ fn execute_active_work(
         work,
         layout,
         vocabulary,
+        structured_vocab,
+        tokenizer,
         scratch,
         scratch_tail_ones_from,
         active_workers,
@@ -2660,11 +3166,45 @@ enum RowUpload {
     Resident(std::ops::Range<usize>),
 }
 
+enum ActiveLane<'a> {
+    Mut(&'a mut MaskLane),
+    Shared(&'a MaskLane),
+}
+
+impl ActiveLane<'_> {
+    #[inline]
+    fn as_ref(&self) -> &MaskLane {
+        match self {
+            Self::Mut(lane) => lane,
+            Self::Shared(lane) => lane,
+        }
+    }
+
+    fn prepare_draft_masks(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<DraftMaskRows> {
+        match self {
+            Self::Mut(lane) => {
+                lane.prepare_draft_masks_inplace(vocab, tokenizer, svocab, drafts, out, words)
+            }
+            Self::Shared(lane) => {
+                lane.prepare_draft_masks_shared(vocab, tokenizer, svocab, drafts, out, words)
+            }
+        }
+    }
+}
+
 struct ActiveWork<'a> {
     entry_idx: usize,
     row: usize,
     limit: usize,
-    lane: &'a MaskLane,
+    lane: ActiveLane<'a>,
     drafts: &'a [u32],
     resident: ResidentRow,
     outcome: Option<Result<Option<(usize, u64, RowUpload)>>>,
@@ -2696,6 +3236,8 @@ struct MaskBatch {
     work_len: usize,
     layout: Layout,
     vocab_ptr: *const Vocabulary,
+    svocab_ptr: *const StructuredVocab,
+    tokenizer_ptr: *const ember_core::Tokenizer,
 }
 
 // SAFETY: `MaskBatch` lives in `MaskPoolShared::batch_slot` strictly while
@@ -2787,9 +3329,11 @@ fn run_mask_worker_slice(
     scratch_tail_ones_from: &mut usize,
 ) {
     use std::sync::atomic::Ordering;
-    // SAFETY: `MaskBatchGuard` keeps `work` and `vocabulary` alive
-    // until every helper returns and decrements `remaining`.
-    let vocabulary = unsafe { &*batch.vocab_ptr };
+    // SAFETY: `MaskBatchGuard` keeps `work`, `vocabulary`, `structured_vocab`,
+    // and `tokenizer` alive until every helper returns and decrements
+    // `remaining`.
+    let (vocabulary, structured_vocab, tokenizer) =
+        unsafe { (&*batch.vocab_ptr, &*batch.svocab_ptr, &*batch.tokenizer_ptr) };
     loop {
         let idx = next_item.fetch_add(1, Ordering::Relaxed);
         if idx >= batch.work_len {
@@ -2802,9 +3346,11 @@ fn run_mask_worker_slice(
         item.outcome = Some(compute_active_mask_row(
             &batch.layout,
             vocabulary,
+            structured_vocab,
+            tokenizer,
             item.row,
             item.limit,
-            item.lane,
+            &mut item.lane,
             item.drafts,
             &mut item.resident,
             scratch,
@@ -2948,6 +3494,8 @@ impl MaskWorkerPool {
         work: &mut [ActiveWork<'_>],
         layout: Layout,
         vocabulary: &Vocabulary,
+        structured_vocab: &StructuredVocab,
+        tokenizer: &ember_core::Tokenizer,
         caller_scratch: &mut Box<[u32]>,
         caller_tail_ones_from: &mut usize,
         workers: usize,
@@ -2963,6 +3511,8 @@ impl MaskWorkerPool {
             work_len: work.len(),
             layout,
             vocab_ptr: vocabulary as *const Vocabulary,
+            svocab_ptr: structured_vocab as *const StructuredVocab,
+            tokenizer_ptr: tokenizer as *const ember_core::Tokenizer,
         };
         self.shared.next_item.store(0, Ordering::Relaxed);
         if active_helpers == 0 {
@@ -3044,9 +3594,11 @@ impl Drop for MaskWorkerPool {
 fn compute_active_mask_row(
     layout: &Layout,
     vocabulary: &Vocabulary,
+    structured_vocab: &StructuredVocab,
+    tokenizer: &ember_core::Tokenizer,
     row: usize,
     limit: usize,
-    lane: &MaskLane,
+    lane: &mut ActiveLane<'_>,
     drafts: &[u32],
     resident: &mut ResidentRow,
     scratch: &mut Box<[u32]>,
@@ -3054,20 +3606,19 @@ fn compute_active_mask_row(
 ) -> Result<Option<(usize, u64, RowUpload)>> {
     let stride = scratch.len();
     let mut len = limit * layout.words;
-    let masks = if lane.is_unconditionally_unconstrained(limit) {
+    let masks = if lane.as_ref().is_unconditionally_unconstrained(limit) {
         DraftMaskRows::AllOnes
     } else {
         *scratch_tail_ones_from = (*scratch_tail_ones_from).max(len);
-        vocabulary
-            .prepare_draft_masks(
-                &lane.parser,
-                &lane.undecoded,
-                &lane.stop_ids,
-                drafts,
-                &mut scratch[..len],
-                layout.words,
-            )
-            .map_err(|error| anyhow::anyhow!("packed DSML row {row}: {}", error.message))?
+        lane.prepare_draft_masks(
+            vocabulary,
+            tokenizer,
+            structured_vocab,
+            drafts,
+            &mut scratch[..len],
+            layout.words,
+        )
+        .with_context(|| format!("packed mask row {row}"))?
     };
 
     if masks == DraftMaskRows::AllOnes {
@@ -3101,9 +3652,10 @@ fn compute_active_mask_row(
         return Ok(upload);
     }
 
+    let lane_ref = lane.as_ref();
     let stops_only = if let DraftMaskRows::StopsOnly(n) = masks {
-        let eff_n = effective_stops_only_rows(layout, lane, limit, n);
-        if let Some(range) = resident.resize_stop_window(eff_n, &lane.stop_ids, layout.words) {
+        let eff_n = effective_stops_only_rows(layout, lane_ref, limit, n);
+        if let Some(range) = resident.resize_stop_window(eff_n, &lane_ref.stop_ids, layout.words) {
             if range.is_empty() {
                 return Ok(None);
             }
@@ -3119,9 +3671,9 @@ fn compute_active_mask_row(
         DraftMaskRows::StopsOnly(eff_n).materialize(
             &mut scratch[..len],
             layout.words,
-            &lane.stop_ids,
+            &lane_ref.stop_ids,
         );
-        Some((eff_n, Arc::clone(&lane.stop_ids)))
+        Some((eff_n, Arc::clone(&lane_ref.stop_ids)))
     } else {
         None
     };
@@ -3298,7 +3850,7 @@ mod sa_mask_tests {
             .publish_ready_with(
                 1,
                 7,
-                Some(&constrained),
+                Some(ActiveLane::Shared(&constrained)),
                 |_, _, _| panic!("over-depth constrained row must fail before reading drafts"),
                 |_, _, _| Ok(()),
             )

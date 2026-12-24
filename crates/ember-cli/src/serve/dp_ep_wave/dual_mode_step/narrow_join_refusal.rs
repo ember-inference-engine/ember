@@ -772,7 +772,7 @@ impl Serving {
                                     let _ = self
                                         .peer_block_cache
                                         .evict_unpinned_vram(missing, vram_cap as u64);
-                                    let _ = self.evict_idle_vram_prefixes_until(want);
+                                    let _ = self.reclaim_idle_vram_prefixes_until(want);
                                 } else {
                                     let _ = self.peer_block_cache.evict_unpinned(missing);
                                     let _ = self.evict_idle_prefixes_until(want);

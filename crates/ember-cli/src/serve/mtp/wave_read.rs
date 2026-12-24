@@ -736,6 +736,10 @@ pub(crate) struct AheadReads {
     pub(crate) confidence: bool,
     /// The round reads `completion_speculative_survival`.
     pub(crate) survival: bool,
+    /// Request-row prefix of `proposal_confidence` this round reads.
+    pub(crate) confidence_rows: usize,
+    /// Request-row prefix of `completion_speculative_survival` this round reads.
+    pub(crate) survival_rows: usize,
 }
 
 /// One read-ahead copy's site, device source and length.
@@ -785,22 +789,28 @@ impl AheadSpans {
             }
         }
         if reads.confidence {
-            if let Ok(Some((_, src, len, mapped))) = crate::session::feedback_frame_span_and_mapped(
-                s,
-                "proposal_confidence",
-                reads.frame,
-            ) {
+            if let Ok(Some((_, src, len, mapped))) =
+                crate::session::feedback_frame_span_and_mapped_rows(
+                    s,
+                    "proposal_confidence",
+                    reads.frame,
+                    reads.confidence_rows,
+                )
+            {
                 if !mapped {
                     spans.confidence = Some((Site::FeedbackFrame, src, len));
                 }
             }
         }
         if reads.survival {
-            if let Ok(Some((_, src, len, mapped))) = crate::session::feedback_frame_span_and_mapped(
-                s,
-                "completion_speculative_survival",
-                reads.frame,
-            ) {
+            if let Ok(Some((_, src, len, mapped))) =
+                crate::session::feedback_frame_span_and_mapped_rows(
+                    s,
+                    "completion_speculative_survival",
+                    reads.frame,
+                    reads.survival_rows,
+                )
+            {
                 if !mapped {
                     spans.survival = Some((Site::FeedbackFrame, src, len));
                 }
@@ -976,6 +986,7 @@ impl WaveAhead {
     /// is skipped (leaving `in_flight = false`), so `wait_behind` falls straight
     /// through to syncing `serving` with zero extra event overhead and the
     /// post-sync reader reads directly from the host VA.
+    #[allow(dead_code)]
     pub(crate) fn enqueue_confidence_only_behind(
         &mut self,
         s: &crate::Session,
@@ -983,10 +994,24 @@ impl WaveAhead {
         readback: u64,
         frame: usize,
     ) -> Result<()> {
+        self.enqueue_confidence_only_behind_rows(s, serving, readback, frame, usize::MAX)
+    }
+
+    pub(crate) fn enqueue_confidence_only_behind_rows(
+        &mut self,
+        s: &crate::Session,
+        serving: u64,
+        readback: u64,
+        frame: usize,
+        rows: usize,
+    ) -> Result<()> {
         let mut spans = AheadSpans::default();
-        if let Ok(Some((_, src, len, mapped))) =
-            crate::session::feedback_frame_span_and_mapped(s, "proposal_confidence", frame)
-        {
+        if let Ok(Some((_, src, len, mapped))) = crate::session::feedback_frame_span_and_mapped_rows(
+            s,
+            "proposal_confidence",
+            frame,
+            rows,
+        ) {
             if !mapped {
                 spans.confidence = Some((Site::FeedbackFrame, src, len));
             }
@@ -999,6 +1024,7 @@ impl WaveAhead {
     /// (used by Rank 0 in Narrow dual-mode when sibling ranks own every active
     /// cohort lane so Rank 0 skips completion/pending DMAs without falling back
     /// to an un-overlapped synchronous survival copy).
+    #[allow(dead_code)]
     pub(crate) fn enqueue_survival_only_behind(
         &mut self,
         s: &crate::Session,
@@ -1006,10 +1032,22 @@ impl WaveAhead {
         readback: u64,
         frame: usize,
     ) -> Result<()> {
-        let span = match crate::session::feedback_frame_span_and_mapped(
+        self.enqueue_survival_only_behind_rows(s, serving, readback, frame, usize::MAX)
+    }
+
+    pub(crate) fn enqueue_survival_only_behind_rows(
+        &mut self,
+        s: &crate::Session,
+        serving: u64,
+        readback: u64,
+        frame: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let span = match crate::session::feedback_frame_span_and_mapped_rows(
             s,
             "completion_speculative_survival",
             frame,
+            rows,
         ) {
             Ok(Some((_, src, len, false))) => Some((Site::FeedbackFrame, src, len)),
             _ => None,
@@ -1040,17 +1078,31 @@ impl WaveAhead {
     /// Read `proposal_confidence` into `WaveAhead`'s reusable flat matrix
     /// (zero steady-state per-slot allocations). Returns `Ok(true)` when a
     /// buffer is declared and populated, `Ok(false)` when absent.
+    #[allow(dead_code)]
     pub(crate) fn read_confidence_into_buf(
         &mut self,
         s: &crate::Session,
         frame: usize,
         drafts: usize,
     ) -> Result<bool> {
-        self.read_confidence_on_into_buf(s, None, frame, drafts)
+        self.read_confidence_into_buf_rows(s, frame, drafts, usize::MAX)
+    }
+
+    /// [`Self::read_confidence_into_buf`] reading only the first `rows` request
+    /// rows of the frame (at most the graph's proposal batch).
+    pub(crate) fn read_confidence_into_buf_rows(
+        &mut self,
+        s: &crate::Session,
+        frame: usize,
+        drafts: usize,
+        rows: usize,
+    ) -> Result<bool> {
+        self.read_confidence_on_into_buf_rows(s, None, frame, drafts, rows)
     }
 
     /// [`Self::read_confidence_into_buf`] whose fallback/recopy path uses
     /// `side` (`Some(readback_stream)` for a pipelined C1 round).
+    #[allow(dead_code)]
     pub(crate) fn read_confidence_on_into_buf(
         &mut self,
         s: &crate::Session,
@@ -1058,41 +1110,80 @@ impl WaveAhead {
         frame: usize,
         drafts: usize,
     ) -> Result<bool> {
+        self.read_confidence_on_into_buf_rows(s, side, frame, drafts, usize::MAX)
+    }
+
+    pub(crate) fn read_confidence_on_into_buf_rows(
+        &mut self,
+        s: &crate::Session,
+        side: Option<u64>,
+        frame: usize,
+        drafts: usize,
+        rows: usize,
+    ) -> Result<bool> {
         let source = crate::session::FeedbackSource::SideAhead {
             side,
             ahead: take_wave_slot(self.in_flight, &mut self.confidence, &mut self.slab),
         };
-        crate::session::read_proposal_confidence_into(
+        crate::session::read_proposal_confidence_into_rows(
             s,
             frame,
             drafts,
             source,
+            rows,
             &mut self.confidence_buf,
         )
     }
 
     /// Read `completion_speculative_survival` into `WaveAhead`'s reusable flat
     /// matrix. Returns `Ok(true)` when declared and populated.
+    #[allow(dead_code)]
     pub(crate) fn read_survival_into_buf(
         &mut self,
         s: &crate::Session,
         frame: usize,
     ) -> Result<bool> {
-        self.read_survival_on_into_buf(s, None, frame)
+        self.read_survival_into_buf_rows(s, frame, usize::MAX)
+    }
+
+    pub(crate) fn read_survival_into_buf_rows(
+        &mut self,
+        s: &crate::Session,
+        frame: usize,
+        rows: usize,
+    ) -> Result<bool> {
+        self.read_survival_on_into_buf_rows(s, None, frame, rows)
     }
 
     /// [`Self::read_survival_into_buf`] whose fallback/recopy path uses `side`.
+    #[allow(dead_code)]
     pub(crate) fn read_survival_on_into_buf(
         &mut self,
         s: &crate::Session,
         side: Option<u64>,
         frame: usize,
     ) -> Result<bool> {
+        self.read_survival_on_into_buf_rows(s, side, frame, usize::MAX)
+    }
+
+    pub(crate) fn read_survival_on_into_buf_rows(
+        &mut self,
+        s: &crate::Session,
+        side: Option<u64>,
+        frame: usize,
+        rows: usize,
+    ) -> Result<bool> {
         let source = crate::session::FeedbackSource::SideAhead {
             side,
             ahead: take_wave_slot(self.in_flight, &mut self.survival, &mut self.slab),
         };
-        crate::session::read_speculative_survival_into(s, frame, source, &mut self.survival_buf)
+        crate::session::read_speculative_survival_into_rows(
+            s,
+            frame,
+            source,
+            rows,
+            &mut self.survival_buf,
+        )
     }
 }
 
@@ -1465,6 +1556,7 @@ impl crate::serve::Serving {
     /// one). `want_feedback` false omits both sidecars, so quiet masked TP
     /// followers skip the `proposal_confidence` and
     /// `completion_speculative_survival` D2H copies they never consume.
+    #[allow(dead_code)]
     fn wave_reads(
         &self,
         plan: &crate::mtp_serve::RoundPlan,
@@ -1472,11 +1564,26 @@ impl crate::serve::Serving {
         rows: crate::session::CompletionRows,
         want_feedback: bool,
     ) -> AheadReads {
+        self.wave_reads_bounded(plan, frame, rows, want_feedback, usize::MAX, usize::MAX)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wave_reads_bounded(
+        &self,
+        plan: &crate::mtp_serve::RoundPlan,
+        frame: usize,
+        rows: crate::session::CompletionRows,
+        want_feedback: bool,
+        confidence_rows: usize,
+        survival_rows: usize,
+    ) -> AheadReads {
         AheadReads {
             frame,
             rows,
             confidence: want_feedback && plan.named.device_prefix && self.mtp_confidence,
             survival: want_feedback && plan.named.graph.width > 1,
+            confidence_rows,
+            survival_rows,
         }
     }
 
@@ -1487,8 +1594,16 @@ impl crate::serve::Serving {
         plan: &crate::mtp_serve::RoundPlan,
         frame: usize,
     ) -> Result<()> {
-        // The non-continuous runner commits the record at physical slot zero.
-        let reads = self.wave_reads(plan, frame, crate::session::CompletionRows::one(0), true);
+        // The non-continuous runner commits the record at physical slot zero
+        // and reads row zero of both feedback sidecars.
+        let reads = self.wave_reads_bounded(
+            plan,
+            frame,
+            crate::session::CompletionRows::one(0),
+            true,
+            1,
+            1,
+        );
         self.wave_ahead.enqueue(&self.s, self.stream, reads)
     }
 
@@ -1496,6 +1611,7 @@ impl crate::serve::Serving {
     /// recorded on the serving stream after the launch just made. The caller
     /// waits the serving stream, then the readback stream
     /// ([`WaveAhead::readback_wait`]).
+    #[allow(dead_code)]
     pub(crate) fn enqueue_wave_reads_behind(
         &mut self,
         plan: &crate::mtp_serve::RoundPlan,
@@ -1503,7 +1619,36 @@ impl crate::serve::Serving {
         rows: crate::session::CompletionRows,
         want_feedback: bool,
     ) -> Result<()> {
-        let reads = self.wave_reads(plan, frame, rows, want_feedback);
+        self.enqueue_wave_reads_behind_bounded(
+            plan,
+            frame,
+            rows,
+            want_feedback,
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
+    /// [`Self::enqueue_wave_reads_behind`] with explicit feedback row prefixes
+    /// so the sidecar D2H spans match the compact rows the reader decodes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_wave_reads_behind_bounded(
+        &mut self,
+        plan: &crate::mtp_serve::RoundPlan,
+        frame: usize,
+        rows: crate::session::CompletionRows,
+        want_feedback: bool,
+        confidence_rows: usize,
+        survival_rows: usize,
+    ) -> Result<()> {
+        let reads = self.wave_reads_bounded(
+            plan,
+            frame,
+            rows,
+            want_feedback,
+            confidence_rows,
+            survival_rows,
+        );
         let (serving, readback) = (self.stream, self.readback_stream);
         self.wave_ahead
             .enqueue_behind(&self.s, serving, readback, reads)
@@ -1511,18 +1656,38 @@ impl crate::serve::Serving {
 
     /// Queue phase-1 `proposal_confidence` readback on the readback stream,
     /// ordered behind `packed-proposal` on the serving stream.
+    #[allow(dead_code)]
     pub(crate) fn enqueue_split_confidence_reads(&mut self, frame: usize) -> Result<()> {
+        self.enqueue_split_confidence_reads_rows(frame, usize::MAX)
+    }
+
+    /// [`Self::enqueue_split_confidence_reads`] with an explicit row prefix.
+    pub(crate) fn enqueue_split_confidence_reads_rows(
+        &mut self,
+        frame: usize,
+        rows: usize,
+    ) -> Result<()> {
         let (serving, readback) = (self.stream, self.readback_stream);
         self.wave_ahead
-            .enqueue_confidence_only_behind(&self.s, serving, readback, frame)
+            .enqueue_confidence_only_behind_rows(&self.s, serving, readback, frame, rows)
     }
 
     /// Queue only `completion_speculative_survival` on the readback stream
     /// behind a narrow `packed-verify` launch when Rank 0 owns no cohort lanes.
+    #[allow(dead_code)]
     pub(crate) fn enqueue_split_survival_reads(&mut self, frame: usize) -> Result<()> {
+        self.enqueue_split_survival_reads_rows(frame, usize::MAX)
+    }
+
+    /// [`Self::enqueue_split_survival_reads`] with an explicit row prefix.
+    pub(crate) fn enqueue_split_survival_reads_rows(
+        &mut self,
+        frame: usize,
+        rows: usize,
+    ) -> Result<()> {
         let (serving, readback) = (self.stream, self.readback_stream);
         self.wave_ahead
-            .enqueue_survival_only_behind(&self.s, serving, readback, frame)
+            .enqueue_survival_only_behind_rows(&self.s, serving, readback, frame, rows)
     }
 
     /// Queue phase-2 readbacks (`completion_records`, `pending_words`, and
@@ -1535,7 +1700,31 @@ impl crate::serve::Serving {
         rows: crate::session::CompletionRows,
         survival: bool,
     ) -> Result<()> {
-        self.enqueue_split_verify_reads_with_confidence(frame, rows, false, survival)
+        self.enqueue_split_verify_reads_with_confidence_bounded(
+            frame,
+            rows,
+            false,
+            survival,
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
+    pub(crate) fn enqueue_split_verify_reads_bounded(
+        &mut self,
+        frame: usize,
+        rows: crate::session::CompletionRows,
+        survival: bool,
+        survival_rows: usize,
+    ) -> Result<()> {
+        self.enqueue_split_verify_reads_with_confidence_bounded(
+            frame,
+            rows,
+            false,
+            survival,
+            usize::MAX,
+            survival_rows,
+        )
     }
 
     /// Queue phase-2 readbacks (`completion_records`, `pending_words`, and
@@ -1546,6 +1735,7 @@ impl crate::serve::Serving {
     /// chain back-to-back on `self.stream` without a midpoint sync (`packed-verify`
     /// never overwrites `proposal_confidence`), folding every feedback D2H copy
     /// into one post-verify readback batch.
+    #[allow(dead_code)]
     pub(crate) fn enqueue_split_verify_reads_with_confidence(
         &mut self,
         frame: usize,
@@ -1553,11 +1743,33 @@ impl crate::serve::Serving {
         confidence: bool,
         survival: bool,
     ) -> Result<()> {
+        self.enqueue_split_verify_reads_with_confidence_bounded(
+            frame,
+            rows,
+            confidence,
+            survival,
+            usize::MAX,
+            usize::MAX,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_split_verify_reads_with_confidence_bounded(
+        &mut self,
+        frame: usize,
+        rows: crate::session::CompletionRows,
+        confidence: bool,
+        survival: bool,
+        confidence_rows: usize,
+        survival_rows: usize,
+    ) -> Result<()> {
         let reads = AheadReads {
             frame,
             rows,
             confidence,
             survival,
+            confidence_rows,
+            survival_rows,
         };
         let (serving, readback) = (self.stream, self.readback_stream);
         self.wave_ahead

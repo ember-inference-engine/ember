@@ -6,6 +6,7 @@
 //! `SlotMap` / `SlotSet` fallbacks for wider or sparse slot ranges.
 
 use super::*;
+use crate::serve::continuations::ContinuationStore;
 use std::cell::RefCell;
 
 /// Dense slot-span cap shared across interior reclaim and branch-budget graphs,
@@ -857,15 +858,21 @@ pub(super) fn retire_linear_branch_interior(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     indices: &[usize],
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
     released: &mut Vec<CachedPrefix>,
     hook: &mut ServingPrefixHook,
 ) {
+    let blocked = eviction_anchor_slots(cached, continuations, now_ms);
     let mut best_interior: Option<(bool, u64, u64, usize, usize)> = None;
     for k in 1..indices.len().saturating_sub(1) {
         let index = indices[k];
         let child_idx = indices[k - 1];
         let entry = &cached[index];
-        if entry.in_use || entry.is_head() || entry.lease.is_none() || cached[child_idx].is_reply()
+        if entry.in_use
+            || entry.is_head()
+            || entry.lease.is_none()
+            || cached[child_idx].is_reply()
+            || blocked.contains(&entry.slot)
         {
             continue;
         }
@@ -904,6 +911,7 @@ fn select_branch_budget_direct(
     slot: i64,
     limit: usize,
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
     scratch: &mut ReclaimScratch,
 ) -> Option<(BranchRetirement, usize)> {
     if cached.len() >= u32::MAX as usize {
@@ -953,8 +961,17 @@ fn select_branch_budget_direct(
         }
     }
     let max_slot = (scratch.slots.len() as i64).saturating_sub(1);
-    let out =
-        select_branch_budget_from_table(cached, slot, limit, now_ms, 0, max_slot, gen, scratch);
+    let out = select_branch_budget_from_table(
+        cached,
+        slot,
+        limit,
+        now_ms,
+        continuations,
+        0,
+        max_slot,
+        gen,
+        scratch,
+    );
     scratch.finish_direct_slots_shrink(peak_slot);
     Some(out)
 }
@@ -964,6 +981,7 @@ fn select_branch_budget_dense(
     slot: i64,
     limit: usize,
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
     min_slot: i64,
     max_slot: i64,
     span: usize,
@@ -1000,7 +1018,15 @@ fn select_branch_budget_dense(
         }
     }
     select_branch_budget_from_table(
-        cached, slot, limit, now_ms, min_slot, max_slot, gen, scratch,
+        cached,
+        slot,
+        limit,
+        now_ms,
+        continuations,
+        min_slot,
+        max_slot,
+        gen,
+        scratch,
     )
 }
 
@@ -1010,6 +1036,7 @@ fn select_branch_budget_from_table(
     slot: i64,
     limit: usize,
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
     min_slot: i64,
     max_slot: i64,
     gen: u32,
@@ -1094,6 +1121,7 @@ fn select_branch_budget_from_table(
     if member_count <= limit {
         return (BranchRetirement::WithinBudget, member_count);
     }
+    exclude_anchor_victims(cached, &mut scratch.members, continuations, now_ms);
     scratch.members.sort_unstable();
     let protect = [branch, slot];
 
@@ -1174,11 +1202,26 @@ fn select_branch_budget_from_table(
     }
 }
 
+// Count all members toward the budget, then filter only the victim list.
+// Child counts and fork boundaries must still include protected rows.
+fn exclude_anchor_victims(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    members: &mut Vec<usize>,
+    continuations: Option<&ContinuationStore>,
+    now_ms: u64,
+) {
+    let blocked = eviction_anchor_slots(cached, continuations, now_ms);
+    if !blocked.is_empty() {
+        members.retain(|&index| !blocked.contains(&cached[index].slot));
+    }
+}
+
 fn select_branch_budget_sparse(
     cached: &std::collections::VecDeque<CachedPrefix>,
     slot: i64,
     limit: usize,
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
 ) -> (BranchRetirement, usize) {
     let mut slot_to_idx: index::SlotMap<usize> =
         index::SlotMap::with_capacity_and_hasher(cached.len(), index::SlotBuildHasher::default());
@@ -1254,6 +1297,7 @@ fn select_branch_budget_sparse(
     if member_count <= limit {
         return (BranchRetirement::WithinBudget, member_count);
     }
+    exclude_anchor_victims(cached, &mut members, continuations, now_ms);
     members.sort_unstable();
     let protect = [branch, slot];
 
@@ -1337,6 +1381,7 @@ pub(crate) fn enforce_branch_budget(
     slot: i64,
     limit: usize,
     now_ms: u64,
+    continuations: Option<&ContinuationStore>,
     released: &mut Vec<CachedPrefix>,
     hook: &mut ServingPrefixHook,
 ) {
@@ -1350,27 +1395,42 @@ pub(crate) fn enforce_branch_budget(
                 if len <= limit {
                     return;
                 }
-                retire_linear_branch_interior(cached, &indices[..len], now_ms, released, hook);
+                retire_linear_branch_interior(
+                    cached,
+                    &indices[..len],
+                    now_ms,
+                    continuations,
+                    released,
+                    hook,
+                );
                 return;
             }
             index::LinearBranch::Complex => {}
         }
         let (action, member_count) = if let Some(Some(res)) = with_reclaim_scratch(|scratch| {
-            select_branch_budget_direct(cached, slot, limit, now_ms, scratch)
+            select_branch_budget_direct(cached, slot, limit, now_ms, continuations, scratch)
         }) {
             res
         } else if let Some((min_slot, max_slot, span)) = dense_slot_bounds(cached) {
             if let Some(res) = with_reclaim_scratch(|scratch| {
                 select_branch_budget_dense(
-                    cached, slot, limit, now_ms, min_slot, max_slot, span, scratch,
+                    cached,
+                    slot,
+                    limit,
+                    now_ms,
+                    continuations,
+                    min_slot,
+                    max_slot,
+                    span,
+                    scratch,
                 )
             }) {
                 res
             } else {
-                select_branch_budget_sparse(cached, slot, limit, now_ms)
+                select_branch_budget_sparse(cached, slot, limit, now_ms, continuations)
             }
         } else {
-            select_branch_budget_sparse(cached, slot, limit, now_ms)
+            select_branch_budget_sparse(cached, slot, limit, now_ms, continuations)
         };
         let retired = match action {
             BranchRetirement::WithinBudget | BranchRetirement::NoneEligible => false,
@@ -1421,7 +1481,7 @@ mod tests {
         let pages: Vec<i32> = lease.pages().iter().map(|&p| p as i32).collect();
         CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens: vec![slot as u32, seq as u32],
+                tokens: vec![slot as u32, seq as u32].into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -1456,6 +1516,92 @@ mod tests {
                 reused,
             }),
             writer: Some((1, 1)),
+        }
+    }
+
+    #[test]
+    fn branch_budget_preserves_pinned_boundaries_and_chooses_younger_interior() {
+        use crate::serve::continuations::PinBasis;
+        for slots in [
+            [0, 1, 2, 3, 4],
+            [70000, 70001, 70002, 70003, 70004],
+            [0, 1, 2, 3, 70000],
+        ] {
+            for pinned_index in [2, 3] {
+                let pool = ember_core::PagePool::new(8);
+                let mut cached = VecDeque::new();
+                for (i, &slot) in slots.iter().enumerate() {
+                    let parent = i.checked_sub(1).map(|p| slots[p]);
+                    let mut entry = make_entry(
+                        &pool, slot, parent, i as u64, i as u64, false, false, false, false, 0,
+                    );
+                    entry.chain = Some(std::sync::Arc::new(crate::session_cache::BlockChain::new(
+                        16,
+                        entry.key.domain_digest(),
+                        &[i as u32; 16],
+                    )));
+                    cached.push_back(entry);
+                }
+                let chain = cached[pinned_index].chain.as_ref().unwrap();
+                let pin = (chain.domain(), *chain.hashes().last().unwrap());
+                let store = ContinuationStore::default();
+                store.create_or_append(
+                    &serde_json::json!({"messages":[{"role":"user","content":"anchor"}],"pinned":true}),
+                    None, "scope", "", 1,
+                    |_, _, _, _, _| PinBasis { token_count: 16, pin_keys: vec![pin] },
+                ).unwrap();
+                let tip = slots[4];
+                let select = |action: BranchRetirement, count| {
+                    assert_eq!(count, 4);
+                    if pinned_index == 2 {
+                        assert!(matches!(action, BranchRetirement::Merge(3, 4)));
+                    } else {
+                        assert!(matches!(action, BranchRetirement::NoneEligible));
+                    }
+                };
+                let mut scratch = ReclaimScratch::new();
+                if let Some((action, count)) =
+                    select_branch_budget_direct(&cached, tip, 3, 2, Some(&store), &mut scratch)
+                {
+                    select(action, count);
+                } else if let Some((min, max, span)) = dense_slot_bounds(&cached) {
+                    let (action, count) = select_branch_budget_dense(
+                        &cached,
+                        tip,
+                        3,
+                        2,
+                        Some(&store),
+                        min,
+                        max,
+                        span,
+                        &mut scratch,
+                    );
+                    select(action, count);
+                } else {
+                    let (action, count) =
+                        select_branch_budget_sparse(&cached, tip, 3, 2, Some(&store));
+                    select(action, count);
+                }
+                let mut released = Vec::new();
+                enforce_branch_budget(
+                    &mut cached,
+                    tip,
+                    3,
+                    2,
+                    Some(&store),
+                    &mut released,
+                    &mut ServingPrefixHook::default(),
+                );
+                assert_eq!(
+                    released.iter().map(|e| e.slot).collect::<Vec<_>>(),
+                    if pinned_index == 2 {
+                        vec![slots[3]]
+                    } else {
+                        vec![]
+                    }
+                );
+                assert!(cached.iter().any(|e| e.slot == slots[pinned_index]));
+            }
         }
     }
 
@@ -1715,9 +1861,9 @@ mod tests {
                 let tip = tips[1];
                 let mut hook_a = ServingPrefixHook::default();
                 let mut hook_b = ServingPrefixHook::default();
-                enforce_branch_budget(&mut cached_a, tip, 4, 1500, &mut rel_a, &mut hook_a);
+                enforce_branch_budget(&mut cached_a, tip, 4, 1500, None, &mut rel_a, &mut hook_a);
                 loop {
-                    let (act, count) = select_branch_budget_sparse(&cached_b, tip, 4, 1500);
+                    let (act, count) = select_branch_budget_sparse(&cached_b, tip, 4, 1500, None);
                     let retired = match act {
                         BranchRetirement::WithinBudget | BranchRetirement::NoneEligible => false,
                         BranchRetirement::Remove(idx) => {
@@ -1932,7 +2078,7 @@ mod tests {
             let mut budget_chk = 0u64;
             for iter in 0..iters {
                 let tip = fork_tips[iter % fork_tips.len()];
-                enforce_branch_budget(&mut cached, tip, 8, 1_000, &mut released, &mut hook);
+                enforce_branch_budget(&mut cached, tip, 8, 1_000, None, &mut released, &mut hook);
                 budget_chk = budget_chk.wrapping_add(cached.len() as u64);
             }
             let budget_us = t_budget.elapsed().as_secs_f64() * 1e6 / iters as f64;

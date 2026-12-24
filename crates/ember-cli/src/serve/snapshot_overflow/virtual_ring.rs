@@ -264,6 +264,7 @@ impl Serving {
         let ovf_words = rows.div_ceil(64);
         let hot_words = hot_span.div_ceil(64);
 
+        let protected = self.snapshot_anchor_rows();
         let (free_idx, has_unhit_interior, has_interior, has_duplicate_ovf, victim) = {
             let cached = &self.cached;
             let reserved = &self.reserved_snapshots;
@@ -271,6 +272,7 @@ impl Serving {
             let tier_rows = tier.rows;
             let tier_device_rows = tier.device_rows;
             tier.scan_scratch.prepare_demote(ovf_words);
+            protected.exclude(&mut tier.scan_scratch.parents, first, rows_u64);
             if !synced {
                 tier.sync_cache
                     .prepare_rebuild(ovf_words, hot_words, cached.len());

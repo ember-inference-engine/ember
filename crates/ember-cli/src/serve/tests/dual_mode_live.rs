@@ -974,7 +974,7 @@ fn make_test_cached_prefix(
     let stored_pages = pages.len();
     crate::serve::CachedPrefix {
         key: crate::prefix_cache::PackageIdentity::new(crate::prefix_cache::PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: crate::prefix_cache::RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -1788,32 +1788,23 @@ fn dual_mode_narrow_resume_and_twin_selectors_never_pick_narrow_and_classify_col
         Some("resume1")
     );
     assert_eq!(
-        crate::serve::ladder::smallest_twin_name(&model.graphs, crate::contract_stage::kind::INIT)
+        crate::contract_stage::smallest_twin(&model.graphs, crate::contract_stage::kind::INIT)
             .as_deref(),
         Some("init1")
     );
     assert_eq!(
-        crate::serve::ladder::smallest_twin_name(
-            &model.graphs,
-            crate::contract_stage::kind::RESTORE
-        )
-        .as_deref(),
+        crate::contract_stage::smallest_twin(&model.graphs, crate::contract_stage::kind::RESTORE)
+            .as_deref(),
         Some("restore1")
     );
     assert_eq!(
-        crate::serve::ladder::smallest_twin_name(
-            &model.graphs,
-            crate::contract_stage::kind::RESUME
-        )
-        .as_deref(),
+        crate::contract_stage::smallest_twin(&model.graphs, crate::contract_stage::kind::RESUME)
+            .as_deref(),
         Some("resume1")
     );
     assert_eq!(
-        crate::serve::ladder::smallest_twin_name(
-            &model.graphs,
-            crate::contract_stage::kind::SNAPSHOT
-        )
-        .as_deref(),
+        crate::contract_stage::smallest_twin(&model.graphs, crate::contract_stage::kind::SNAPSHOT)
+            .as_deref(),
         Some("snapshot1")
     );
 
@@ -2062,7 +2053,7 @@ fn dual_mode_cached_page_bind_pins_and_unpins_readers_and_exact_continue_sync_sa
 
     let make_cached = |slot: i64, seq: u64, tokens: Vec<u32>, pages: Vec<i32>| CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -3139,7 +3130,7 @@ fn dual_mode_cross_rank_hydrated_owner_clears_ephemeral_prefix_fields_after_rest
             s0.cached.push_back(crate::serve::CachedPrefix {
                 key: crate::prefix_cache::PackageIdentity::new(
                     crate::prefix_cache::PrefixIdentity {
-                        tokens: assignment.announcement.prompt_tokens[..32].to_vec(),
+                        tokens: assignment.announcement.prompt_tokens[..32].into(),
                         render: crate::prefix_cache::RenderIdentity {
                             style: 0,
                             thinking: false,
@@ -3761,7 +3752,7 @@ fn dual_mode_non_page_aligned_cross_rank_hydration_and_overflow_virtual_guard() 
     let reply_tokens: Vec<u32> = (0..40u32).map(|i| 700 + i).collect();
     s3.cached.push_back(crate::serve::CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens: reply_tokens.clone(),
+            tokens: reply_tokens.as_slice().into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,

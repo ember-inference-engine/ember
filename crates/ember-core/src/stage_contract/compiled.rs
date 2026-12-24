@@ -4558,6 +4558,70 @@ mod tests {
                     compiled.direct_single_prefill_bytes_infallibly(&with_gram, true),
                     None
                 );
+
+                // The same 512-row buffers can back a smaller, signed 256-row
+                // co-execution capture. Do not touch the sink on overflow.
+                let mut terminal = contract.clone();
+                terminal.name = "coexec_terminal_prefill256".into();
+                terminal.pending_token = Some("request_pending_token".into());
+                let direct = CompiledGraphStage::compile(&terminal, &plan, Some(&cache));
+                let prompt: Vec<u32> = (100..485).collect();
+                let mut closing = StageCtx {
+                    prompt: &prompt,
+                    tokens: &prompt[128..],
+                    ..single_ctx
+                };
+                assert_eq!(
+                    direct.direct_single_prefill_bytes_infallibly(&closing, true),
+                    None
+                );
+                assert_eq!(
+                    direct
+                        .stage_direct_single_prefill_va_ordered::<()>(
+                            &terminal,
+                            &closing,
+                            true,
+                            &mut scratch,
+                            |_| panic!("oversize terminal launch wrote to the sink"),
+                        )
+                        .unwrap(),
+                    DirectStageOutcome::Fallback
+                );
+                closing.prompt = &prompt[..384];
+                closing.tokens = &prompt[128..384];
+                let mut image = BTreeMap::new();
+                let result = direct
+                    .stage_direct_single_prefill_va_ordered(
+                        &terminal,
+                        &closing,
+                        true,
+                        &mut scratch,
+                        |w| {
+                            apply_payload(&mut image, w.addr, w.payload);
+                            Ok::<(), ()>(())
+                        },
+                    )
+                    .unwrap();
+                let DirectStageOutcome::Staged(summary) = result else {
+                    panic!("full terminal capture must stage directly");
+                };
+                let reference =
+                    plan_graph_skip_resident_masks(&contract, &plan, &closing, 0, SlotMask::EMPTY);
+                assert_eq!(summary.total_bytes, reference.total_bytes());
+                let mut expected = BTreeMap::new();
+                for w in &reference.writes {
+                    apply_payload(
+                        &mut expected,
+                        w.addr,
+                        StagedPayload::Bytes(w.data.as_deref().unwrap()),
+                    );
+                }
+                apply_payload(
+                    &mut expected,
+                    sentinel_base + 4 * 8,
+                    StagedPayload::Uniform { byte: 0xff, len: 8 },
+                );
+                assert_eq!(image, expected);
             }
         }
 

@@ -370,7 +370,12 @@ pub(super) fn has_unsupported_explicit_format(request: &Request) -> bool {
 }
 
 /// Fetch every rank's cached document and return one public HTTP response.
-pub(super) fn forward(request: &Request, ports: &[u16]) -> Result<Vec<u8>, String> {
+pub(super) fn forward(
+    request: &Request,
+    ports: &[u16],
+    timeout: Duration,
+    client_watch: Option<&TcpStream>,
+) -> Result<Vec<u8>, ControlForwardError> {
     let head_only = request.method == "HEAD";
     let get_request;
     let rank_request = if head_only {
@@ -389,14 +394,25 @@ pub(super) fn forward(request: &Request, ports: &[u16]) -> Result<Vec<u8>, Strin
     } else {
         request
     };
-    let responses = forward_all(ports, rank_request)
-        .map_err(|(rank, error)| format!("rank {rank} metrics scrape failed: {error}"))?;
+    let responses =
+        forward_all_control(ports, rank_request, timeout, client_watch).map_err(|e| match e {
+            ControlForwardError::ClientDisconnected => ControlForwardError::ClientDisconnected,
+            ControlForwardError::Timeout { rank, detail } => ControlForwardError::Timeout {
+                rank,
+                detail: format!("rank {rank} metrics scrape failed: {detail}"),
+            },
+            ControlForwardError::Failed { rank, detail } => ControlForwardError::Failed {
+                rank,
+                detail: format!("rank {rank} metrics scrape failed: {detail}"),
+            },
+        })?;
+    let fail = |detail: String| ControlForwardError::Failed { rank: 0, detail };
     for (rank, response) in responses.iter().enumerate() {
-        validate_response_framing(rank, response)?;
+        validate_response_framing(rank, response).map_err(fail)?;
     }
     let first = responses
         .first()
-        .ok_or_else(|| "a DP-EP metrics scrape needs at least one rank".to_string())?;
+        .ok_or_else(|| fail("a DP-EP metrics scrape needs at least one rank".to_string()))?;
 
     if responses.iter().any(|response| response.status != 200) {
         // In particular, preserve the rank route's typed unknown-format 400
@@ -414,29 +430,29 @@ pub(super) fn forward(request: &Request, ports: &[u16]) -> Result<Vec<u8>, Strin
             .enumerate()
             .find(|(_, response)| response.status != 200)
             .expect("a non-200 response was found above");
-        return Err(format!(
+        return Err(fail(format!(
             "rank {rank} metrics scrape returned HTTP {}",
             response.status
-        ));
+        )));
     }
 
     let json = content_type(first)
         .map(|value| value.starts_with("application/json"))
-        .ok_or_else(|| "rank 0 metrics response has no Content-Type".to_string())?;
+        .ok_or_else(|| fail("rank 0 metrics response has no Content-Type".to_string()))?;
     for (rank, response) in responses.iter().enumerate().skip(1) {
         if content_type(response) != content_type(first) {
-            return Err(format!(
+            return Err(fail(format!(
                 "rank {rank} metrics Content-Type differs from rank 0"
-            ));
+            )));
         }
     }
 
     let body = if json {
-        merge_json(&responses)?
+        merge_json(&responses).map_err(fail)?
     } else {
-        merge_prometheus(&responses)?
+        merge_prometheus(&responses).map_err(fail)?
     };
-    response_with_body(first, &body, head_only)
+    response_with_body(first, &body, head_only).map_err(fail)
 }
 
 /// `parse_response` deliberately tolerates early EOF and clips bytes beyond
@@ -1318,6 +1334,31 @@ fn scope(name: &str) -> Option<Scope> {
     // reviewed scope rule; sharing a prefix with an existing family is not
     // evidence that summing (or retaining rank 0) is correct.
     let scope = match name {
+        // Area-02 telemetry: process-global keep-alive counters, shared host-cache
+        // byte gauges (`rank_group::installed()`), and the shared boot catalogue
+        // quarantine count are identical on every rank document (Max avoids
+        // multiplying them). Replicated `ContinuationStore` gauges and CRUD
+        // counters (`ember_anchors_active`, `ember_continuations_stored_*`,
+        // `ember_continuations_evictions_total`,
+        // `ember_continuations_budget_rejects_total`) are identical across all
+        // ranks via `wire.rs::forward_all` (NOT rank-partitioned KV rows), so
+        // authority Rank0 matches `GET /v1/continuations` instead of
+        // multiplying by world size.
+        // Prefix-guard refusals and committed continuation delta tokens saved
+        // belong to the owning DP-EP rank (Sum across disjoint DP-EP).
+        "ember_keep_alive_reused_total"
+        | "ember_keep_alive_connections_closed_total"
+        | "ember_quarantined_unmapped_graphs_total"
+        | "ember_prompt_token_cache_bytes"
+        | "ember_prompt_token_cache_limit_bytes"
+        | "ember_raw_prefix_cache_bytes"
+        | "ember_raw_prefix_cache_limit_bytes" => Max,
+        "ember_anchors_active"
+        | "ember_continuations_stored_count"
+        | "ember_continuations_stored_bytes"
+        | "ember_continuations_evictions_total"
+        | "ember_continuations_budget_rejects_total" => Rank0,
+        "ember_prefix_guard_rejects_total" | "ember_continuations_delta_tokens_saved_total" => Sum,
         "ember_session_cache_true_hits_total" => SessionTrueHits,
         "ember_queued_prefill_lanes" => QueuedPrefillLanes,
         "ember_kv_pool_watermark_pages" | "ember_kv_pool_request_pages_max" => Max,
@@ -1377,6 +1418,11 @@ fn scope(name: &str) -> Option<Scope> {
         | "ember_shadow_refresh_epochs_total"
         | "ember_shadow_swaps_applied_total"
         | "ember_shadow_swap_p2p_bytes_total"
+        | "ember_shadow_remote_deflected_bps"
+        | "ember_shadow_wire_sends_eliminated_bps"
+        | "ember_shadow_refresh_epoch_latency_seconds"
+        | "ember_shadow_refresh_elapsed_seconds_total"
+        | "ember_shadow_swap_p2p_mib_per_second"
         | "ember_decode_step_lanes"
         | "ember_step_collective_wait_share"
         | "ember_queue_rejections_total"
@@ -1494,6 +1540,9 @@ fn scope(name: &str) -> Option<Scope> {
         | "ember_prefix_releases_total"
         | "ember_prefix_hook_faults_total"
         | "ember_prefix_refused_restores_total"
+        | "ember_session_delete_released_total"
+        | "ember_session_delete_entries_total"
+        | "ember_session_delete_pages_freed_total"
         | "ember_prefix_refused_snapshots_total"
         | "ember_prefix_bypass_total"
         | "ember_prefix_reused_tokens_total"
@@ -1545,6 +1594,20 @@ fn scope(name: &str) -> Option<Scope> {
         | "ember_vmm_tier_vram_used_pages"
         | "ember_vmm_tier_host_capacity_pages"
         | "ember_vmm_tier_host_used_pages"
+        | "ember_host_tier_records"
+        | "ember_host_tier_bytes"
+        | "ember_host_tier_records_bytes"
+        | "ember_host_tier_preparked_records"
+        | "ember_host_tier_preparked_bytes"
+        | "ember_host_tier_bound_bytes"
+        | "ember_host_tier_configured_bound_bytes"
+        | "ember_host_tier_parks_total"
+        | "ember_host_tier_parked_bytes_total"
+        | "ember_host_tier_restores_total"
+        | "ember_host_tier_restored_bytes_total"
+        | "ember_host_tier_evictions_total"
+        | "ember_host_tier_headroom_trims_total"
+        | "ember_host_tier_headroom_declines_total"
         | "ember_session_cache_admission_hits_total"
         | "ember_session_cache_admission_misses_total"
         | "ember_session_cache_hit_tokens_total"
@@ -1638,6 +1701,20 @@ fn is_optional_per_rank_unlabelled(name: &str) -> bool {
             | "ember_vmm_tier_vram_used_pages"
             | "ember_vmm_tier_host_capacity_pages"
             | "ember_vmm_tier_host_used_pages"
+            | "ember_host_tier_records"
+            | "ember_host_tier_bytes"
+            | "ember_host_tier_records_bytes"
+            | "ember_host_tier_preparked_records"
+            | "ember_host_tier_preparked_bytes"
+            | "ember_host_tier_bound_bytes"
+            | "ember_host_tier_configured_bound_bytes"
+            | "ember_host_tier_parks_total"
+            | "ember_host_tier_parked_bytes_total"
+            | "ember_host_tier_restores_total"
+            | "ember_host_tier_restored_bytes_total"
+            | "ember_host_tier_evictions_total"
+            | "ember_host_tier_headroom_trims_total"
+            | "ember_host_tier_headroom_declines_total"
     )
 }
 

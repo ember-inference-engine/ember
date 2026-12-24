@@ -21,10 +21,11 @@ pub(crate) mod trailing_anchor;
 pub(crate) use chain_index::{CachedRing, ResidentChainIndex};
 pub(crate) use eviction::{
     any_matching_in_live_subtree, cache_entry_active, children_by_parent,
-    idle_cached_reclaimable_pages_fast, idle_victim_index_with, idle_victim_rank,
-    idle_victim_rank_with, idle_victim_rank_with_effective_active, live_subtree_presence,
-    slot_has_live_subtree, slot_has_live_subtree_and_present,
-    take_idle_host_vmm_victims_for_pages_with, take_idle_victims_for_pages_with,
+    idle_cached_reclaimable_pages_fast, idle_cached_reclaimable_pages_with_pinned_anchors,
+    idle_victim_index_with, idle_victim_rank, idle_victim_rank_with,
+    idle_victim_rank_with_effective_active, live_subtree_presence, slot_has_live_subtree,
+    slot_has_live_subtree_and_present, take_idle_host_vmm_victims_for_pages_with,
+    take_idle_victims_for_pages_with,
 };
 #[cfg(test)]
 pub(crate) use eviction::{
@@ -36,13 +37,68 @@ use eviction::{chain_root_in, slot_parents, ChildIndices};
 pub(crate) use gdsf::gdsf_value_band;
 pub(crate) use gdsf::{EvictionContext, PrefixHitCounts};
 pub(crate) use index::{
-    advance_dense_gen, dense_grown_len, SlotBuildHasher, SlotMap, SlotPresence, SlotSet,
-    DENSE_RETAIN_SLOTS, DENSE_SHRINK_STREAK, DENSE_SLOT_LIMIT, DENSE_WORDS,
+    advance_dense_gen, dense_grown_len, reclaim_slot_presence, SlotBuildHasher, SlotMap,
+    SlotPresence, SlotSet, DENSE_RETAIN_SLOTS, DENSE_SHRINK_STREAK, DENSE_SLOT_LIMIT, DENSE_WORDS,
 };
 use reclaim::retire_linear_branch_interior;
 pub(super) use reclaim::{branch_fits_budget, enforce_branch_budget};
 pub(crate) use reclaim::{reclaim_interior_row, reclaim_interior_row_with, InteriorReclaimOptions};
 pub(crate) use trailing_anchor::TrailingAnchorGate;
+
+/// In addition to live subtrees, tiered eviction blocks reader/reuse slots.
+/// Pin keys protect their entire parent path even on pure VRAM. Build the
+/// parent map only for a matching seed and visit shared tails once.
+pub(super) fn extra_reclaim_blocks(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    ctx: &EvictionContext<'_>,
+    tiered: bool,
+) -> SlotSet {
+    if !tiered && !ctx.has_anchor_pins() {
+        return SlotSet::default();
+    }
+    protected_reclaim_slots(cached, |entry| {
+        (tiered && (entry.shared_readers > 0 || entry.row_reuse_inflight)) || ctx.is_pinned(entry)
+    })
+}
+
+// The duplicate-slot fallback removes a whole slot, not just a selected
+// index. Every alias of a protected slot stays resident and can itself keep
+// a different parent from becoming a leaf.
+fn protected_reclaim_slots(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    protected: impl Fn(&CachedPrefix) -> bool,
+) -> SlotSet {
+    let mut blocked = SlotSet::default();
+    let mut pending = Vec::new();
+    for entry in cached {
+        if protected(entry) && blocked.insert(entry.slot) {
+            pending.push(entry.slot);
+        }
+    }
+    if pending.is_empty() {
+        return blocked;
+    }
+    let mut links: SlotMap<ChildIndices> = SlotMap::default();
+    for (idx, entry) in cached.iter().enumerate() {
+        if entry.parent_slot().is_some() {
+            links
+                .entry(entry.slot)
+                .and_modify(|list| list.push(idx))
+                .or_insert(ChildIndices::One(idx));
+        }
+    }
+    while let Some(slot) = pending.pop() {
+        if let Some(indices) = links.get(&slot) {
+            indices.for_each(|idx| {
+                let parent = cached[idx].parent_slot().expect("indexed parent");
+                if blocked.insert(parent) {
+                    pending.push(parent);
+                }
+            });
+        }
+    }
+    blocked
+}
 
 /// A prefix that can be restored.
 ///
@@ -709,6 +765,17 @@ impl PrefixBoot {
         render: RenderIdentity,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> PackageIdentity {
+        self.key_with_salt_tokens(tokens.into(), render, cache_salt)
+    }
+
+    /// Like [`Self::key_with_salt`], taking pre-built [`crate::prefix_cache::PrefixTokens`]
+    /// directly so callers backed by an `Arc<Vec<u32>>` avoid cloning token buffers.
+    pub(crate) fn key_with_salt_tokens(
+        &self,
+        tokens: crate::prefix_cache::PrefixTokens,
+        render: RenderIdentity,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> PackageIdentity {
         let mut key = self.package_key_with_salt(tokens, render, cache_salt);
         if let Some(weights) = self.weights {
             key = key.with_weights(weights);
@@ -744,7 +811,7 @@ impl PrefixBoot {
     /// before a restore. Tokens are excluded from the domain, so an empty span
     /// is the same domain as the live prompt's.
     pub(crate) fn world_domain_digest(&self, render: RenderIdentity) -> [u8; 32] {
-        self.package_key_with_salt(Vec::new(), render, None)
+        self.package_key_with_salt(crate::prefix_cache::PrefixTokens::empty(), render, None)
             .domain_digest()
     }
 
@@ -752,7 +819,7 @@ impl PrefixBoot {
     /// identity.
     fn package_key_with_salt(
         &self,
-        tokens: Vec<u32>,
+        tokens: crate::prefix_cache::PrefixTokens,
         render: RenderIdentity,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> PackageIdentity {
@@ -2360,6 +2427,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims(
         cached,
         page_tokens,
         capacity_pages,
+        None,
         now_ms,
         key,
         slot,
@@ -2384,6 +2452,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_and_chain(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     page_tokens: usize,
     capacity_pages: Option<u64>,
+    continuations: Option<&super::continuations::ContinuationStore>,
     now_ms: u64,
     key: PackageIdentity,
     slot: i64,
@@ -2405,6 +2474,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_and_chain(
         cached,
         page_tokens,
         capacity_pages,
+        continuations,
         now_ms,
         key,
         slot,
@@ -2430,6 +2500,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     page_tokens: usize,
     capacity_pages: Option<u64>,
+    continuations: Option<&super::continuations::ContinuationStore>,
     now_ms: u64,
     key: PackageIdentity,
     slot: i64,
@@ -2587,6 +2658,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
             // An entry outside the active window is taken before any active
             // one; within each class the deterministic LRU key orders the
             // leaves. A short list is the typed pinned-capacity refusal.
+            let blocked = eviction_anchor_slots(cached, continuations, now_ms);
             let children = index::SlotPresence::from_parents(cached);
             let mut candidates: Vec<((bool, u8, bool, u8, u64, u64, i64), i64, u64)> = cached
                 .iter()
@@ -2594,6 +2666,7 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
                     !entry.in_use
                         && !children.contains(entry.slot)
                         && !protect.contains(&entry.slot)
+                        && !blocked.contains(&entry.slot)
                 })
                 .map(|entry| {
                     (
@@ -2781,6 +2854,9 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
         parent_chain.map(|chain| (parent_span, chain)),
         prebuilt_chain,
     );
+    if let Some(parent_idx) = parent {
+        share_ancestor_token_buffers(cached, parent_idx, &key.prefix.tokens);
+    }
     cached.push_front(CachedPrefix {
         key,
         slot,
@@ -2825,13 +2901,22 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
                         cached,
                         &indices[..new_len],
                         now_ms,
+                        continuations,
                         released,
                         hook,
                     );
                     return StoreOutcome::Stored;
                 }
             }
-            enforce_branch_budget(cached, slot, effective_budget, now_ms, released, hook);
+            enforce_branch_budget(
+                cached,
+                slot,
+                effective_budget,
+                now_ms,
+                continuations,
+                released,
+                hook,
+            );
         }
     }
     StoreOutcome::Stored
@@ -3420,6 +3505,68 @@ pub(crate) fn store_key_with_salt(
     ))
 }
 
+/// Zero-copy counterpart of [`store_key_with_salt`] when the caller already
+/// holds `ids` as an `Arc<Vec<u32>>` (e.g. `Live::ids` from `PromptTokenCache`):
+/// shares the backing `Arc` directly whenever `ids.capacity() <= span * 2`.
+pub(crate) fn store_key_with_salt_shared(
+    boot: &PrefixBoot,
+    ids: &std::sync::Arc<Vec<u32>>,
+    reasoning_expected: bool,
+    render: &ember_core::RenderOptions,
+    span: usize,
+    cache_salt: Option<crate::prefix_cache::CacheSalt>,
+) -> Option<PackageIdentity> {
+    if boot.unknown_reason().is_some() || span == 0 || span > ids.len() {
+        return None;
+    }
+    let tokens =
+        crate::prefix_cache::PrefixTokens::from_arc_prefix(std::sync::Arc::clone(ids), span);
+    Some(boot.key_with_salt_tokens(
+        tokens,
+        prefix_render(reasoning_expected, render),
+        cache_salt,
+    ))
+}
+
+/// Re-point eligible non-head ancestors onto the newly committed child's
+/// `Arc<Vec<u32>>` token backing buffer so a linear conversation chain shares
+/// one contiguous token allocation instead of duplicating 640 KiB–1 MiB per
+/// checkpoint. Stops at shared heads or whenever `child_backing_cap > 2 * span`.
+fn share_ancestor_token_buffers(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    mut idx: usize,
+    child_tokens: &crate::prefix_cache::PrefixTokens,
+) {
+    let child_cap = child_tokens.backing_capacity();
+    for _ in 0..(CHECKPOINTS_PER_CONVERSATION + 2) {
+        let (is_head, span, parent_slot) = {
+            let entry = &cached[idx];
+            (entry.is_head(), entry.key.span(), entry.parent_slot())
+        };
+        if is_head || span == 0 || child_cap > span.saturating_mul(2) {
+            break;
+        }
+        let _ = cached[idx]
+            .key
+            .prefix
+            .tokens
+            .share_backing_from_verified_prefix(child_tokens);
+        let Some(next_slot) = parent_slot else {
+            break;
+        };
+        let Some(next_idx) = cached
+            .iter()
+            .position(|entry| entry.slot == next_slot && !entry.poisoned)
+        else {
+            break;
+        };
+        if next_idx == idx {
+            break;
+        }
+        idx = next_idx;
+    }
+}
+
 /// Insert one stored span, enforcing docs/88 capacity in whole KV pages.
 ///
 /// A previous entry naming the same snapshot row loses its state to this
@@ -3537,6 +3684,7 @@ pub(crate) fn insert_prefix_releasing_at_with_victims(
         cached,
         page_tokens,
         capacity_pages,
+        None,
         now_ms,
         key,
         slot,
@@ -3553,11 +3701,24 @@ pub(crate) fn insert_prefix_releasing_at_with_victims(
     )
 }
 
+// Only consult the store when a capacity or branch budget is exceeded.
+// Check by slot: checkpoint removal resolves a victim by slot, not by index.
+fn eviction_anchor_slots(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    continuations: Option<&super::continuations::ContinuationStore>,
+    now_ms: u64,
+) -> SlotSet {
+    let pins = continuations.and_then(|store| store.snapshot_pinned_anchors(now_ms));
+    let ctx = gdsf::EvictionContext::default().with_pinned_anchors(pins.as_deref());
+    extra_reclaim_blocks(cached, &ctx, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_prefix_releasing_at_with_victims_and_chain(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     page_tokens: usize,
     capacity_pages: Option<u64>,
+    continuations: Option<&super::continuations::ContinuationStore>,
     now_ms: u64,
     key: PackageIdentity,
     slot: i64,
@@ -3647,11 +3808,16 @@ pub(crate) fn insert_prefix_releasing_at_with_victims_and_chain(
             // composed page lists, so removing it returns ids a surviving child
             // still names to the pool. Its last child leaving makes it a leaf for
             // a later insert; this pass does not re-derive the set.
+            let blocked = eviction_anchor_slots(cached, continuations, now_ms);
             let children = index::SlotPresence::from_parents(cached);
             let mut candidates: Vec<((bool, u8, bool, u8, u64, u64, i64), usize)> = cached
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| !entry.in_use && !children.contains(entry.slot))
+                .filter(|(_, entry)| {
+                    !entry.in_use
+                        && !children.contains(entry.slot)
+                        && !blocked.contains(&entry.slot)
+                })
                 .map(|(index, entry)| (idle_victim_rank(entry, now_ms), index))
                 .collect();
             candidates.sort_by_key(|(rank, _)| *rank);

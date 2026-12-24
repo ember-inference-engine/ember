@@ -20,7 +20,7 @@
 //! locks), zero-`unsafe`, and bounded in memory for `128k–1M` contexts via
 //! sliding-window compaction.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 mod batch_query;
@@ -256,8 +256,20 @@ struct RootEdgeTable {
 impl RootEdgeTable {
     #[inline]
     fn clear(&mut self) {
-        self.slots.fill((0, 0));
-        self.len = 0;
+        if self.len != 0 {
+            self.slots.fill((0, 0));
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    #[inline]
+    fn shrink_to_fit(&mut self) {
+        self.slots.shrink_to_fit();
     }
 
     #[inline]
@@ -471,6 +483,11 @@ pub struct PromptSelfSuffixAutomaton {
     /// non-root states (linear slices for `cap_log2 <= 3`, open-addressed
     /// Fibonacci hash slices for `cap_log2 >= 4`). Zero per-state heap allocs.
     edge_pool: Vec<(u32, u32)>,
+    /// Released `edge_pool` spans bucketed by `cap_log2` (each span is exactly
+    /// `1 << log2` slots). Allocation pops the smallest fitting bin and
+    /// buddy-splits larger spans down, so edge growth/clones reuse holes in
+    /// O(log slots) instead of scanning unrelated free spans.
+    edge_free_bins: Vec<Vec<usize>>,
     last: usize,
     max_window_tokens: usize,
     compactions: u64,
@@ -492,6 +509,7 @@ impl PromptSelfSuffixAutomaton {
             states: vec![SamState::root()],
             root_edges: RootEdgeTable::default(),
             edge_pool: Vec::new(),
+            edge_free_bins: Vec::new(),
             last: 0,
             max_window_tokens: cap,
             compactions: 0,
@@ -512,6 +530,7 @@ impl PromptSelfSuffixAutomaton {
         self.states.push(SamState::root());
         self.root_edges.clear();
         self.edge_pool.clear();
+        self.edge_free_bins.clear();
         self.last = 0;
         self.compactions = 0;
     }
@@ -557,6 +576,60 @@ impl PromptSelfSuffixAutomaton {
         }
     }
 
+    #[inline]
+    fn free_bin_mut(&mut self, cap_log2: usize) -> &mut Vec<usize> {
+        if self.edge_free_bins.len() <= cap_log2 {
+            self.edge_free_bins.resize_with(cap_log2 + 1, Vec::new);
+        }
+        &mut self.edge_free_bins[cap_log2]
+    }
+
+    /// Allocate a zeroed, contiguous `cap`-slot slice in `edge_pool`, reusing
+    /// the smallest fitting free bin and buddy-splitting larger spans down.
+    fn alloc_edge_slice(&mut self, cap: usize) -> usize {
+        debug_assert!(cap.is_power_of_two());
+        let log2 = cap.trailing_zeros() as usize;
+        let mut source_log2 = None;
+        for (bin_log2, bin) in self.edge_free_bins.iter().enumerate().skip(log2) {
+            if !bin.is_empty() {
+                source_log2 = Some(bin_log2);
+                break;
+            }
+        }
+        if let Some(from_log2) = source_log2 {
+            let off = self.edge_free_bins[from_log2]
+                .pop()
+                .expect("free bin is non-empty after scan");
+            if from_log2 > log2 {
+                for l in (log2 + 1..=from_log2).rev() {
+                    let buddy = off + (1usize << (l - 1));
+                    self.free_bin_mut(l - 1).push(buddy);
+                }
+            }
+            // Reused spans can hold stale edges; zero the allocated slice.
+            self.edge_pool[off..off + cap].fill((0, 0));
+            return off;
+        }
+        let off = self.edge_pool.len();
+        // A fresh extension is already zero-filled by `resize`.
+        self.edge_pool.resize(off + cap, (0, 0));
+        off
+    }
+
+    #[inline]
+    fn release_edge_slice(&mut self, off: usize, cap: usize) {
+        debug_assert!(cap.is_power_of_two());
+        debug_assert!(off + cap <= self.edge_pool.len());
+        let log2 = cap.trailing_zeros() as usize;
+        debug_assert_eq!(1usize << log2, cap);
+        self.free_bin_mut(log2).push(off);
+    }
+
+    #[inline]
+    fn edge_free_is_empty(&self) -> bool {
+        self.edge_free_bins.iter().all(|bin| bin.is_empty())
+    }
+
     #[inline(always)]
     fn edge_insert_if_absent(&mut self, state: usize, token: u32, target: u32) -> Option<u32> {
         debug_assert!(target != 0);
@@ -574,9 +647,8 @@ impl PromptSelfSuffixAutomaton {
             return Some(st.edge0_dst);
         }
         if st.extra_meta == 0 {
-            let off = self.edge_pool.len();
-            self.edge_pool.push((token, target));
-            self.edge_pool.push((0, 0));
+            let off = self.alloc_edge_slice(2);
+            self.edge_pool[off] = (token, target);
             let s = &mut self.states[state];
             s.extra_off = u32::try_from(off).expect("SAM edge_pool offset overflow");
             s.extra_meta = SamState::pack_extra_meta(1, 1);
@@ -616,10 +688,9 @@ impl PromptSelfSuffixAutomaton {
                     self.edge_pool.resize(off + next_cap, (0, 0));
                     off
                 } else {
-                    let dst = self.edge_pool.len();
-                    self.edge_pool.reserve(next_cap);
-                    self.edge_pool.extend_from_within(off..off + cap);
-                    self.edge_pool.resize(dst + next_cap, (0, 0));
+                    let dst = self.alloc_edge_slice(next_cap);
+                    self.edge_pool.copy_within(off..off + cap, dst);
+                    self.release_edge_slice(off, cap);
                     dst
                 };
                 self.edge_pool[new_off + len] = (token, target);
@@ -642,8 +713,8 @@ impl PromptSelfSuffixAutomaton {
             let new_log2 = HASH_INIT_LOG2;
             let new_cap = 1usize << new_log2;
             let new_mask = new_cap - 1;
-            let new_off = self.edge_pool.len();
-            self.edge_pool.resize(new_off + new_cap, (0, 0));
+            let new_off = self.alloc_edge_slice(new_cap);
+            self.release_edge_slice(off, cap);
             let table = &mut self.edge_pool[new_off..new_off + new_cap];
             for (k, v) in existing.into_iter().chain(std::iter::once((token, target))) {
                 let mut idx = fibonacci_slot(k, new_log2);
@@ -668,8 +739,7 @@ impl PromptSelfSuffixAutomaton {
                     let new_log2 = cap_log2 + 1;
                     let new_cap = cap * 2;
                     let new_mask = new_cap - 1;
-                    let new_off = self.edge_pool.len();
-                    self.edge_pool.resize(new_off + new_cap, (0, 0));
+                    let new_off = self.alloc_edge_slice(new_cap);
                     for i in 0..cap {
                         let (ek, ev) = self.edge_pool[off + i];
                         if ev == 0 {
@@ -686,6 +756,7 @@ impl PromptSelfSuffixAutomaton {
                         nidx = (nidx + 1) & new_mask;
                     }
                     self.edge_pool[new_off + nidx] = (token, target);
+                    self.release_edge_slice(off, cap);
                     let s = &mut self.states[state];
                     s.extra_off = u32::try_from(new_off).expect("SAM edge_pool offset overflow");
                     s.extra_meta = SamState::pack_extra_meta(len + 1, new_log2);
@@ -771,8 +842,8 @@ impl PromptSelfSuffixAutomaton {
         if cloned.extra_meta != 0 {
             let cap = 1usize << cloned.extra_cap_log2();
             let src_off = cloned.extra_off as usize;
-            let dst_off = self.edge_pool.len();
-            self.edge_pool.extend_from_within(src_off..src_off + cap);
+            let dst_off = self.alloc_edge_slice(cap);
+            self.edge_pool.copy_within(src_off..src_off + cap, dst_off);
             cloned.extra_off = u32::try_from(dst_off).expect("SAM edge_pool offset overflow");
         }
         let clone_idx = self.states.len() as u32;
@@ -815,6 +886,60 @@ impl PromptSelfSuffixAutomaton {
         &self.tokens
     }
 
+    /// Live host heap bytes owned by this automaton's buffers, measured by
+    /// allocated capacity rather than indexed length so callers and caches can
+    /// bound real host RAM (including retained capacity and free edge slices).
+    pub fn heap_bytes(&self) -> usize {
+        self.tokens.capacity() * std::mem::size_of::<u32>()
+            + self.states.capacity() * std::mem::size_of::<SamState>()
+            + self.root_edges.heap_bytes()
+            + self.edge_pool.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.edge_free_bins.capacity() * std::mem::size_of::<Vec<usize>>()
+            + self
+                .edge_free_bins
+                .iter()
+                .map(|bin| bin.capacity() * std::mem::size_of::<usize>())
+                .sum::<usize>()
+    }
+
+    /// Compact `edge_pool` to only live slices and drop spare vector capacity
+    /// before an immutable prefix automaton is retained in
+    /// [`SharedPrefixSaCache`]. Rebuilds every state's `extra_off` in place.
+    /// When no slice was ever released, the arena has no holes to remove:
+    /// skip both state walks and shrink the existing buffers directly.
+    fn compact_for_cache(&mut self) {
+        if !self.edge_free_is_empty() {
+            let mut live_slots = 0usize;
+            for st in &self.states {
+                if st.extra_meta != 0 {
+                    live_slots = live_slots.saturating_add(1usize << st.extra_cap_log2());
+                }
+            }
+            let old_pool = std::mem::take(&mut self.edge_pool);
+            let mut pool = Vec::with_capacity(live_slots);
+            for st in &mut self.states {
+                if st.extra_meta != 0 {
+                    let cap = 1usize << st.extra_cap_log2();
+                    let src = st.extra_off as usize;
+                    let dst = pool.len();
+                    pool.extend_from_slice(&old_pool[src..src + cap]);
+                    st.extra_off = u32::try_from(dst).expect("SAM edge_pool offset overflow");
+                }
+            }
+            drop(old_pool);
+            self.edge_pool = pool;
+        }
+        self.edge_pool.shrink_to_fit();
+        for bin in &mut self.edge_free_bins {
+            bin.clear();
+        }
+        self.edge_free_bins.clear();
+        self.edge_free_bins.shrink_to_fit();
+        self.tokens.shrink_to_fit();
+        self.states.shrink_to_fit();
+        self.root_edges.shrink_to_fit();
+    }
+
     /// Append a slice of committed tokens in O(slice.len()) amortized time.
     pub fn extend_slice(&mut self, committed: &[u32]) {
         if committed.is_empty() {
@@ -829,11 +954,14 @@ impl PromptSelfSuffixAutomaton {
             self.states.push(SamState::root());
             self.root_edges.clear();
             self.edge_pool.clear();
+            self.edge_free_bins.clear();
             self.last = 0;
             self.compactions += 1;
             self.reserve_for(tail.len());
-            for &tok in tail {
-                self.push_unchecked(tok);
+            self.tokens.extend_from_slice(tail);
+            let base = self.tokens.len() - tail.len();
+            for (offset, &tok) in tail.iter().enumerate() {
+                self.push_existing_at((base + offset) as u32, tok);
             }
             return;
         }
@@ -841,8 +969,10 @@ impl PromptSelfSuffixAutomaton {
             self.compact_for(committed.len());
         }
         self.reserve_for(committed.len());
-        for &tok in committed {
-            self.push_unchecked(tok);
+        let base = self.tokens.len();
+        self.tokens.extend_from_slice(committed);
+        for (offset, &tok) in committed.iter().enumerate() {
+            self.push_existing_at((base + offset) as u32, tok);
         }
     }
 
@@ -855,28 +985,39 @@ impl PromptSelfSuffixAutomaton {
         self.push_unchecked(token);
     }
 
+    /// Capacity targets shared by [`Self::reserve_for`] and
+    /// [`Self::clone_with_extra_capacity`], so an incremental clone is sized
+    /// for its immediate `extend_slice` exactly as `reserve_for` would size a
+    /// growable instance and no second `realloc`/`memcpy` fires inside the
+    /// extension.
+    fn extend_capacity_targets(&self, additional: usize) -> (usize, usize, usize) {
+        let want_tokens = self
+            .tokens
+            .len()
+            .saturating_add(additional)
+            .min(self.max_window_tokens);
+        let want_states = want_tokens
+            .saturating_mul(2)
+            .saturating_add(1)
+            .min(self.max_window_tokens.saturating_mul(2).saturating_add(1));
+        (want_tokens, want_states, want_tokens)
+    }
+
     /// Clone this automaton while pre-sizing `tokens`, `states`, and `edge_pool`
     /// for `extra_tokens` additional tokens in a single allocation per buffer
     /// (avoiding a second `realloc` + `memcpy` inside the immediate `extend_slice`).
     fn clone_with_extra_capacity(&self, extra_tokens: usize) -> Self {
-        let want_tokens = self
-            .tokens
-            .len()
-            .saturating_add(extra_tokens)
-            .min(self.max_window_tokens);
+        let (want_tokens, want_states, want_pool) = self.extend_capacity_targets(extra_tokens);
         let mut tokens = Vec::with_capacity(want_tokens.max(self.tokens.len()));
         tokens.extend_from_slice(&self.tokens);
 
-        let want_states = self
-            .states
-            .len()
-            .saturating_add(extra_tokens.saturating_mul(2))
-            .min(self.max_window_tokens * 2 + 1);
         let mut states = Vec::with_capacity(want_states.max(self.states.len()));
         states.extend_from_slice(&self.states);
 
-        let want_pool = self.edge_pool.len().saturating_add(extra_tokens);
-        let mut edge_pool = Vec::with_capacity(want_pool);
+        let pool_cap = want_pool
+            .max(self.edge_pool.len().saturating_add(extra_tokens))
+            .max(self.edge_pool.len());
+        let mut edge_pool = Vec::with_capacity(pool_cap);
         edge_pool.extend_from_slice(&self.edge_pool);
 
         Self {
@@ -884,6 +1025,7 @@ impl PromptSelfSuffixAutomaton {
             states,
             root_edges: self.root_edges.clone(),
             edge_pool,
+            edge_free_bins: self.edge_free_bins.clone(),
             last: self.last,
             max_window_tokens: self.max_window_tokens,
             compactions: self.compactions,
@@ -891,15 +1033,13 @@ impl PromptSelfSuffixAutomaton {
     }
 
     fn reserve_for(&mut self, additional: usize) {
-        let want_tokens = (self.tokens.len() + additional).min(self.max_window_tokens);
+        let (want_tokens, want_states, want_pool) = self.extend_capacity_targets(additional);
         if self.tokens.capacity() < want_tokens {
             self.tokens.reserve(want_tokens - self.tokens.len());
         }
-        let want_states = (want_tokens * 2 + 1).min(self.max_window_tokens * 2 + 1);
         if self.states.capacity() < want_states {
             self.states.reserve(want_states - self.states.len());
         }
-        let want_pool = want_tokens;
         if self.edge_pool.capacity() < want_pool {
             self.edge_pool
                 .reserve(want_pool.saturating_sub(self.edge_pool.len()));
@@ -920,6 +1060,7 @@ impl PromptSelfSuffixAutomaton {
         self.states.push(SamState::root());
         self.root_edges.clear();
         self.edge_pool.clear();
+        self.edge_free_bins.clear();
         self.last = 0;
         self.compactions += 1;
         for pos in 0..keep {
@@ -1395,13 +1536,54 @@ impl PromptSelfSuffixAutomaton {
 /// immutable shared prompt-prefix automatons reused across Turn-2+ cache hits
 /// and sibling agent sessions). Sized to hold C512/C1024 active agent corpora
 /// (`82` real ladder traces / `225` Aider tasks per rank) without LRU thrashing,
-/// paired with [`DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS`] to bound host RAM cleanly.
+/// paired with [`DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS`] and
+/// [`DEFAULT_SHARED_PREFIX_SA_MAX_BYTES`] to bound host RAM cleanly; the byte
+/// budget is the binding resident cap at real SAM footprints.
 pub const DEFAULT_SHARED_PREFIX_SA_ENTRIES: usize = 512;
-/// Default total indexed-token budget across all cached [`SharedPrefixSaCache`]
-/// entries per rank (`32M` tokens ≈ `~2.4 GiB` host RAM worst-case, zero GPU VRAM),
-/// holding `120+` full `256k` shared prefixes plus `[0..32k]` shared head prefixes
-/// simultaneously without LRU thrashing.
+/// Default indexed-token count cap across all cached [`SharedPrefixSaCache`]
+/// entries per rank (`32M` tokens, zero GPU VRAM). Kept alongside the byte cap
+/// for compatibility; at the measured `~110-160 B/token` SAM footprint the
+/// companion [`DEFAULT_SHARED_PREFIX_SA_MAX_BYTES`] budget is binding and holds
+/// roughly `52-76` full `256k` shared prefixes (or hundreds of `32k` head
+/// prefixes), not `120+` full `256k` entries.
 pub const DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS: usize = 32_000_000;
+/// Default live-heap byte budget across all cached [`SharedPrefixSaCache`]
+/// entries per rank (`2 GiB`, zero GPU VRAM).
+///
+/// The measured `v0.4.0` pre-release profile showed `~20-27 GiB` of host `anon`
+/// warmup on `118k`-token sessions, including `14-20 GiB` across four ranks
+/// from `SharedPrefixSaCache` alone: `32M` tokens/rank at the real
+/// `~110-160 B/token` SAM footprint is `3.5-5.1 GiB/rank`, so a token-count cap
+/// alone let the LRU grow far past the intended `~2.4 GiB` host envelope. The
+/// cache now evicts by live heap bytes as well as tokens and entry count.
+pub const DEFAULT_SHARED_PREFIX_SA_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Per-entry bookkeeping charge against the byte budget, approximating the
+/// fixed `Arc` counters, `PromptSelfSuffixAutomaton` struct headers, 16-byte
+/// key, `SharedCacheEntry`, and intrusive LRU node links (~256 B on 64-bit,
+/// excluding `HashMap` bucket slack and retained `nodes`/`free_nodes`
+/// high-water capacity after evictions) on top of the automaton's own buffer
+/// bytes from [`PromptSelfSuffixAutomaton::heap_bytes`].
+const SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES: usize = 256;
+
+/// One cache entry pairs the immutable automaton with its intrusive LRU node
+/// and cached byte charge.
+#[derive(Debug)]
+struct SharedCacheEntry {
+    sam: Arc<PromptSelfSuffixAutomaton>,
+    node: usize,
+    bytes: usize,
+}
+
+/// One intrusive LRU list node. `prev` points at the older neighbour and
+/// `next` at the newer one, so promoting a hit or evicting the oldest entry
+/// never scans or shifts the other cached digests.
+#[derive(Debug)]
+struct SharedCacheNode {
+    key: [u8; 16],
+    prev: Option<usize>,
+    next: Option<usize>,
+}
 
 /// Bounded LRU cache of immutable `Arc<PromptSelfSuffixAutomaton>` instances
 /// built once per shared prompt prefix (e.g., Turn-1 repository context /
@@ -1417,8 +1599,13 @@ pub struct SharedPrefixSaCache {
     max_window_tokens: usize,
     max_total_tokens: usize,
     total_tokens: usize,
-    entries: HashMap<[u8; 16], Arc<PromptSelfSuffixAutomaton>>,
-    lru: VecDeque<[u8; 16]>,
+    max_total_bytes: usize,
+    total_bytes: usize,
+    entries: HashMap<[u8; 16], SharedCacheEntry>,
+    nodes: Vec<SharedCacheNode>,
+    free_nodes: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -1428,23 +1615,60 @@ impl SharedPrefixSaCache {
     /// Construct a bounded cache retaining at most `max_entries` immutable
     /// shared-prefix automatons (`0` disables caching cleanly).
     pub fn new(max_entries: usize, max_window_tokens: usize) -> Self {
-        Self::with_token_budget(max_entries, max_window_tokens, usize::MAX)
+        Self::with_budgets(
+            max_entries,
+            max_window_tokens,
+            usize::MAX,
+            DEFAULT_SHARED_PREFIX_SA_MAX_BYTES,
+        )
     }
 
     /// Construct a bounded cache enforcing both an entry cap (`max_entries`)
-    /// and a total indexed-token budget (`max_total_tokens`).
+    /// and a total indexed-token budget (`max_total_tokens`), plus the default
+    /// live-byte cap [`DEFAULT_SHARED_PREFIX_SA_MAX_BYTES`].
     pub fn with_token_budget(
         max_entries: usize,
         max_window_tokens: usize,
         max_total_tokens: usize,
     ) -> Self {
+        Self::with_budgets(
+            max_entries,
+            max_window_tokens,
+            max_total_tokens,
+            DEFAULT_SHARED_PREFIX_SA_MAX_BYTES,
+        )
+    }
+
+    /// Construct a bounded cache enforcing an entry cap and a live-heap byte
+    /// budget (`max_total_bytes`), with no separate token-count cap.
+    pub fn with_byte_budget(
+        max_entries: usize,
+        max_window_tokens: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        Self::with_budgets(max_entries, max_window_tokens, usize::MAX, max_total_bytes)
+    }
+
+    /// Construct a bounded cache enforcing entry, token and live-heap byte caps.
+    pub fn with_budgets(
+        max_entries: usize,
+        max_window_tokens: usize,
+        max_total_tokens: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        let cap = max_entries.min(512);
         Self {
             max_entries,
             max_window_tokens: max_window_tokens.max(64),
             max_total_tokens,
             total_tokens: 0,
-            entries: HashMap::with_capacity(max_entries.min(512)),
-            lru: VecDeque::with_capacity(max_entries.min(512)),
+            max_total_bytes,
+            total_bytes: 0,
+            entries: HashMap::with_capacity(cap),
+            nodes: Vec::with_capacity(cap),
+            free_nodes: Vec::new(),
+            head: None,
+            tail: None,
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -1453,40 +1677,124 @@ impl SharedPrefixSaCache {
 
     /// Look up an already-built immutable prefix automaton by digest in O(1).
     pub fn get(&mut self, digest: [u8; 16]) -> Option<Arc<PromptSelfSuffixAutomaton>> {
-        let arc = self.entries.get(&digest).map(Arc::clone)?;
+        let entry = self.entries.get(&digest)?;
+        let arc = Arc::clone(&entry.sam);
+        let node = entry.node;
         self.hits = self.hits.saturating_add(1);
-        self.touch(digest);
+        self.touch(node);
         Some(arc)
+    }
+
+    fn detach(&mut self, node: usize) {
+        let SharedCacheNode { prev, next, .. } = self.nodes[node];
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        let slot = &mut self.nodes[node];
+        slot.prev = None;
+        slot.next = None;
+    }
+
+    fn attach_tail(&mut self, node: usize) {
+        let old_tail = self.tail;
+        {
+            let slot = &mut self.nodes[node];
+            slot.prev = old_tail;
+            slot.next = None;
+        }
+        if let Some(t) = old_tail {
+            self.nodes[t].next = Some(node);
+        } else {
+            self.head = Some(node);
+        }
+        self.tail = Some(node);
+    }
+
+    fn touch(&mut self, node: usize) {
+        if self.tail == Some(node) {
+            return;
+        }
+        self.detach(node);
+        self.attach_tail(node);
+    }
+
+    fn pop_lru_node(&mut self) -> Option<usize> {
+        let oldest = self.head?;
+        self.detach(oldest);
+        Some(oldest)
+    }
+
+    fn push_lru_node(&mut self, key: [u8; 16]) -> usize {
+        let node = if let Some(node) = self.free_nodes.pop() {
+            self.nodes[node].key = key;
+            node
+        } else {
+            self.nodes.push(SharedCacheNode {
+                key,
+                prev: None,
+                next: None,
+            });
+            self.nodes.len() - 1
+        };
+        self.attach_tail(node);
+        node
     }
 
     fn insert_sam(
         &mut self,
         digest: [u8; 16],
-        sam: PromptSelfSuffixAutomaton,
+        mut sam: PromptSelfSuffixAutomaton,
     ) -> Arc<PromptSelfSuffixAutomaton> {
+        sam.compact_for_cache();
         let new_tokens = sam.len();
+        let new_bytes = sam
+            .heap_bytes()
+            .saturating_add(SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES);
         let arc = Arc::new(sam);
+        // An entry larger than the whole token or byte budget remains usable by
+        // its caller without evicting the hot set.
+        if new_tokens > self.max_total_tokens || new_bytes > self.max_total_bytes {
+            return arc;
+        }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
-                || self.total_tokens.saturating_add(new_tokens) > self.max_total_tokens)
+                || self.total_tokens.saturating_add(new_tokens) > self.max_total_tokens
+                || self.total_bytes.saturating_add(new_bytes) > self.max_total_bytes)
         {
-            if let Some(old) = self.lru.pop_front() {
-                if let Some(evicted) = self.entries.remove(&old) {
-                    self.total_tokens = self.total_tokens.saturating_sub(evicted.len());
-                    self.evictions = self.evictions.saturating_add(1);
-                }
-            } else {
+            let Some(oldest) = self.pop_lru_node() else {
                 break;
+            };
+            let old_key = self.nodes[oldest].key;
+            if let Some(evicted) = self.entries.remove(&old_key) {
+                self.total_tokens = self.total_tokens.saturating_sub(evicted.sam.len());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                self.evictions = self.evictions.saturating_add(1);
             }
+            self.free_nodes.push(oldest);
         }
-        self.entries.insert(digest, Arc::clone(&arc));
+        let node = self.push_lru_node(digest);
+        self.entries.insert(
+            digest,
+            SharedCacheEntry {
+                sam: Arc::clone(&arc),
+                node,
+                bytes: new_bytes,
+            },
+        );
         self.total_tokens = self.total_tokens.saturating_add(new_tokens);
-        self.lru.push_back(digest);
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
         arc
     }
 
     /// Return an existing immutable prefix automaton for `digest` in O(1), or
-    /// build, cache, and return one from `prefix_tokens` on first miss.
+    /// build and return one from `prefix_tokens` on first miss. Builds larger
+    /// than the token or byte budget remain usable by the caller but are not
+    /// cached.
     pub fn get_or_build(
         &mut self,
         digest: [u8; 16],
@@ -1525,31 +1833,35 @@ impl SharedPrefixSaCache {
             return None;
         }
         self.misses = self.misses.saturating_add(1);
-        let sam = if base.max_window_tokens() == self.max_window_tokens
+        let mut sam = if base.max_window_tokens() == self.max_window_tokens
             && base.len().saturating_add(delta_tokens.len()) <= self.max_window_tokens
         {
             let mut extended = base.clone_with_extra_capacity(delta_tokens.len());
             extended.extend_slice(delta_tokens);
             extended
         } else {
-            let mut full = Vec::with_capacity(base.len().saturating_add(delta_tokens.len()));
-            full.extend_from_slice(base.tokens());
-            full.extend_from_slice(delta_tokens);
-            let mut rebuilt = PromptSelfSuffixAutomaton::new(self.max_window_tokens);
-            rebuilt.extend_slice(&full);
+            // Rebuild exactly the suffix a single extend_slice(base ++ delta)
+            // would retain. Extending the untrimmed slices separately could
+            // instead invoke compact_for and discard half the base.
+            let window = self.max_window_tokens;
+            let delta = &delta_tokens[delta_tokens.len().saturating_sub(window)..];
+            let keep = base.len().min(window - delta.len());
+            let mut rebuilt = PromptSelfSuffixAutomaton::new(window);
+            rebuilt.reserve_for(keep + delta.len());
+            rebuilt.extend_slice(&base.tokens()[base.len() - keep..]);
+            rebuilt.extend_slice(delta);
             rebuilt
         };
+        // Normalize compactions to one-shot retained-window construction
+        // (`sam.len() == self.max_window_tokens` -> 1, strictly shorter -> 0),
+        // independently of the split point or any prior compaction history on
+        // `base`. On the fit branch, an external base previously compacted to
+        // e.g. 32/64 (`compactions == 1`) and then extended by 10 tokens
+        // therefore reports 0 rather than the historical 1 (`42/64 -> 0`,
+        // `64/64 -> 1`), matching fresh one-shot construction of the same
+        // retained token window.
+        sam.compactions = u64::from(sam.len() == self.max_window_tokens);
         Some(self.insert_sam(digest, sam))
-    }
-
-    fn touch(&mut self, digest: [u8; 16]) {
-        if self.lru.back().copied() == Some(digest) {
-            return;
-        }
-        if let Some(pos) = self.lru.iter().position(|&d| d == digest) {
-            self.lru.remove(pos);
-        }
-        self.lru.push_back(digest);
     }
 
     /// `(entries, hits, misses, evictions)` diagnostic counters.
@@ -1562,6 +1874,19 @@ impl SharedPrefixSaCache {
     #[inline]
     pub fn total_tokens(&self) -> usize {
         self.total_tokens
+    }
+
+    /// Total tracked byte charge across cache-owned entries
+    /// (`sam.heap_bytes() + SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES` per entry).
+    ///
+    /// This is a cache accounting charge rather than a strict process heap
+    /// ceiling: `HashMap` table slack/control bytes, allocator fragmentation,
+    /// retained `nodes`/`free_nodes` high-water capacity after evictions, and
+    /// `Arc`s still held by external callers after eviction are not counted
+    /// here.
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -2908,6 +3233,96 @@ mod tests {
     }
 
     #[test]
+    fn incremental_clone_capacities_cover_shared_extension_without_realloc() {
+        let mut base_seq = Vec::new();
+        for i in 0..2_048u32 {
+            base_seq.push(100 + (i % 127));
+        }
+        base_seq.extend_from_slice(&[7, 8, 9, 7, 8, 9, 10]);
+        let mut delta_seq = Vec::new();
+        for i in 0..512u32 {
+            delta_seq.push(1_000 + (i % 61));
+        }
+        let base = PromptSelfSuffixAutomaton::from_prompt(&base_seq, 8_192);
+        let mut extended = base.clone_with_extra_capacity(delta_seq.len());
+        let tokens_cap = extended.tokens.capacity();
+        let states_cap = extended.states.capacity();
+        let pool_cap = extended.edge_pool.capacity();
+        let (want_tokens, want_states, want_pool) = base.extend_capacity_targets(delta_seq.len());
+        assert!(tokens_cap >= want_tokens);
+        assert!(states_cap >= want_states);
+        assert!(pool_cap >= want_pool);
+
+        // The immediate extend_slice() call must find every buffer already
+        // sized for its reserve_for(delta.len()) target; before the shared
+        // target helper this reallocated tokens/states/edge_pool in sequence.
+        extended.reserve_for(delta_seq.len());
+        assert_eq!(extended.tokens.capacity(), tokens_cap);
+        assert_eq!(extended.states.capacity(), states_cap);
+        assert_eq!(extended.edge_pool.capacity(), pool_cap);
+
+        extended.extend_slice(&delta_seq);
+        let mut full_seq = base_seq.clone();
+        full_seq.extend_from_slice(&delta_seq);
+        let full = PromptSelfSuffixAutomaton::from_prompt(&full_seq, 8_192);
+        assert_eq!(extended.tokens(), full.tokens());
+        assert_eq!(extended.state_count(), full.state_count());
+        assert_eq!(extended.edge_pool.len(), full.edge_pool.len());
+        assert_eq!(extended.edge_pool, full.edge_pool);
+        let query = [100u32, 101, 102, 103, 104];
+        let a = extended.draft_tail_after_dspark_inline(&query, 8, 3, |_, _| true);
+        let b = full.draft_tail_after_dspark_inline(&query, 8, 3, |_, _| true);
+        assert_eq!(a.as_slice(), b.as_slice());
+        assert_eq!(a.match_len, b.match_len);
+    }
+
+    #[test]
+    fn shared_prefix_clone_with_extra_capacity_preallocates_full_window() {
+        let seq: Vec<u32> = (0..4_096)
+            .map(|i| {
+                if i % 64 < 12 {
+                    100 + (i % 64) as u32
+                } else {
+                    1_000 + (i as u32 % 4_096)
+                }
+            })
+            .collect();
+        let split = 3_072usize;
+        let extra = seq.len() - split;
+        let mut cache = SharedPrefixSaCache::new(8, 16_384);
+        let base = cache
+            .get_or_build([9u8; 16], &seq[..split])
+            .expect("base prefix");
+        let mut extended = base.clone_with_extra_capacity(extra);
+        assert!(extended.tokens.capacity() >= split + extra);
+        assert!(
+            extended.states.capacity() > (split + extra).saturating_mul(2),
+            "states must be pre-sized for the appended suffix"
+        );
+        assert!(
+            extended.edge_pool.capacity() >= split + extra,
+            "edge_pool must be pre-sized to reserve_for's total token window"
+        );
+        extended.extend_slice(&seq[split..]);
+        let mut rebuilt = PromptSelfSuffixAutomaton::new(base.max_window_tokens());
+        rebuilt.extend_slice(&seq);
+        assert_eq!(extended.tokens(), rebuilt.tokens());
+        assert_eq!(extended.state_count(), rebuilt.state_count());
+        assert_eq!(extended.last, rebuilt.last);
+        let query = [100u32, 101, 102, 103, 104];
+        let a = extended.draft_tail_after_dspark_inline(&query, 8, 3, |_, _| true);
+        let b = rebuilt.draft_tail_after_dspark_inline(&query, 8, 3, |_, _| true);
+        assert_eq!(a.as_slice(), b.as_slice());
+        assert_eq!(a.match_len, b.match_len);
+        // `base` entered the cache compacted (`edge_free_bins` cleared), so
+        // compare canonical arenas after compacting both endpoints.
+        extended.compact_for_cache();
+        rebuilt.compact_for_cache();
+        assert_eq!(extended.edge_pool.len(), rebuilt.edge_pool.len());
+        assert_eq!(extended.edge_pool, rebuilt.edge_pool);
+    }
+
+    #[test]
     fn shared_prefix_sa_cache_turn2_dual_source_lookup_and_lru() {
         let mut cache = SharedPrefixSaCache::new(2, 4096);
         let d1 = [0x11u8; 16];
@@ -2959,6 +3374,119 @@ mod tests {
         assert_eq!(len, 2);
         assert_eq!(evictions, 1);
         assert!(cache.get(d1).is_none());
+    }
+
+    #[test]
+    fn shared_prefix_oversized_build_and_extension_preserve_hot_entries() {
+        let mut cache = SharedPrefixSaCache::with_token_budget(2, 64, 3);
+        let base = cache.get_or_build([1; 16], &[1, 2]).unwrap();
+        let exact = cache.get_or_build([2; 16], &[3]).unwrap();
+        let built = cache.get_or_build([3; 16], &[1, 2, 3, 4]).unwrap();
+        let extended = cache.get_or_extend_from([4; 16], &base, &[3, 4]).unwrap();
+        assert_eq!(built.tokens(), &[1, 2, 3, 4]);
+        assert_eq!(extended.tokens(), built.tokens());
+        assert_eq!(cache.total_tokens(), 3);
+        assert_eq!(cache.stats(), (2, 0, 4, 0));
+        assert!(Arc::ptr_eq(&cache.get([2; 16]).unwrap(), &exact));
+        assert!(Arc::ptr_eq(&cache.get([1; 16]).unwrap(), &base));
+
+        let mut zero = SharedPrefixSaCache::with_token_budget(2, 64, 0);
+        assert_eq!(zero.get_or_build([1; 16], &[7]).unwrap().tokens(), &[7]);
+        assert_eq!(zero.stats(), (0, 0, 1, 0));
+        assert_eq!(zero.total_tokens(), 0);
+        assert_eq!(zero.total_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_prefix_window_rebuild_matches_one_shot_after_lru_eviction() {
+        let tokens: Vec<u32> = (0..256).map(|i| (i * 7) % 23).collect();
+        for (base_window, split, end) in [
+            (64, 48, 63),
+            (64, 48, 64),
+            (64, 60, 68),
+            (128, 48, 63),
+            (128, 48, 64),
+            (128, 96, 96),
+            (128, 96, 160),
+            (128, 96, 256),
+        ] {
+            let base = PromptSelfSuffixAutomaton::from_prompt(&tokens[..split], base_window);
+            let mut cache = SharedPrefixSaCache::with_token_budget(4, 64, 72);
+            let first = cache.get_or_build([1; 16], &tokens[..20]).unwrap();
+            cache.get_or_build([2; 16], &tokens[20..40]).unwrap();
+            let rebuilt = cache
+                .get_or_extend_from([3; 16], &base, &tokens[split..end])
+                .unwrap();
+            let mut expected = PromptSelfSuffixAutomaton::from_prompt(&tokens[..end], 64);
+            assert_eq!(rebuilt.tokens(), expected.tokens());
+            assert_eq!(rebuilt.compactions(), expected.compactions());
+            assert_eq!(rebuilt.state_count(), expected.state_count());
+            assert_eq!(rebuilt.last, expected.last);
+            let probe = &expected.tokens()[..expected.len().min(6)];
+            let got_q = rebuilt.query_inline_with_grammar(probe, 8, 3, |_, _| true);
+            let want_q = expected.query_inline_with_grammar(probe, 8, 3, |_, _| true);
+            assert_eq!(got_q.as_slice(), want_q.as_slice());
+            assert_eq!(got_q.match_len, want_q.match_len);
+            // `rebuilt` was compacted upon cache insertion; compact `expected`
+            // before comparing canonical `edge_pool` bytes directly.
+            expected.compact_for_cache();
+            assert_eq!(rebuilt.edge_pool, expected.edge_pool);
+            assert_eq!(cache.stats(), (1, 0, 3, 2));
+            assert_eq!(cache.total_tokens(), expected.len());
+            assert_eq!(
+                cache.total_bytes(),
+                rebuilt.heap_bytes() + SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES
+            );
+            assert_eq!(first.tokens(), &tokens[..20]);
+            assert!(Arc::ptr_eq(&cache.get([3; 16]).unwrap(), &rebuilt));
+        }
+    }
+
+    #[test]
+    fn shared_prefix_sa_cache_lru_promotes_any_hit_without_order_drift() {
+        let mut cache = SharedPrefixSaCache::with_token_budget(4, 4096, 10_000);
+        for (i, token) in [1000u32, 1001, 1002, 1003].into_iter().enumerate() {
+            let digest = [i as u8 + 1; 16];
+            let prefix = vec![token; 10];
+            assert!(cache.get_or_build(digest, &prefix).is_some());
+        }
+        assert_eq!(cache.stats(), (4, 0, 4, 0));
+        assert_eq!(cache.total_tokens(), 40);
+
+        // Initial LRU->MRU order is 1, 2, 3, 4. Promote 2 and 1, then 4:
+        // hits must move any node to MRU without disturbing the others.
+        assert!(cache.get([2u8; 16]).is_some());
+        assert!(cache.get([1u8; 16]).is_some());
+        assert!(cache.get([4u8; 16]).is_some());
+        // Order 3, 2, 1, 4 -> inserting 5 evicts 3 only.
+        let p5 = vec![2000u32; 10];
+        assert!(cache.get_or_build([5u8; 16], &p5).is_some());
+        assert_eq!(cache.stats(), (4, 3, 5, 1));
+        assert_eq!(cache.total_tokens(), 40);
+        assert!(cache.get([3u8; 16]).is_none());
+        // Order after insert is 2, 1, 4, 5. Promote 2 and 4 -> 1, 5, 2, 4.
+        assert!(cache.get([2u8; 16]).is_some());
+        assert!(cache.get([4u8; 16]).is_some());
+        let p6 = vec![3000u32; 10];
+        assert!(cache.get_or_build([6u8; 16], &p6).is_some());
+        assert_eq!(cache.stats(), (4, 5, 6, 2));
+        assert_eq!(cache.total_tokens(), 40);
+        assert!(cache.get([1u8; 16]).is_none());
+
+        // Survivors keep their original token payloads and the two evictions
+        // reused node slots instead of growing the intrusive list.
+        for (digest, token) in [
+            ([2u8; 16], 1001u32),
+            ([4u8; 16], 1003),
+            ([5u8; 16], 2000),
+            ([6u8; 16], 3000),
+        ] {
+            let sam = cache.get(digest).expect("surviving prefix");
+            assert!(sam.tokens().iter().all(|&t| t == token));
+        }
+        assert_eq!(cache.stats(), (4, 9, 6, 2));
+        assert_eq!(cache.nodes.len(), 4);
+        assert!(cache.free_nodes.is_empty());
     }
 
     #[test]
@@ -3558,6 +4086,149 @@ mod tests {
         assert!(cache.get([1u8; 16]).is_some());
         assert!(cache.get([2u8; 16]).is_none());
         assert!(cache.get([3u8; 16]).is_some());
+    }
+
+    #[test]
+    fn shared_prefix_sa_cache_enforces_live_byte_budget_and_lru_eviction() {
+        let p1: Vec<u32> = (0..600u32).map(|i| 10_000 + i).collect();
+        let p2: Vec<u32> = (0..600u32).map(|i| 20_000 + i).collect();
+        let p3: Vec<u32> = (0..600u32).map(|i| 30_000 + i).collect();
+        let charged = |tokens: &[u32]| {
+            let mut sam = PromptSelfSuffixAutomaton::from_prompt(tokens, 2048);
+            sam.compact_for_cache();
+            sam.heap_bytes() + SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES
+        };
+        let c1 = charged(&p1);
+        let c2 = charged(&p2);
+        let c3 = charged(&p3);
+        assert!(
+            c1 > p1.len() * 4,
+            "states and edge_pool must dominate raw token bytes"
+        );
+        let budget = c1.saturating_add(c2.max(c3));
+        let mut cache = SharedPrefixSaCache::with_byte_budget(16, 2048, budget);
+        assert!(cache.get_or_build([1u8; 16], &p1).is_some());
+        assert!(cache.get_or_build([2u8; 16], &p2).is_some());
+        assert_eq!(cache.total_bytes(), c1 + c2);
+        assert!(cache.total_bytes() <= budget);
+        assert_eq!(cache.stats(), (2, 0, 2, 0));
+
+        // Touch p1 so p2 becomes LRU. Inserting p3 exceeds the live-heap byte
+        // budget and must evict p2 while reusing its intrusive LRU node slot.
+        assert!(cache.get([1u8; 16]).is_some());
+        assert!(cache.get_or_build([3u8; 16], &p3).is_some());
+        assert_eq!(cache.total_bytes(), c1 + c3);
+        assert!(cache.total_bytes() <= budget);
+        assert_eq!(cache.stats(), (2, 1, 3, 1));
+        assert_eq!(cache.nodes.len(), 2);
+        assert!(cache.free_nodes.is_empty());
+        assert!(cache.get([1u8; 16]).is_some());
+        assert!(cache.get([2u8; 16]).is_none());
+        assert!(cache.get([3u8; 16]).is_some());
+    }
+
+    #[test]
+    fn shared_prefix_sa_cache_does_not_cache_entry_larger_than_byte_budget() {
+        let tokens: Vec<u32> = (0..600u32).map(|i| 40_000 + i).collect();
+        let mut big = PromptSelfSuffixAutomaton::from_prompt(&tokens, 2048);
+        big.compact_for_cache();
+        let entry_bytes = big.heap_bytes() + SHARED_PREFIX_SA_ENTRY_OVERHEAD_BYTES;
+        let mut cache = SharedPrefixSaCache::with_byte_budget(4, 2048, entry_bytes - 1);
+        let built = cache
+            .get_or_build([7u8; 16], &tokens)
+            .expect("oversized prefix is still returned to the caller");
+        assert_eq!(built.tokens(), tokens.as_slice());
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.stats(), (0, 0, 1, 0));
+        assert!(cache.nodes.is_empty());
+        assert!(cache.get([7u8; 16]).is_none());
+    }
+
+    #[test]
+    fn shared_prefix_sa_cache_does_not_evict_for_entry_larger_than_token_budget() {
+        let mut cache = SharedPrefixSaCache::with_budgets(4, 64, 3, usize::MAX);
+        let p2 = vec![10u32, 11];
+        let p4 = vec![1u32, 2, 3, 4];
+        assert!(cache.get_or_build([1u8; 16], &p2).is_some());
+        assert_eq!(cache.total_tokens(), 2);
+
+        let built = cache
+            .get_or_build([2u8; 16], &p4)
+            .expect("oversized token entry is still returned to the caller");
+        assert_eq!(built.tokens(), p4.as_slice());
+        assert_eq!(cache.total_tokens(), 2);
+        assert_eq!(cache.stats(), (1, 0, 2, 0));
+        assert_eq!(cache.nodes.len(), 1);
+        assert!(cache.get([1u8; 16]).is_some());
+        assert!(cache.get([2u8; 16]).is_none());
+    }
+
+    #[test]
+    fn edge_pool_reuses_released_growth_slices_and_compacts_for_cache() {
+        let mut tokens = vec![1u32, 2];
+        for i in 0..64u32 {
+            tokens.push(1);
+            tokens.push(5_000 + i);
+        }
+        let mut sam = PromptSelfSuffixAutomaton::from_prompt(&tokens, 4096);
+        assert!(
+            !sam.edge_free_is_empty(),
+            "upgrading hub slices must release reusable spans"
+        );
+        let before_query = sam
+            .query_inline_with_grammar(&[1u32, 5_000, 1], 5, 3, |_, _| true)
+            .as_slice()
+            .to_vec();
+        assert_eq!(before_query, vec![5_001, 1, 5_002, 1, 5_003]);
+        let before_bytes = sam.heap_bytes();
+        sam.compact_for_cache();
+        assert!(sam.edge_free_is_empty());
+        assert!(sam.heap_bytes() <= before_bytes);
+        let after_query = sam
+            .query_inline_with_grammar(&[1u32, 5_000, 1], 5, 3, |_, _| true)
+            .as_slice()
+            .to_vec();
+        assert_eq!(after_query, before_query);
+
+        // Reusing a released slice must not grow edge_pool and must return
+        // zeroed slots rather than stale edges from the released owner.
+        let mut reuse = PromptSelfSuffixAutomaton::new(128);
+        let a = reuse.alloc_edge_slice(8);
+        reuse.edge_pool[a] = (99, 42);
+        let b = reuse.alloc_edge_slice(8);
+        assert_eq!(reuse.edge_pool.len(), 16);
+        reuse.release_edge_slice(a, 8);
+        let c = reuse.alloc_edge_slice(8);
+        assert_eq!(c, a);
+        assert_eq!(reuse.edge_pool.len(), 16);
+        assert!(reuse.edge_pool[c..c + 8].iter().all(|&e| e == (0, 0)));
+
+        reuse.release_edge_slice(b, 8);
+        let split = reuse.alloc_edge_slice(4);
+        assert_eq!(split, b);
+        assert_eq!(reuse.edge_pool.len(), 16);
+        assert_eq!(reuse.edge_free_bins[2], vec![b + 4]);
+
+        // Smaller free bins are consumed first; a larger bin is split down.
+        reuse.release_edge_slice(c, 8);
+        let d = reuse.alloc_edge_slice(4);
+        assert_eq!(d, b + 4);
+        let e = reuse.alloc_edge_slice(4);
+        assert_eq!(e, a);
+        assert_eq!(reuse.edge_pool.len(), 16);
+        assert_eq!(reuse.edge_free_bins[2], vec![a + 4]);
+
+        // Initial two-slot state slices use the same bins.
+        let mut tiny = PromptSelfSuffixAutomaton::new(128);
+        let x = tiny.alloc_edge_slice(2);
+        let y = tiny.alloc_edge_slice(2);
+        assert_eq!(tiny.edge_pool.len(), 4);
+        tiny.release_edge_slice(x, 2);
+        let z = tiny.alloc_edge_slice(2);
+        assert_eq!(z, x);
+        assert_eq!(tiny.edge_pool.len(), 4);
+        assert!(tiny.edge_pool[z..z + 2].iter().all(|&e| e == (0, 0)));
+        assert_ne!(y, z);
     }
 
     #[test]

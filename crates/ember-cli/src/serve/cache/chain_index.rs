@@ -24,7 +24,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::prefix_cache::{PackageIdentity, StateArm};
+use crate::prefix_cache::{CacheSalt, PackageIdentity, StateArm};
 use crate::session_cache::BlockChain;
 
 use super::index::SlotMap;
@@ -182,8 +182,63 @@ pub(crate) struct CachedRing {
     ring_id: u64,
     epoch: u64,
     structural_epoch: u64,
+    /// Epoch of only the fields that affect the digest cache and parked
+    /// checkpoint publication (entry identity/pages, poison/reuse eligibility,
+    /// and eligible-entry order). Metadata-only helpers that touch clocks,
+    /// readers, writers, leases, or arbitrary link fields keep this unchanged
+    /// so the O(N) digest refresh can stay skipped.
+    digest_epoch: u64,
+    /// Untiered, unpinned reclaim counts depend on topology, readers and lease lengths.
+    reclaim_epoch: u64,
     promote_seq: u64,
     recent_promotes: [u32; Self::RECENT_PROMOTE_LOG_CAP],
+}
+
+/// Cheap snapshot of the [`CachedPrefix`] fields whose change invalidates
+/// `DualModeDigestCache::cached_entries` and the parked-checkpoint snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DigestRelevantFields {
+    slot: i64,
+    seq: u64,
+    tokens_len: usize,
+    tokens_ptr: usize,
+    first_token: u32,
+    last_token: u32,
+    page_base: i64,
+    stored_pages: usize,
+    pages_len: usize,
+    first_page: i32,
+    last_page: i32,
+    cache_salt: Option<CacheSalt>,
+    arm: StateArm,
+    poisoned: bool,
+    row_reuse_inflight: bool,
+    images_len: usize,
+}
+
+impl DigestRelevantFields {
+    #[inline]
+    fn of(entry: &CachedPrefix) -> Self {
+        let tokens = &entry.key.prefix.tokens;
+        Self {
+            slot: entry.slot,
+            seq: entry.seq,
+            tokens_len: tokens.len(),
+            tokens_ptr: tokens.as_ptr() as usize,
+            first_token: tokens.first().copied().unwrap_or(0),
+            last_token: tokens.last().copied().unwrap_or(0),
+            page_base: entry.page_base,
+            stored_pages: entry.stored_pages,
+            pages_len: entry.pages.len(),
+            first_page: entry.pages.first().copied().unwrap_or(0),
+            last_page: entry.pages.last().copied().unwrap_or(0),
+            cache_salt: entry.key.cache_salt(),
+            arm: entry.arm,
+            poisoned: entry.poisoned,
+            row_reuse_inflight: entry.row_reuse_inflight,
+            images_len: entry.key.prefix.images.len(),
+        }
+    }
 }
 
 impl Default for CachedRing {
@@ -203,6 +258,8 @@ impl CachedRing {
             ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             structural_epoch: 0,
+            digest_epoch: 0,
+            reclaim_epoch: 0,
             promote_seq: 0,
             recent_promotes: [0; Self::RECENT_PROMOTE_LOG_CAP],
         }
@@ -221,6 +278,46 @@ impl CachedRing {
     #[inline]
     pub(crate) fn structural_epoch(&self) -> u64 {
         self.structural_epoch
+    }
+
+    #[inline]
+    pub(crate) fn digest_epoch(&self) -> u64 {
+        self.digest_epoch
+    }
+
+    /// Explicitly advance `digest_epoch` after an in-place interior page-ID
+    /// swap (`0 < idx < pages.len() - 1`) that leaves sampled endpoints
+    /// unchanged.
+    #[inline]
+    pub(crate) fn bump_digest_epoch(&mut self) {
+        self.digest_epoch = self.digest_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn reclaim_epoch(&self) -> u64 {
+        self.reclaim_epoch
+    }
+
+    #[inline]
+    fn track_reclaim<R>(
+        epoch: &mut u64,
+        entry: &mut CachedPrefix,
+        mutate: impl FnOnce(&mut CachedPrefix) -> R,
+    ) -> R {
+        let signature = |e: &CachedPrefix| {
+            (
+                e.slot,
+                e.in_use,
+                e.parent_slot(),
+                e.lease.as_ref().map_or(0, ember_core::PageLease::len),
+            )
+        };
+        let before = signature(entry);
+        let result = mutate(entry);
+        if signature(entry) != before {
+            *epoch = epoch.wrapping_add(1);
+        }
+        result
     }
 
     #[inline]
@@ -262,18 +359,23 @@ impl CachedRing {
         let was_synced = index_state.is_ring_synced(self);
         let result = if index == 0 {
             let entry = self.deque.front_mut().expect("selected entry");
+            let digest_before = DigestRelevantFields::of(entry);
             #[cfg(debug_assertions)]
             let before = Self::overflow_indexed_fields(entry);
-            let r = mutate(entry);
+            let r = Self::track_reclaim(&mut self.reclaim_epoch, entry, mutate);
             #[cfg(debug_assertions)]
             debug_assert_eq!(
                 Self::overflow_indexed_fields(entry),
                 before,
                 "promote_hit_to_front closure must not mutate slot, parent, reply, or head state"
             );
+            if DigestRelevantFields::of(entry) != digest_before {
+                self.digest_epoch = self.digest_epoch.wrapping_add(1);
+            }
             r
         } else {
             let mut entry = self.deque.remove(index).expect("selected entry");
+            let digest_before = DigestRelevantFields::of(&entry);
             #[cfg(debug_assertions)]
             let before = Self::overflow_indexed_fields(&entry);
             let r = mutate(&mut entry);
@@ -283,11 +385,19 @@ impl CachedRing {
                 before,
                 "promote_hit_to_front closure must not mutate slot, parent, reply, or head state"
             );
+            if DigestRelevantFields::of(&entry) != digest_before {
+                self.digest_epoch = self.digest_epoch.wrapping_add(1);
+            }
             self.deque.push_front(entry);
             r
         };
         self.epoch = self.epoch.wrapping_add(1);
         if index > 0 {
+            // Moving an eligible entry to the front changes the digest cache's
+            // parallel entry order even when the closure touched only clocks.
+            self.digest_epoch = self.digest_epoch.wrapping_add(1);
+            // Reordering can change the first parent chosen for a duplicate slot.
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
             if let Ok(idx_u32) = u32::try_from(index) {
                 let slot = (self.promote_seq as usize) & (Self::RECENT_PROMOTE_LOG_CAP - 1);
                 self.recent_promotes[slot] = idx_u32;
@@ -327,15 +437,19 @@ impl CachedRing {
     ) -> Option<R> {
         let was_synced = index_state.is_ring_synced(self);
         let entry = self.deque.get_mut(index)?;
+        let digest_before = DigestRelevantFields::of(entry);
         #[cfg(debug_assertions)]
         let before = Self::overflow_indexed_fields(entry);
-        let out = mutate(entry);
+        let out = Self::track_reclaim(&mut self.reclaim_epoch, entry, mutate);
         #[cfg(debug_assertions)]
         debug_assert_eq!(
             Self::overflow_indexed_fields(entry),
             before,
             "mutate_metadata_at_ret closure must not mutate slot, parent, reply, or head state"
         );
+        if DigestRelevantFields::of(entry) != digest_before {
+            self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        }
         self.epoch = self.epoch.wrapping_add(1);
         if was_synced {
             index_state.sync_epoch_only(self);
@@ -372,29 +486,37 @@ impl CachedRing {
             if entry.slot != slot {
                 return None;
             }
+            let digest_before = DigestRelevantFields::of(entry);
             #[cfg(debug_assertions)]
             let before = Self::overflow_indexed_fields(entry);
-            let out = mutate(entry);
+            let out = Self::track_reclaim(&mut self.reclaim_epoch, entry, mutate);
             #[cfg(debug_assertions)]
             debug_assert_eq!(
                 Self::overflow_indexed_fields(entry),
                 before,
                 "mutate_metadata_by_slot_ret closure must not mutate slot, parent, reply, head, or poisoned state"
             );
+            if DigestRelevantFields::of(entry) != digest_before {
+                self.digest_epoch = self.digest_epoch.wrapping_add(1);
+            }
             self.epoch = self.epoch.wrapping_add(1);
             index_state.sync_epoch_only(self);
             return Some(out);
         }
         let entry = self.deque.iter_mut().find(|entry| entry.slot == slot)?;
+        let digest_before = DigestRelevantFields::of(entry);
         #[cfg(debug_assertions)]
         let before = Self::overflow_indexed_fields(entry);
-        let out = mutate(entry);
+        let out = Self::track_reclaim(&mut self.reclaim_epoch, entry, mutate);
         #[cfg(debug_assertions)]
         debug_assert_eq!(
             Self::overflow_indexed_fields(entry),
             before,
             "mutate_metadata_by_slot_ret closure must not mutate slot, parent, reply, head, or poisoned state"
         );
+        if DigestRelevantFields::of(entry) != digest_before {
+            self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        }
         self.epoch = self.epoch.wrapping_add(1);
         Some(out)
     }
@@ -414,15 +536,19 @@ impl CachedRing {
             if let Some(idx) = index_state.slot_deque_index(slot) {
                 if let Some(entry) = self.deque.get_mut(idx) {
                     if entry.slot == slot {
+                        let digest_before = DigestRelevantFields::of(entry);
                         #[cfg(debug_assertions)]
                         let before = Self::overflow_indexed_fields(entry);
-                        mutate(entry);
+                        Self::track_reclaim(&mut self.reclaim_epoch, entry, mutate);
                         #[cfg(debug_assertions)]
                         debug_assert_eq!(
                             Self::overflow_indexed_fields(entry),
                             before,
                             "mutate_metadata_for_slot_matches closure must not mutate slot, parent, reply, head, or poisoned state"
                         );
+                        if DigestRelevantFields::of(entry) != digest_before {
+                            self.digest_epoch = self.digest_epoch.wrapping_add(1);
+                        }
                         self.epoch = self.epoch.wrapping_add(1);
                         index_state.sync_epoch_only(self);
                     }
@@ -431,23 +557,29 @@ impl CachedRing {
             return;
         }
         let mut touched = false;
+        let mut digest_changed = false;
         for entry in &mut self.deque {
             if entry.slot != slot {
                 continue;
             }
+            let digest_before = DigestRelevantFields::of(entry);
             #[cfg(debug_assertions)]
             let before = Self::overflow_indexed_fields(entry);
-            mutate(entry);
+            Self::track_reclaim(&mut self.reclaim_epoch, entry, &mut mutate);
             #[cfg(debug_assertions)]
             debug_assert_eq!(
                 Self::overflow_indexed_fields(entry),
                 before,
                 "mutate_metadata_for_slot_matches closure must not mutate slot, parent, reply, head, or poisoned state"
             );
+            digest_changed |= DigestRelevantFields::of(entry) != digest_before;
             touched = true;
         }
         if touched {
             self.epoch = self.epoch.wrapping_add(1);
+            if digest_changed {
+                self.digest_epoch = self.digest_epoch.wrapping_add(1);
+            }
         }
     }
 
@@ -474,7 +606,11 @@ impl CachedRing {
         if entry.slot != prefix_slot || entry.poisoned {
             return None;
         }
+        let was_in_use = entry.in_use;
         entry.release_reader();
+        if entry.in_use != was_in_use {
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
         self.epoch = self.epoch.wrapping_add(1);
         index_state.sync_epoch_only(self);
         Some(0)
@@ -503,6 +639,8 @@ impl CachedRing {
         entry.slot = new_slot;
         self.epoch = self.epoch.wrapping_add(1);
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
         if was_synced {
             index_state.on_rekey_slot(self, index, old_slot, new_slot);
         }
@@ -550,6 +688,8 @@ impl CachedRing {
         }
         self.epoch = self.epoch.wrapping_add(1);
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
         if was_synced {
             if rekey_count == 1 {
                 if let Some(idx) = rekeyed_idx {
@@ -578,6 +718,8 @@ impl DerefMut for CachedRing {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.epoch = self.epoch.wrapping_add(1);
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
         &mut self.deque
     }
 }
@@ -590,6 +732,8 @@ impl FromIterator<CachedPrefix> for CachedRing {
             ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             structural_epoch: 0,
+            digest_epoch: 0,
+            reclaim_epoch: 0,
             promote_seq: 0,
             recent_promotes: [0; Self::RECENT_PROMOTE_LOG_CAP],
         }
@@ -604,6 +748,8 @@ impl From<VecDeque<CachedPrefix>> for CachedRing {
             ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             epoch: 0,
             structural_epoch: 0,
+            digest_epoch: 0,
+            reclaim_epoch: 0,
             promote_seq: 0,
             recent_promotes: [0; Self::RECENT_PROMOTE_LOG_CAP],
         }
@@ -638,6 +784,8 @@ impl<'a> IntoIterator for &'a mut CachedRing {
     fn into_iter(self) -> Self::IntoIter {
         self.epoch = self.epoch.wrapping_add(1);
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.digest_epoch = self.digest_epoch.wrapping_add(1);
+        self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
         self.deque.iter_mut()
     }
 }
@@ -3073,6 +3221,141 @@ mod tests {
         ring[pos5].poisoned = true;
         idx.ensure_synced(&ring, page);
         assert_eq!(ring.try_release_unpoisoned_reader(17, &mut idx), None);
+    }
+
+    #[test]
+    fn digest_epoch_tracks_pages_order_and_eligibility_but_not_clock_metadata() {
+        let page = 64usize;
+        let boot = test_boot(0x37, page as u32);
+        let pool = PagePool::new(512);
+        let mut ring = CachedRing::new();
+        for slot in 1..=4i64 {
+            let start = (slot as u32) * 100;
+            ring.push_back(make_entry_with_pool(
+                &boot,
+                Some(&pool),
+                (start..start + 64).collect(),
+                slot,
+                slot as u64,
+                slot as u64,
+                StateArm::Speculative,
+                true,
+                true,
+            ));
+        }
+        let mut idx = ResidentChainIndex::new();
+        idx.ensure_synced(&ring, page);
+
+        // Clocks, reader pins, writer stamps, and snapshot aliases are ignored
+        // by the digest cache, so metadata-only helpers keep `digest_epoch`.
+        let digest0 = ring.digest_epoch();
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.claim_reader();
+            entry.last_used = entry.last_used.saturating_add(9);
+            entry.last_active_ms = 42;
+            entry.snapshot_pages = 4..6;
+        });
+        assert_eq!(ring.digest_epoch(), digest0);
+        ring.mutate_metadata_by_slot(2, &mut idx, |entry| {
+            entry.release_reader();
+        });
+        assert_eq!(ring.digest_epoch(), digest0);
+
+        // Eligibility changes must invalidate the digest cache.
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.row_reuse_inflight = true;
+        });
+        let digest1 = digest0.wrapping_add(1);
+        assert_eq!(ring.digest_epoch(), digest1);
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.row_reuse_inflight = false;
+        });
+        assert_eq!(ring.digest_epoch(), digest1.wrapping_add(1));
+
+        // In-place VMM page-ID swaps must invalidate the digest cache even
+        // though they do not bump `structural_epoch`.
+        let digest2 = ring.digest_epoch();
+        let structural_before_swap = ring.structural_epoch();
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.page_base = entry.page_base.saturating_add(1);
+            if let Some(first) = entry.pages.first_mut() {
+                *first += 1;
+            }
+        });
+        assert_eq!(ring.structural_epoch(), structural_before_swap);
+        assert_eq!(ring.digest_epoch(), digest2.wrapping_add(1));
+
+        // Reordering an eligible entry changes the digest cache's parallel
+        // order: promotion to front must bump `digest_epoch` even when the
+        // closure touches only a clock.
+        let digest3 = ring.digest_epoch();
+        ring.promote_hit_to_front(2, &mut idx, |entry| {
+            entry.last_used = entry.last_used.saturating_add(1);
+        });
+        assert_eq!(ring.digest_epoch(), digest3.wrapping_add(1));
+        let digest4 = ring.digest_epoch();
+        ring.promote_hit_to_front(0, &mut idx, |entry| {
+            entry.last_used = entry.last_used.saturating_add(1);
+        });
+        assert_eq!(ring.digest_epoch(), digest4);
+
+        // Structural mutation through `DerefMut` also advances `digest_epoch`.
+        let digest5 = ring.digest_epoch();
+        ring.pop_back();
+        assert_eq!(ring.digest_epoch(), digest5.wrapping_add(1));
+
+        // StateArm changes and explicit interior page-swap bumps must also advance `digest_epoch`.
+        let digest6 = ring.digest_epoch();
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.arm = StateArm::Dense;
+        });
+        assert_eq!(ring.digest_epoch(), digest6.wrapping_add(1));
+        let digest7 = ring.digest_epoch();
+        ring.bump_digest_epoch();
+        assert_eq!(ring.digest_epoch(), digest7.wrapping_add(1));
+    }
+
+    #[test]
+    fn metadata_only_ring_mutation_keeps_versioned_digest_refresh_skipped() {
+        let page_tokens = 16usize;
+        let boot = test_boot(0x38, page_tokens as u32);
+        let pool = PagePool::new(256);
+        let mut ring = CachedRing::new();
+        ring.push_back(make_entry_with_pool(
+            &boot,
+            Some(&pool),
+            (10..42u32).collect(),
+            5,
+            1,
+            1,
+            StateArm::Speculative,
+            true,
+            true,
+        ));
+        let ring_key = |ring: &CachedRing| (ring.ring_id(), ring.digest_epoch());
+        let mut cache = crate::dual_mode::digest_cache::DualModeDigestCache::default();
+        assert!(cache.refresh_entries_versioned(&ring, ring_key(&ring), page_tokens));
+        let rebuilds = cache.cached_rebuilds();
+
+        let mut idx = ResidentChainIndex::new();
+        idx.ensure_synced(&ring, page_tokens);
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.claim_reader();
+            entry.last_used = entry.last_used.saturating_add(3);
+            entry.last_active_ms = 99;
+        });
+        assert!(!cache.refresh_entries_versioned(&ring, ring_key(&ring), page_tokens));
+        assert_eq!(cache.cached_rebuilds(), rebuilds);
+
+        // A VMM page swap changes the digest-visible page IDs and must refresh.
+        ring.mutate_metadata_at(0, &mut idx, |entry| {
+            entry.page_base = entry.page_base.saturating_add(1);
+            if let Some(page) = entry.pages.first_mut() {
+                *page += 1;
+            }
+        });
+        assert!(cache.refresh_entries_versioned(&ring, ring_key(&ring), page_tokens));
+        assert!(cache.cached_rebuilds() > rebuilds);
     }
 
     #[test]

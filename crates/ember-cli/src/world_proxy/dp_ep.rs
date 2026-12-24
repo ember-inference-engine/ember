@@ -60,93 +60,145 @@ pub(super) fn request_header_cache_salt(
     None
 }
 
-/// Explicit session header (`X-Agent-Replay-Session` / `X-Session-Id`) hash,
-/// if supplied by the caller. Scoped by the effective combined
-/// `X-Ember-Cache-Salt` header and JSON `"cache_salt"` when present so
-/// identical session ids across distinct salt namespaces never collide on rank
-/// affinity, while remaining bit-identical when unsalted.
-///
-/// Reuses the body-level `"cache_salt"` cached during the single-pass accept
-/// JSON scan (`Request::body_content_prefixes`) so explicit-session requests
-/// never re-scan large JSON bodies on the DP-EP admission queue or router path.
-fn explicit_session_header_hash(request: &Request) -> Option<u64> {
-    for (name, value) in &request.headers {
-        if (name.eq_ignore_ascii_case("x-agent-replay-session")
-            || name.eq_ignore_ascii_case("x-session-id"))
-            && !value.trim().is_empty()
-        {
-            let header_salt = request_header_cache_salt(request);
-            let effective_salt = if let Some(cached) = request.body_content_prefixes {
-                crate::prefix_cache::CacheSalt::combine(header_salt, cached.body_cache_salt)
-            } else {
-                super::json_scan::scan_request_json_with_header_salt(&request.body, header_salt)
-                    .cache_salt
-            };
-            let mut hasher = Fnv1a64::new();
-            if let Some(salt) = effective_salt {
-                hasher.update(b"salt:");
-                hasher.update(salt.as_bytes());
-            }
-            hasher.update(b"hdr:");
-            hasher.update(value.trim().as_bytes());
-            return Some(hasher.finish());
-        }
+fn hash_session_header_value(request: &Request, session_value: &str) -> u64 {
+    let header_salt = request_header_cache_salt(request);
+    let effective_salt = if let Some(cached) = &request.body_content_prefixes {
+        crate::prefix_cache::CacheSalt::combine(header_salt, cached.body_cache_salt)
+    } else {
+        super::json_scan::scan_request_json_with_header_salt(&request.body, header_salt).cache_salt
+    };
+    let mut hasher = Fnv1a64::new();
+    if let Some(salt) = effective_salt {
+        hasher.update(b"salt:");
+        hasher.update(salt.as_bytes());
     }
-    None
+    hasher.update(b"hdr:");
+    hasher.update(session_value.as_bytes());
+    hasher.finish()
 }
 
-/// Read progressive `ContentPrefixes`, legacy `affinity_hash`, and whether an
-/// explicit JSON `"prompt_cache_key"` was supplied with at most one JSON scan
-/// (zero scans on accepted requests whose fields were populated by the parallel
-/// accept scanner).
+/// Replay-harness session override (`X-Agent-Replay-Session`), which takes
+/// highest DP-EP routing precedence above JSON `prompt_cache_key` and
+/// `X-Session-Id` so deterministic replay harnesses control placement cleanly.
+fn replay_session_header_hash(request: &Request) -> Option<u64> {
+    let session_value = request.headers.iter().find_map(|(name, value)| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty() && name.eq_ignore_ascii_case("x-agent-replay-session"))
+            .then_some(trimmed)
+    })?;
+    Some(hash_session_header_value(request, session_value))
+}
+
+/// Explicit session header (`X-Agent-Replay-Session`, `X-Session-Id`, or
+/// fallback `X-DeepSeek-Harness-Session-Id`) hash, if supplied by the caller.
+/// Scoped by the effective combined `X-Ember-Cache-Salt` header and JSON
+/// `"cache_salt"` when present so identical session ids across distinct salt
+/// namespaces never collide on rank affinity, while remaining bit-identical
+/// when unsalted.
+///
+/// Precedence among headers is `X-Agent-Replay-Session` > `X-Session-Id` >
+/// `X-DeepSeek-Harness-Session-Id`. Reuses the body-level `"cache_salt"`
+/// cached during the single-pass accept JSON scan (`Request::body_content_prefixes`)
+/// so explicit-session requests never re-scan large JSON bodies on the DP-EP
+/// admission queue or router path.
+fn explicit_session_header_hash(request: &Request) -> Option<u64> {
+    let mut replay = None;
+    let mut session = None;
+    let mut dsh_fallback = None;
+    for (name, value) in &request.headers {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("x-agent-replay-session") {
+            replay = Some(trimmed);
+            break;
+        }
+        if session.is_none() && name.eq_ignore_ascii_case("x-session-id") {
+            session = Some(trimmed);
+        } else if dsh_fallback.is_none()
+            && name.eq_ignore_ascii_case("x-deepseek-harness-session-id")
+        {
+            dsh_fallback = Some(trimmed);
+        }
+    }
+    let session_value = replay.or(session).or(dsh_fallback)?;
+    Some(hash_session_header_value(request, session_value))
+}
+
+/// Read progressive `ContentPrefixes`, legacy `affinity_hash`, whether
+/// `affinity_hash` came from a cache key (`prompt_cache_key` or unenriched
+/// `continuation_id`), and whether an explicit JSON `"prompt_cache_key"` was
+/// supplied, with at most one JSON scan (zero scans on accepted requests whose
+/// fields were populated by the parallel accept scanner).
 #[inline]
 fn request_prefixes_and_affinity(
     request: &Request,
-) -> (crate::dp_ep_router::ContentPrefixes, Option<u64>, bool) {
-    match (request.body_content_prefixes, request.body_affinity_hash) {
-        (Some(cached), Some(aff)) => (cached.content_prefixes, aff, cached.has_prompt_cache_key),
-        (None, Some(aff)) if request.body.is_empty() => {
-            (crate::dp_ep_router::ContentPrefixes::EMPTY, aff, false)
-        }
+) -> (
+    crate::dp_ep_router::ContentPrefixes,
+    Option<u64>,
+    bool,
+    bool,
+) {
+    match (&request.body_content_prefixes, request.body_affinity_hash) {
+        (Some(cached), Some(aff)) => (
+            cached.content_prefixes,
+            aff,
+            cached.has_prompt_cache_key,
+            cached.has_explicit_prompt_cache_key,
+        ),
+        (None, Some(aff)) if request.body.is_empty() => (
+            crate::dp_ep_router::ContentPrefixes::EMPTY,
+            aff,
+            false,
+            false,
+        ),
         _ => {
             let summary = super::json_scan::scan_request_json_with_header_salt(
                 &request.body,
                 request_header_cache_salt(request),
             );
-            let (cp, has_pck) = request.body_content_prefixes.map_or(
-                (summary.content_prefixes, summary.has_prompt_cache_key),
-                |c| (c.content_prefixes, c.has_prompt_cache_key),
+            let (cp, has_pck, has_explicit_pck) = request.body_content_prefixes.as_ref().map_or(
+                (
+                    summary.content_prefixes,
+                    summary.has_prompt_cache_key,
+                    summary.has_explicit_prompt_cache_key,
+                ),
+                |c| {
+                    (
+                        c.content_prefixes,
+                        c.has_prompt_cache_key,
+                        c.has_explicit_prompt_cache_key,
+                    )
+                },
             );
             let aff = request.body_affinity_hash.unwrap_or(summary.affinity_hash);
-            (cp, aff, has_pck)
+            (cp, aff, has_pck, has_explicit_pck)
         }
     }
 }
 
 /// Canonical `(primary, optional_secondary)` keys to record in
-/// [`WarmSessionTracker`] when a DP-EP request completes cleanly:
-/// - Explicit session header (`X-Agent-Replay-Session` / `X-Session-Id`):
-///   records the salted header hash only.
-/// - Explicit JSON `prompt_cache_key`: records `affinity_hash` (the salted
-///   `prompt_cache_key` hash) so returning turns sharing the key match even if
-///   the client compacts or rewrites prompt history.
-/// - Multi-message headerless chat (`content_prefixes.len() > 1`): records
-///   **only** the deepest cumulative message-prefix boundary (`last()`) so
-///   brand-new cold sessions sharing a system + few-shot preamble or >512 B
-///   first-user template never collide as false warm hits, while returning
-///   Turns 1..N match that exact completed prefix boundary.
-/// - Single-element headerless prompt (`content_prefixes.len() == 1`): records
-///   its progressive prefix hash (so a 1-message Turn 0 `[u_A]` matches a
-///   3-message Turn 1 `[u_A, a_0, u_1]`) plus its legacy `affinity_hash` when
-///   distinct (so growing `/v1/completions` prompts >= 512 B also match).
-/// - Non-prefix payloads (`content_prefixes.is_empty()`): records
-///   `affinity_hash`.
+/// [`WarmSessionTracker`] when a DP-EP request completes cleanly.
+///
+/// Precedence mirrors [`dp_lane_bid`]:
+/// 1. `X-Agent-Replay-Session` header (replay override).
+/// 2. Explicit JSON `"prompt_cache_key"` (stable conversation affinity across
+///    shared process `X-Session-Id` headers and relaunch tag rotations).
+/// 3. `X-Session-Id` / `X-DeepSeek-Harness-Session-Id` header.
+/// 4. Progressive `content_prefixes` / legacy `affinity_hash`.
 pub(super) fn request_warm_mark_keys(request: &Request) -> Option<(u64, Option<u64>)> {
+    if let Some(hash) = replay_session_header_hash(request) {
+        return Some((hash, None));
+    }
+    let (content_prefixes, affinity_hash, has_prompt_cache_key, has_explicit_prompt_cache_key) =
+        request_prefixes_and_affinity(request);
+    if has_explicit_prompt_cache_key {
+        return affinity_hash.map(|h| (h, None));
+    }
     if let Some(hash) = explicit_session_header_hash(request) {
         return Some((hash, None));
     }
-    let (content_prefixes, affinity_hash, has_prompt_cache_key) =
-        request_prefixes_and_affinity(request);
     if has_prompt_cache_key {
         return affinity_hash.map(|h| (h, None));
     }
@@ -166,21 +218,23 @@ pub(super) fn request_warm_mark_keys(request: &Request) -> Option<(u64, Option<u
 /// Check whether `request` matches any warm key recorded in `contains` without
 /// re-scanning an accepted JSON body.
 ///
-/// Headerless multi-turn chats probe `content_prefixes` deepest-first (hitting
-/// the immediately preceding turn's boundary in 1–3 lookups, even past the
-/// 16-message sliding-window cap) and fall back to `affinity_hash` for
-/// `prompt_cache_key`, growing `/v1/completions` prompts, and direct callers
-/// that seeded [`WarmSessionTracker`] via `request_affinity_hash`.
+/// Precedence mirrors [`dp_lane_bid`] and [`request_warm_mark_keys`].
 #[inline]
 pub(super) fn request_matches_warm_set(
     request: &Request,
     mut contains: impl FnMut(u64) -> bool,
 ) -> bool {
+    if let Some(hash) = replay_session_header_hash(request) {
+        return contains(hash);
+    }
+    let (content_prefixes, affinity_hash, has_prompt_cache_key, has_explicit_prompt_cache_key) =
+        request_prefixes_and_affinity(request);
+    if has_explicit_prompt_cache_key {
+        return affinity_hash.is_some_and(contains);
+    }
     if let Some(hash) = explicit_session_header_hash(request) {
         return contains(hash);
     }
-    let (content_prefixes, affinity_hash, has_prompt_cache_key) =
-        request_prefixes_and_affinity(request);
     if has_prompt_cache_key {
         return affinity_hash.is_some_and(contains);
     }
@@ -194,22 +248,23 @@ pub(super) fn request_matches_warm_set(
 
 /// Deterministic 64-bit FNV-1a affinity key for an incoming HTTP request.
 ///
-/// Prefers explicit session headers (`X-Agent-Replay-Session`, `X-Session-Id`)
-/// when supplied, then reuses the cached body affinity hash computed during the
-/// parallel accept-worker JSON scan (falling back to [`prefix_affinity_hash`]
-/// for synthetically constructed requests without a cached hash).
+/// Follows [`dp_lane_bid`] precedence: `X-Agent-Replay-Session` > explicit JSON
+/// `"prompt_cache_key"` > `X-Session-Id` / `X-DeepSeek-Harness-Session-Id` >
+/// cached body affinity hash.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn request_affinity_hash(request: &Request) -> Option<u64> {
+    if let Some(hash) = replay_session_header_hash(request) {
+        return Some(hash);
+    }
+    let (_, affinity_hash, _, has_explicit_prompt_cache_key) =
+        request_prefixes_and_affinity(request);
+    if has_explicit_prompt_cache_key {
+        return affinity_hash;
+    }
     if let Some(hash) = explicit_session_header_hash(request) {
         return Some(hash);
     }
-    request.body_affinity_hash.unwrap_or_else(|| {
-        super::json_scan::scan_request_json_with_header_salt(
-            &request.body,
-            request_header_cache_salt(request),
-        )
-        .affinity_hash
-    })
+    affinity_hash
 }
 
 /// Deterministic 64-bit FNV-1a hash of the stable leading conversation prefix
@@ -233,10 +288,59 @@ pub(super) fn prefix_affinity_hash(body: &[u8]) -> Option<u64> {
 }
 
 /// Conservative lower-bound estimate of KV pages needed by an incoming prompt
-/// (~4 bytes/token, 128 tokens/page).
-pub(super) fn estimate_prompt_pages(body: &[u8]) -> usize {
-    let est_tokens = body.len() / 4;
+/// (~4 bytes/token, 128 tokens/page), including any expanded continuation
+/// prefix tokens when `continuation_id` was resolved.
+pub(super) fn estimate_prompt_pages_with_continuation(
+    body: &[u8],
+    continuation_prefix_tokens: usize,
+) -> usize {
+    let est_tokens = (body.len() / 4).saturating_add(continuation_prefix_tokens);
     est_tokens.div_ceil(128).max(1)
+}
+
+/// Construct the DP-EP routing bid for one prepared request.
+///
+/// Precedence:
+/// 1. `X-Agent-Replay-Session` header (replay override).
+/// 2. Explicit JSON `"prompt_cache_key"` (survives shared process `X-Session-Id`
+///    and relaunch tag rotations).
+/// 3. `X-Session-Id` / `X-DeepSeek-Harness-Session-Id` header.
+/// 4. Progressive `content_prefixes` (or legacy `body_affinity` for 1-message
+///    prompts and unenriched `continuation_id` fallbacks).
+pub(super) fn dp_lane_bid(request: &Request) -> DpLaneBid {
+    let (content_prefixes, body_affinity, has_prompt_cache_key, has_explicit_prompt_cache_key) =
+        request_prefixes_and_affinity(request);
+    let prefix_hash = replay_session_header_hash(request)
+        .or_else(|| {
+            has_explicit_prompt_cache_key
+                .then_some(body_affinity)
+                .flatten()
+        })
+        .or_else(|| explicit_session_header_hash(request))
+        .or_else(|| {
+            // Multi-message chats without an explicit session header or
+            // `prompt_cache_key` route through progressive `content_prefixes`
+            // instead of the legacy 2-message `system + first_user` hash so
+            // few-shot coding agents do not collide on a shared example turn.
+            if !has_prompt_cache_key && content_prefixes.len() > 1 {
+                None
+            } else {
+                body_affinity
+            }
+        });
+    let continuation_tokens = request
+        .body_content_prefixes
+        .as_ref()
+        .map_or(0, |meta| meta.continuation_prefix_tokens);
+    DpLaneBid {
+        prefix_hash,
+        content_prefixes,
+        estimated_pages: estimate_prompt_pages_with_continuation(
+            &request.body,
+            continuation_tokens,
+        ),
+        owner: None,
+    }
 }
 
 /// Enrich a merged `/health` HTTP reply with DP-EP topology and live router
@@ -355,27 +459,7 @@ fn assign_dp_ep_wave(
         }
         true
     });
-    let bid = |incoming: &Incoming| {
-        let (content_prefixes, body_affinity, has_prompt_cache_key) =
-            request_prefixes_and_affinity(&incoming.request);
-        let prefix_hash = explicit_session_header_hash(&incoming.request).or_else(|| {
-            // Multi-message chats without an explicit session header or
-            // `prompt_cache_key` route through progressive `content_prefixes`
-            // instead of the legacy 2-message `system + first_user` hash so
-            // few-shot coding agents do not collide on a shared example turn.
-            if !has_prompt_cache_key && content_prefixes.len() > 1 {
-                None
-            } else {
-                body_affinity
-            }
-        });
-        DpLaneBid {
-            prefix_hash,
-            content_prefixes,
-            estimated_pages: estimate_prompt_pages(&incoming.request.body),
-            owner: None,
-        }
-    };
+    let bid = |incoming: &Incoming| dp_lane_bid(&incoming.request);
     let mut singleton;
     let mut batch;
     let bids = match wave.as_slice() {
@@ -3777,6 +3861,49 @@ mod tests {
             h_a_body, h_b,
             "distinct salts must isolate identical X-Session-Id"
         );
+
+        // Native DeepSeek Harness (`dsh`) header matches `X-Session-Id`, keeps
+        // salt isolation, and yields precedence to `X-Agent-Replay-Session` /
+        // `X-Session-Id` regardless of header order.
+        let req_dsh = mk(
+            vec![("x-deepseek-harness-session-id", "sess-1")],
+            unsalted_body,
+        );
+        let req_dsh_salted = mk(
+            vec![("X-DeepSeek-Harness-Session-Id", "sess-1")],
+            salt_a_body,
+        );
+        let req_dsh_blank = mk(
+            vec![("x-deepseek-harness-session-id", "   ")],
+            unsalted_body,
+        );
+        let req_override = mk(
+            vec![
+                ("x-deepseek-harness-session-id", "dsh-inner"),
+                ("X-Agent-Replay-Session", "sess-1"),
+            ],
+            unsalted_body,
+        );
+        assert_eq!(
+            explicit_session_header_hash(&req_dsh),
+            Some(h_u),
+            "x-deepseek-harness-session-id must match X-Session-Id hash"
+        );
+        assert_eq!(
+            explicit_session_header_hash(&req_dsh_salted),
+            Some(h_a_body),
+            "x-deepseek-harness-session-id must respect body/header cache_salt"
+        );
+        assert_eq!(
+            explicit_session_header_hash(&req_dsh_blank),
+            None,
+            "whitespace-only x-deepseek-harness-session-id must be ignored"
+        );
+        assert_eq!(
+            explicit_session_header_hash(&req_override),
+            Some(h_u),
+            "X-Agent-Replay-Session must override x-deepseek-harness-session-id"
+        );
     }
 
     #[test]
@@ -3927,13 +4054,7 @@ mod tests {
             let h_salt = request_header_cache_salt(&req);
             let (summary, body_cache_salt) =
                 super::json_scan::scan_request_json_with_header_and_body_salt(&req.body, h_salt);
-            req.stream = summary.stream;
-            req.body_affinity_hash = Some(summary.affinity_hash);
-            req.body_content_prefixes = Some(CachedBodyPrefixes {
-                content_prefixes: summary.content_prefixes,
-                has_prompt_cache_key: summary.has_prompt_cache_key,
-                body_cache_salt,
-            });
+            super::wire::apply_request_json_scan(&mut req, summary, body_cache_salt);
             req
         };
 
@@ -4101,42 +4222,24 @@ mod tests {
 
     #[test]
     fn responses_string_to_array_turn2_keeps_owner_in_wide_and_narrow_through_production_bids() {
-        let make_bid = |req: &Request| -> DpLaneBid {
-            let (content_prefixes, body_affinity, has_prompt_cache_key) =
-                request_prefixes_and_affinity(req);
-            let prefix_hash = explicit_session_header_hash(req).or_else(|| {
-                if !has_prompt_cache_key && content_prefixes.len() > 1 {
-                    None
-                } else {
-                    body_affinity
-                }
-            });
-            DpLaneBid {
-                prefix_hash,
-                content_prefixes,
-                estimated_pages: estimate_prompt_pages(&req.body),
-                owner: None,
-            }
-        };
+        let make_bid = dp_lane_bid;
         let scan_req = |body: String| -> Request {
             let (summary, body_cache_salt) =
                 super::json_scan::scan_request_json_with_header_and_body_salt(
                     body.as_bytes(),
                     None,
                 );
-            Request {
+            let mut req = Request {
                 method: "POST".to_owned(),
                 path: "/v1/responses".to_owned(),
                 headers: Vec::new(),
                 body: body.into_bytes(),
-                stream: summary.stream,
-                body_affinity_hash: Some(summary.affinity_hash),
-                body_content_prefixes: Some(CachedBodyPrefixes {
-                    content_prefixes: summary.content_prefixes,
-                    has_prompt_cache_key: summary.has_prompt_cache_key,
-                    body_cache_salt,
-                }),
-            }
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            super::wire::apply_request_json_scan(&mut req, summary, body_cache_salt);
+            req
         };
 
         for narrow in [false, true] {
@@ -4230,23 +4333,7 @@ mod tests {
 
     #[test]
     fn shared_prompt_cache_key_and_session_header_preserve_subagent_content_affinity() {
-        let make_bid = |req: &Request| -> DpLaneBid {
-            let (content_prefixes, body_affinity, has_prompt_cache_key) =
-                request_prefixes_and_affinity(req);
-            let prefix_hash = explicit_session_header_hash(req).or_else(|| {
-                if !has_prompt_cache_key && content_prefixes.len() > 1 {
-                    None
-                } else {
-                    body_affinity
-                }
-            });
-            DpLaneBid {
-                prefix_hash,
-                content_prefixes,
-                estimated_pages: estimate_prompt_pages(&req.body),
-                owner: None,
-            }
-        };
+        let make_bid = dp_lane_bid;
         let scan_req = |headers: Vec<(&str, &str)>, body: String| -> Request {
             let hdrs: Vec<(String, String)> = headers
                 .into_iter()
@@ -4264,13 +4351,7 @@ mod tests {
             let h_salt = request_header_cache_salt(&req);
             let (summary, body_cache_salt) =
                 super::json_scan::scan_request_json_with_header_and_body_salt(&req.body, h_salt);
-            req.stream = summary.stream;
-            req.body_affinity_hash = Some(summary.affinity_hash);
-            req.body_content_prefixes = Some(CachedBodyPrefixes {
-                content_prefixes: summary.content_prefixes,
-                has_prompt_cache_key: summary.has_prompt_cache_key,
-                body_cache_salt,
-            });
+            super::wire::apply_request_json_scan(&mut req, summary, body_cache_salt);
             req
         };
 

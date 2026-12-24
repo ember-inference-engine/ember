@@ -346,7 +346,39 @@ impl super::MetricsSnapshotInput {
     /// token counters so `/metrics` reflects mid-wave prefill chunks and decode
     /// rounds immediately without waiting for wave completion.
     pub(super) fn live_phase_sig(&self) -> u64 {
-        self.metrics.phase.live_scrape_sig()
+        let keep_alive = crate::world_proxy::keep_alive::keep_alive_metrics_snapshot();
+        let mut sig = self.metrics.phase.live_scrape_sig();
+        sig = mix_sig([
+            sig,
+            keep_alive.reused_total,
+            keep_alive.connections_closed_total,
+            self.metrics.prefix_guard_rejects.load(Ordering::Relaxed),
+        ]);
+        sig = mix_sig([
+            sig,
+            self.metrics.anchors_active.load(Ordering::Relaxed),
+            self.metrics
+                .continuations_delta_tokens_saved
+                .load(Ordering::Relaxed),
+            self.metrics
+                .continuations_stored_count
+                .load(Ordering::Relaxed),
+        ]);
+        mix_sig([
+            sig,
+            self.metrics
+                .continuations_stored_bytes
+                .load(Ordering::Relaxed),
+            self.metrics.continuations_evictions.load(Ordering::Relaxed),
+            self.metrics
+                .continuations_budget_rejects
+                .load(Ordering::Relaxed)
+                ^ self
+                    .metrics
+                    .quarantined_unmapped_graphs
+                    .load(Ordering::Relaxed)
+                    .rotate_left(17),
+        ])
     }
 }
 

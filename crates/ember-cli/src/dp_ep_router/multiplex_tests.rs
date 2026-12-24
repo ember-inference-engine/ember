@@ -476,3 +476,464 @@ fn saturated_fleet_grants_affinity_slack_to_returning_multiplexed_subagent() {
     router.release_with_hash(r1, session);
     assert_router_invariants(&router);
 }
+
+/// Stress-run `c149653` reproduction (`worker-068`/`-069`/`-072`/`-107`):
+/// a cell runs a parent and 3–4 forked subagents sharing one `prompt_cache_key`,
+/// all carrying 100k–232k tokens warm on Card 1.
+///
+/// 1. Moderate card skew (`+8 > old content_skew 6`, e.g. `[34, 42, 34, 46]`)
+///    while sibling forks are active (`concurrent_dup == true`) must keep every
+///    large-cache conversation on Card 1.
+/// 2. Full card past baseline `affinity_slack` (`active_lanes = [61, 68, 63, 63]`
+///    at `max_lanes = 64, affinity_slack = 4`) must grant bounded large-cache
+///    extra slack so a 232k conversation queues briefly on Card 1 instead of
+///    cold-spilling onto Card 0.
+/// 3. Once Card 1 reaches the bounded large-cache slack cap (`64 + 4 + extra`),
+///    it spills cleanly to `min_active` so wait stays strictly bounded.
+#[test]
+fn c149653_shared_key_parent_and_forks_stay_on_busy_warm_card_within_bounded_wait() {
+    let mut router = DpRankAssigner::new(4, 64, 100_000, 16, 16_384);
+    router.set_wide_batch_buckets([1, 2, 4, 8, 16, 32, 64]);
+    router.set_affinity_slack(4);
+
+    let cell_hash = 0x0690_0001u64;
+    let cell_key = Some(cell_hash);
+    let sys = 0x5150_0001u64;
+    warm_system_on_all_ranks(&mut router, sys, 23_040, 0xA000_0000);
+
+    // Warm Parent (232k ≈ 928 KB), ForkA (229k ≈ 916 KB), ForkB (188k ≈ 752 KB),
+    // and two active sibling forks on Card 1 (all sharing `cell_key`).
+    router.record_affinity(cell_hash, 1);
+    let parent_t1 = make_turn_prefix(sys, 23_040, &[(0x1001, 600_000), (0x1002, 305_000)]);
+    let fork_a_t1 = make_turn_prefix(sys, 23_040, &[(0x1001, 600_000), (0x2002, 293_000)]);
+    let fork_b_t1 = make_turn_prefix(sys, 23_040, &[(0x1001, 600_000), (0x3002, 129_000)]);
+    let sib_c = make_turn_prefix(sys, 23_040, &[(0x1001, 600_000), (0x4002, 40_000)]);
+    let sib_d = make_turn_prefix(sys, 23_040, &[(0x1001, 600_000), (0x5002, 40_000)]);
+    for cp in [parent_t1, fork_a_t1, fork_b_t1, sib_c, sib_d] {
+        router.record_content_prefixes(&cp, 1);
+    }
+
+    // Hold two sibling forks active on Card 1 so `concurrent_dup == true`.
+    let r_c = router
+        .assign_with_slack_and_content(cell_key, sib_c, 1_300, true)
+        .unwrap();
+    let r_d = router
+        .assign_with_slack_and_content(cell_key, sib_d, 1_300, true)
+        .unwrap();
+    assert_eq!(r_c, 1);
+    assert_eq!(r_d, 1);
+    assert_eq!(router.active_hash_count(cell_key), 2);
+
+    // 1. Live stress-run skew snapshot (`[34, 42, 34, 46]`, Card 1 skew = +8 > old cap 6):
+    //    Parent (235k), ForkA (231k), ForkB (190k) MUST all stay on Card 1!
+    let saved = router.active_lanes.clone();
+    router.active_lanes = vec![34, 42, 34, 46];
+    let parent_t2 = make_turn_prefix(
+        sys,
+        23_040,
+        &[(0x1001, 600_000), (0x1002, 305_000), (0x1003, 13_000)],
+    );
+    let fork_a_t2 = make_turn_prefix(
+        sys,
+        23_040,
+        &[(0x1001, 600_000), (0x2002, 293_000), (0x2003, 8_500)],
+    );
+    let fork_b_t2 = make_turn_prefix(
+        sys,
+        23_040,
+        &[(0x1001, 600_000), (0x3002, 129_000), (0x3003, 7_600)],
+    );
+    for (name, cp, pages) in [
+        ("parent-235k", parent_t2, 1_840),
+        ("fork-a-231k", fork_a_t2, 1_809),
+        ("fork-b-190k", fork_b_t2, 1_489),
+    ] {
+        let got = router
+            .assign_with_slack_and_content(cell_key, cp, pages, true)
+            .unwrap();
+        assert_eq!(
+            got, 1,
+            "{name} must stay on warm Card 1 under skew=+8 while concurrent_dup=true"
+        );
+        router.release_with_hash(got, cell_key);
+    }
+
+    // 2. Card 1 is full past baseline `affinity_slack` (`64 + 4 = 68`) while
+    //    Card 0 has open slots (`[61, 68, 63, 63]`). Parent Turn 3 extends
+    //    `parent_t2` (~941 KB ≈ 1,838 cached pages) and gets
+    //    `extra_slack = (1838 / 128).min(32).min(24) = 14`, cap = 64 + 4 + 14 = 82.
+    let parent_t3 = make_turn_prefix(
+        sys,
+        23_040,
+        &[
+            (0x1001, 600_000),
+            (0x1002, 305_000),
+            (0x1003, 13_000),
+            (0x1004, 8_000),
+        ],
+    );
+    router.active_lanes = vec![61, 68, 63, 63];
+    let got_slack = router
+        .assign_with_slack_and_content(cell_key, parent_t3, 1_856, true)
+        .unwrap();
+    assert_eq!(
+        got_slack, 1,
+        "235k conversation must use large-cache extra slack on Card 1 instead of cold-moving to Card 0"
+    );
+    assert_eq!(router.active_lanes[1], 69);
+    router.release_with_hash(got_slack, cell_key);
+
+    // 2b. Full fleet saturation (`[64, 68, 64, 64]`, `min_active == usize::MAX`):
+    //     Parent Turn 3b extending `parent_t3` must still admit onto Card 1 via
+    //     large-cache extra slack instead of returning `None`.
+    let parent_t3b = make_turn_prefix(
+        sys,
+        23_040,
+        &[
+            (0x1001, 600_000),
+            (0x1002, 305_000),
+            (0x1003, 13_000),
+            (0x1004, 8_000),
+            (0x1005, 8_000),
+        ],
+    );
+    router.active_lanes = vec![64, 68, 64, 64];
+    let got_sat = router
+        .assign_with_slack_and_content(cell_key, parent_t3b, 1_872, true)
+        .expect("full fleet saturation must still grant large-cache extra slack on Card 1");
+    assert_eq!(got_sat, 1);
+    assert_eq!(router.active_lanes[1], 69);
+    router.release_with_hash(got_sat, cell_key);
+
+    // 3. Bounded wait: once Card 1 hits its large-cache slack ceiling (`82`),
+    //    Parent Turn 4 spills cleanly to `min_active` (Card 0) instead of queueing forever.
+    let parent_t4 = make_turn_prefix(
+        sys,
+        23_040,
+        &[
+            (0x1001, 600_000),
+            (0x1002, 305_000),
+            (0x1003, 13_000),
+            (0x1004, 8_000),
+            (0x1005, 8_000),
+            (0x1006, 8_000),
+        ],
+    );
+    router.active_lanes = vec![61, 82, 63, 63];
+    let got_spill = router
+        .assign_with_slack_and_content(cell_key, parent_t4, 1_888, true)
+        .unwrap();
+    assert_eq!(
+        got_spill, 0,
+        "once Card 1 exceeds its bounded large-cache slack cap, router must spill to min_active"
+    );
+    router.release_with_hash(got_spill, cell_key);
+
+    router.active_lanes = saved;
+    router.release_with_hash(r_c, cell_key);
+    router.release_with_hash(r_d, cell_key);
+    assert_router_invariants(&router);
+}
+
+/// Two distinct returning large-cache conversations sharing one key arriving in
+/// the SAME batch (`batch_dup == true`, `a.multiplexed == false`, `active_by_hash == 0`)
+/// near `target_bucket` / `max_lanes_per_rank` must BOTH stay on Card 1 (neither
+/// rejected by `batch_dup_over_bucket` nor by `is_binding` on their unique warm rank),
+/// while a synthetic identical-prompt burst (`match_bytes == total_bytes`) still
+/// spreads across quiet cards without consuming `affinity_slack`.
+#[test]
+fn c149653_same_batch_forks_near_bucket_and_hard_cap_stay_on_warm_card_while_identical_burst_spreads(
+) {
+    let mut router = DpRankAssigner::new(4, 64, 100_000, 16, 16_384);
+    router.set_wide_batch_buckets([1, 2, 4, 8, 16, 32, 64]);
+    router.set_affinity_slack(4);
+
+    let cell_hash = 0x0690_0002u64;
+    let cell_key = Some(cell_hash);
+    let sys = 0x5150_0002u64;
+    warm_system_on_all_ranks(&mut router, sys, 23_040, 0xB000_0000);
+
+    router.record_affinity(cell_hash, 1);
+    let parent_t1 = make_turn_prefix(sys, 23_040, &[(0xA101, 600_000), (0xA102, 300_000)]);
+    let fork_t1 = make_turn_prefix(sys, 23_040, &[(0xA101, 600_000), (0xB102, 160_000)]);
+    router.record_content_prefixes(&parent_t1, 1);
+    router.record_content_prefixes(&fork_t1, 1);
+    assert!(
+        !router.affinity.get(&cell_hash).unwrap().multiplexed,
+        "precondition: session has never spilled so multiplexed == false"
+    );
+
+    // Card 1 sits at 63 (1 slot below both `target_bucket=64` and `max_lanes=64`).
+    // Both Parent (230k) and Fork (195k) arrive in the SAME wave (`batch_dup == true`).
+    let saved = router.active_lanes.clone();
+    router.active_lanes = vec![57, 63, 58, 60];
+    let parent_t2 = make_turn_prefix(
+        sys,
+        23_040,
+        &[(0xA101, 600_000), (0xA102, 300_000), (0xA103, 8_000)],
+    );
+    let fork_t2 = make_turn_prefix(
+        sys,
+        23_040,
+        &[(0xA101, 600_000), (0xB102, 160_000), (0xB103, 8_000)],
+    );
+    let mut wave = [
+        DpLaneBid {
+            prefix_hash: cell_key,
+            content_prefixes: parent_t2,
+            estimated_pages: 1_820,
+            owner: None,
+        },
+        DpLaneBid {
+            prefix_hash: cell_key,
+            content_prefixes: fork_t2,
+            estimated_pages: 1_545,
+            owner: None,
+        },
+    ];
+    router.assign_batch_with_slack(&mut wave, true);
+    assert_eq!(
+        wave[0].owner,
+        Some(1),
+        "Parent in same-batch fork wave must not be rejected by is_binding or batch_dup_over_bucket"
+    );
+    assert_eq!(
+        wave[1].owner,
+        Some(1),
+        "Fork in same-batch fork wave must queue via affinity_slack on Card 1"
+    );
+    assert_eq!(router.active_lanes[1], 65);
+    router.release_with_hash(1, cell_key);
+    router.release_with_hash(1, cell_key);
+
+    // Contrasting case: identical-prompt burst (`match_bytes == total_bytes`)
+    // arriving when Card 1 is full at `64` must still spread to quiet cards and
+    // never use `affinity_slack`.
+    let burst_hash = 0xB057_0001u64;
+    let burst_key = Some(burst_hash);
+    router.record_affinity(burst_hash, 1);
+    let exact = make_turn_prefix(sys, 23_040, &[(0xC101, 200_000)]);
+    router.record_content_prefixes(&exact, 1);
+    router.active_lanes = vec![57, 64, 58, 60];
+    let mut burst = [
+        DpLaneBid {
+            prefix_hash: burst_key,
+            content_prefixes: exact,
+            estimated_pages: 450,
+            owner: None,
+        },
+        DpLaneBid {
+            prefix_hash: burst_key,
+            content_prefixes: exact,
+            estimated_pages: 450,
+            owner: None,
+        },
+    ];
+    router.assign_batch_with_slack(&mut burst, true);
+    assert_eq!(
+        router.active_lanes[1], 64,
+        "identical-prompt same-batch burst must never overflow full Card 1 via affinity_slack"
+    );
+    for b in burst {
+        let r = b.owner.unwrap();
+        assert_ne!(r, 1);
+        router.release_with_hash(r, burst_key);
+    }
+
+    router.active_lanes = saved;
+    assert_router_invariants(&router);
+}
+
+/// A long conversation making 15 parallel tool calls in a single turn (+16
+/// messages: 1 assistant + 15 tool results) must still hit its prior turn's
+/// deep prefix in the sliding tail window of `ContentPrefixes` (`HEAD = 8`,
+/// `TAIL = 24`) instead of falling back to the shared preamble on messages 1..8.
+#[test]
+fn parallel_tool_call_burst_preserves_deep_tail_match_past_sixteen_messages() {
+    let mut router = DpRankAssigner::new(4, 64, 100_000, 16, 16_384);
+    router.set_affinity_slack(4);
+    let cell_hash = 0x7001_0001u64;
+    let cell_key = Some(cell_hash);
+    let sys = 0x7001_5150u64;
+    warm_system_on_all_ranks(&mut router, sys, 23_040, 0xC000_0000);
+
+    // Build a 40-message conversation on Card 1 (~800 KB).
+    let mut turns_t1: Vec<(u64, u32)> = (1..=40u64).map(|i| (0x9000 + i, 20_000)).collect();
+    let cp_t1 = make_turn_prefix(sys, 23_040, &turns_t1);
+    router.record_affinity(cell_hash, 1);
+    router.record_content_prefixes(&cp_t1, 1);
+
+    // Simulate a sibling fork that previously ran messages 1..=8 on Card 2 so
+    // the shallow head is warm on BOTH Card 1 and Card 2.
+    let head_only = make_turn_prefix(sys, 23_040, &turns_t1[..8]);
+    router.record_content_prefixes(&head_only, 2);
+    router.affinity.get_mut(&cell_hash).unwrap().multiplexed = true;
+
+    // Next turn adds 16 new messages in one step (1 assistant + 15 tool results).
+    for j in 41..=56u64 {
+        turns_t1.push((0x9000 + j, 2_000));
+    }
+    let cp_t2 = make_turn_prefix(sys, 23_040, &turns_t1);
+
+    // Card 2 is lighter than Card 1, yet message 40 is warm ONLY on Card 1.
+    // With a 24-slot tail window, message 40 remains in `cp_t2`, so Card 1 wins.
+    let saved = router.active_lanes.clone();
+    router.active_lanes = vec![30, 42, 30, 30];
+    let got = router
+        .assign_with_slack_and_content(cell_key, cp_t2, 1_700, true)
+        .unwrap();
+    assert_eq!(
+        got, 1,
+        "16-message parallel tool burst must still match message 40 on Card 1"
+    );
+    router.release_with_hash(got, cell_key);
+    router.active_lanes = saved;
+    assert_router_invariants(&router);
+}
+
+/// Single-key large-cache conversations stay on their warm card under skew or
+/// full-rank pressure, whereas compacted conversations (only fleet-wide shared
+/// system prompt warm -> `matched_bytes_on_rank == 0`) and small conversations
+/// (< 32k tokens) keep baseline skew and slack bounds.
+#[test]
+fn single_key_large_cache_vs_compacted_and_small_conversations() {
+    let mut router = DpRankAssigner::new(4, 64, 100_000, 16, 16_384);
+    router.set_wide_batch_buckets([1, 2, 4, 8, 16, 32, 64]);
+    router.set_affinity_slack(4);
+
+    let sys = 0x8000_0001u64;
+    warm_system_on_all_ranks(&mut router, sys, 23_040, 0xD000_0000);
+
+    let big_hash = 0x8000_B160u64;
+    let small_hash = 0x8000_53A1u64;
+    let big_key = Some(big_hash);
+    let small_key = Some(small_hash);
+    router.record_affinity(big_hash, 1);
+    router.record_affinity(small_hash, 1);
+    let big_t1 = make_turn_prefix(sys, 23_040, &[(0xD101, 800_000)]);
+    let small_t1 = make_turn_prefix(sys, 23_040, &[(0xD201, 20_000)]);
+    router.record_content_prefixes(&big_t1, 1);
+    router.record_content_prefixes(&small_t1, 1);
+
+    let saved = router.active_lanes.clone();
+
+    // 1. Skew = +20 (> baseline max_skew = 16): 200k conversation stays on Card 1,
+    //    while 10k conversation obeys baseline max_skew and spills to Card 0.
+    router.active_lanes = vec![40, 60, 42, 44];
+    let big_t2 = make_turn_prefix(sys, 23_040, &[(0xD101, 800_000), (0xD102, 8_000)]);
+    let got_big = router
+        .assign_with_slack_and_content(big_key, big_t2, 1_620, true)
+        .unwrap();
+    assert_eq!(
+        got_big, 1,
+        "200k single-key conversation must stay on Card 1 at skew=+20"
+    );
+    router.release_with_hash(got_big, big_key);
+
+    let small_t2 = make_turn_prefix(sys, 23_040, &[(0xD201, 20_000), (0xD202, 4_000)]);
+    let got_small = router
+        .assign_with_slack_and_content(small_key, small_t2, 92, true)
+        .unwrap();
+    assert_eq!(
+        got_small, 0,
+        "small (<32k) conversation must still obey baseline max_skew=16"
+    );
+    router.release_with_hash(got_small, small_key);
+
+    // 2. Full Card 1 at `64 + 4 = 68`: 200k conversation uses extra slack on Card 1,
+    //    whereas a compacted turn under `big_key` (only fleet-wide `sys` matches,
+    //    `matched_bytes_on_rank == 0`) spills cleanly to Card 0.
+    router.active_lanes = vec![60, 68, 62, 62];
+    let got_big_slack = router
+        .assign_with_slack_and_content(big_key, big_t2, 1_620, true)
+        .unwrap();
+    assert_eq!(
+        got_big_slack, 1,
+        "200k conversation must use large-cache extra slack at 68"
+    );
+    router.release_with_hash(got_big_slack, big_key);
+
+    let compacted = make_turn_prefix(sys, 23_040, &[(0xC039_AC70, 260_000)]);
+    let got_compacted = router
+        .assign_with_slack_and_content(big_key, compacted, 560, true)
+        .unwrap();
+    assert_eq!(
+        got_compacted, 0,
+        "compacted conversation with zero rank-specific cache must not consume large-cache extra slack"
+    );
+    router.release_with_hash(got_compacted, big_key);
+
+    router.active_lanes = saved;
+    assert_router_invariants(&router);
+}
+
+/// Narrow mode protects large-cache conversations past `narrow_skew = 2` while
+/// keeping small conversations within `narrow_skew = 2`, and explicit zero-skew /
+/// zero-slack configs stay strict even for 230k conversations.
+#[test]
+fn narrow_large_cache_protection_and_strict_zero_skew_zero_slack_configs() {
+    let mut narrow = DpRankAssigner::new(4, 64, 100_000, 16, 16_384);
+    let sys = 0x8500_0001u64;
+    warm_system_on_all_ranks(&mut narrow, sys, 23_040, 0xE000_0000);
+    let key_hash = 0x8500_1111u64;
+    let small_hash = 0x8500_2222u64;
+    let key = Some(key_hash);
+    let small_key = Some(small_hash);
+    narrow.record_affinity(key_hash, 1);
+    narrow.record_affinity(small_hash, 1);
+    let big_t1 = make_turn_prefix(sys, 23_040, &[(0xE101, 800_000)]);
+    let small_t1 = make_turn_prefix(sys, 23_040, &[(0xE201, 20_000)]);
+    narrow.record_content_prefixes(&big_t1, 1);
+    narrow.record_content_prefixes(&small_t1, 1);
+
+    let saved = narrow.active_lanes.clone();
+    narrow.active_lanes = vec![2, 7, 2, 2]; // skew = +5 (> narrow_skew = 2)
+    let big_t2 = make_turn_prefix(sys, 23_040, &[(0xE101, 800_000), (0xE102, 8_000)]);
+    let got_big = narrow
+        .assign_narrow_balanced_with_content(key, big_t2, 1_620)
+        .unwrap();
+    assert_eq!(
+        got_big, 1,
+        "Narrow mode must keep 200k conversation on owner at skew=+5"
+    );
+    narrow.release_with_hash(got_big, key);
+
+    let small_t2 = make_turn_prefix(sys, 23_040, &[(0xE201, 20_000), (0xE202, 4_000)]);
+    let got_small = narrow
+        .assign_narrow_balanced_with_content(small_key, small_t2, 92)
+        .unwrap();
+    assert_ne!(
+        got_small, 1,
+        "Narrow mode must still enforce narrow_skew=2 for small prompts"
+    );
+    narrow.release_with_hash(got_small, small_key);
+    narrow.active_lanes = saved;
+    assert_router_invariants(&narrow);
+
+    // Explicit `max_skew == 0` and `affinity_slack == 0` remain strict.
+    let mut strict = DpRankAssigner::new(4, 64, 100_000, 0, 16_384);
+    warm_system_on_all_ranks(&mut strict, sys, 23_040, 0xF000_0000);
+    strict.record_affinity(key_hash, 1);
+    strict.record_content_prefixes(&big_t1, 1);
+    strict.active_lanes = vec![10, 11, 10, 10];
+    let got_strict_skew = strict
+        .assign_with_slack_and_content(key, big_t2, 1_620, true)
+        .unwrap();
+    assert_ne!(
+        got_strict_skew, 1,
+        "explicit max_skew == 0 must remain strict"
+    );
+    strict.release_with_hash(got_strict_skew, key);
+
+    strict.active_lanes = vec![63, 64, 63, 63];
+    let got_strict_slack = strict
+        .assign_with_slack_and_content(key, big_t2, 1_620, true)
+        .unwrap();
+    assert_ne!(
+        got_strict_slack, 1,
+        "explicit affinity_slack == 0 must remain strict"
+    );
+    strict.release_with_hash(got_strict_slack, key);
+    strict.active_lanes = vec![0; 4];
+    assert_router_invariants(&strict);
+}

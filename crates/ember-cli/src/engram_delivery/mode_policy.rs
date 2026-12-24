@@ -4,7 +4,7 @@
 //! alternate dynamically between two regimes on the exact same `MailboxDelivery`
 //! instance:
 //!
-//! * **Lockstep Narrow / CP4 / TP graphs** (`narrow-*`, `cp4_prefill*`, or any
+//! * **Lockstep Narrow / CP4 / TP graphs** (`narrow-*`, CP4 encoder and terminal, or any
 //!   graph on a non-DP-EP replicated world — including multi-lane
 //!   `narrow-packed_prefill*`, `narrow-terminal_packed_prefill*`, and standalone
 //!   TP4 `packed-terminal-prefill*` `JobIds::HashWindows` launches and deferred
@@ -45,8 +45,8 @@ pub(super) enum CoalesceHint {
 }
 
 /// Rank-independent Wide DP-EP graph name prefixes (never matching `narrow-*`
-/// or `cp4_prefill*`, which are checked first as 4-rank lockstep graphs).
-const DP_EP_RANK_DISTINCT_PREFIXES: [&str; 11] = [
+/// or CP4 prefill graphs, which are checked first as 4-rank lockstep graphs).
+const DP_EP_RANK_DISTINCT_PREFIXES: [&str; 13] = [
     "decode",
     "speculative",
     "packed-speculative",
@@ -57,6 +57,8 @@ const DP_EP_RANK_DISTINCT_PREFIXES: [&str; 11] = [
     "packed-prefill",
     "packed-terminal-prefill",
     "coexec_prefill",
+    "coexec_terminal_prefill",
+    "coexec_packed_terminal_prefill",
     "resume",
 ];
 
@@ -76,6 +78,7 @@ pub(super) fn classify_graph_coalesce(
         || ember_core::is_narrow_graph_name(graph)
         || ember_core::is_cp_decode_graph_name(graph)
         || graph.starts_with("cp4_prefill")
+        || crate::prefill_policy::cp4_terminal_prefill_capacity(graph).is_some()
     {
         return CoalesceHint::Lockstep;
     }
@@ -126,6 +129,7 @@ mod tests {
         for g in [
             "packed_prefill512",
             "packed-terminal-prefill-b8-w4-p512",
+            "coexec_packed_terminal_prefill-b2-w2048-p4096",
             "terminal_packed_prefill512",
         ] {
             assert_eq!(
@@ -157,7 +161,7 @@ mod tests {
             "Wide DP-EP multi-lane unknown graph stays RankDistinct"
         );
 
-        // DP-EP `narrow-*` and `cp4_prefill*` graphs execute in 4-rank lockstep,
+        // DP-EP `narrow-*` and CP4 prefill graphs execute in 4-rank lockstep,
         // including future/unlisted `narrow-*` spellings.
         for g in [
             "narrow-decode32",
@@ -173,6 +177,8 @@ mod tests {
             "cp4_prefill8192",
             "cp4_prefill16384",
             "cp4_prefill16384-no-mtp",
+            "cp4_terminal_prefill2048",
+            "cp4_terminal_prefill4096-no-mtp",
         ] {
             assert_eq!(
                 classify_graph_coalesce(true, g, false),
@@ -197,6 +203,7 @@ mod tests {
             "packed-terminal-prefill-b8-w4-p512",
             "coexec_prefill128",
             "coexec_prefill512-no-mtp",
+            "coexec_terminal_prefill1024",
             "resume",
         ] {
             assert_eq!(
@@ -213,6 +220,8 @@ mod tests {
             "terminal_prefill4096",
             "scored_prefill512",
             "cp2_prefill2048",
+            "coexec_cp2_prefill2048",
+            "coexec_cp2_prefill2048-no-mtp",
             "vision",
             "audio",
             "future_unknown_graph",

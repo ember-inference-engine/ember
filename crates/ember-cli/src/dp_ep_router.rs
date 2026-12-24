@@ -180,12 +180,41 @@ pub(crate) const KV_WATERMARK_FREE_DIVISOR: usize = 10;
 /// preserve exact baseline placement and 4-rank cold-burst spreading.
 pub(crate) const KV_PRESSURE_FREE_PCT: usize = 20;
 
+/// Minimum estimated warm-cached KV pages (~32,768 tokens / ~128 KiB matched
+/// prompt prefix at ~4 B/tok, 128 tok/page) above which [`DpRankAssigner`]
+/// explicitly weighs cold re-prefill cost against waiting briefly on a busy
+/// warm rank. Conversations below this threshold preserve exact baseline
+/// `max_skew`, `content_skew`, and `affinity_slack` limits.
+const LARGE_CACHE_MIN_PAGES: usize = 256;
+
+/// Heuristic prompt bytes per KV page matching `estimate_prompt_pages_with_continuation`
+/// (~4 bytes/token × 128 tokens/page).
+const BYTES_PER_KV_PAGE: usize = 512;
+
+/// Cached KV pages (~8,192 tokens) equivalent to one extra lane of skew on a
+/// warm rank before moving a large-cache conversation onto a cold card.
+const LARGE_CACHE_PAGES_PER_SKEW_LANE: usize = 64;
+
+/// Cached KV pages (~16,384 tokens) equivalent to one extra queued lane above
+/// `max_lanes_per_rank + affinity_slack` during active continuous epochs.
+const LARGE_CACHE_PAGES_PER_SLACK_LANE: usize = 128;
+
+/// Hard upper bound on additional continuous-epoch queue slack granted to a
+/// large-cache returning conversation so a stalled or saturated rank still
+/// spills cleanly past a bounded wait.
+const LARGE_CACHE_MAX_EXTRA_SLACK: usize = 24;
+
+/// Number of leading preamble/early message boundaries retained permanently in
+/// [`ContentPrefixes`] while deeper boundaries slide across the tail window.
+const CONTENT_PREFIX_HEAD: usize = 8;
+
 /// Maximum progressive cumulative message-prefix hashes carried per request on
-/// the stack (zero heap allocation). Conversations with `<= 16` messages record
+/// the stack (zero heap allocation). Conversations with `<= 32` messages record
 /// every message boundary verbatim; longer conversations keep the first `8`
-/// boundaries (shared preamble/repo/early turns) plus the most recent `8`
-/// boundaries (deepest turns and full prompt).
-pub(crate) const MAX_CONTENT_PREFIXES: usize = 16;
+/// boundaries (shared preamble/repo/early turns) plus the most recent `24`
+/// boundaries (surviving up to 23 parallel tool-result messages in a single
+/// turn without losing the prior turn's deepest prefix match).
+pub(crate) const MAX_CONTENT_PREFIXES: usize = 32;
 
 /// Stack-allocated progressive cumulative message-prefix fingerprints extracted
 /// from a request JSON body during the single-pass accept scan.
@@ -238,11 +267,13 @@ impl ContentPrefixes {
             self.entries[len] = (hash, cum_bytes);
             self.len += 1;
         } else {
-            // Preserve the first 8 preamble/early boundaries and slide the last 8
-            // window forward so the deepest turns and full prompt stay present.
-            const HEAD: usize = MAX_CONTENT_PREFIXES / 2;
-            self.entries
-                .copy_within(HEAD + 1..MAX_CONTENT_PREFIXES, HEAD);
+            // Preserve the first `CONTENT_PREFIX_HEAD` preamble/early boundaries
+            // and slide the tail window forward so the deepest turns and full
+            // prompt stay present even across multi-tool bursts.
+            self.entries.copy_within(
+                CONTENT_PREFIX_HEAD + 1..MAX_CONTENT_PREFIXES,
+                CONTENT_PREFIX_HEAD,
+            );
             self.entries[MAX_CONTENT_PREFIXES - 1] = (hash, cum_bytes);
         }
     }
@@ -260,9 +291,8 @@ impl ContentPrefixes {
             self.entries[0] = (hash, bytes);
             self.len += 1;
         } else {
-            // Preserve the last-8 deepest window; shift only the shallow head.
-            const HEAD: usize = MAX_CONTENT_PREFIXES / 2;
-            self.entries.copy_within(0..HEAD - 1, 1);
+            // Preserve the deepest tail window; shift only the shallow head.
+            self.entries.copy_within(0..CONTENT_PREFIX_HEAD - 1, 1);
             self.entries[0] = (hash, bytes);
         }
     }
@@ -981,14 +1011,64 @@ impl DpRankAssigner {
     }
 
     #[inline]
+    fn cached_pages_from_match(match_bytes: u32) -> usize {
+        (match_bytes as usize) / BYTES_PER_KV_PAGE
+    }
+
+    /// Effective skew budget for a returning turn with `cached_pages` warm on
+    /// its target rank: keeps baseline `base_skew` when `max_skew == 0` or
+    /// `cached_pages < LARGE_CACHE_MIN_PAGES`, and otherwise lifts the budget
+    /// from at least `max_skew` plus `cached_pages / LARGE_CACHE_PAGES_PER_SKEW_LANE`
+    /// (bounded by `max_lanes_per_rank`) so large cached conversations weigh
+    /// cold re-prefill cost against temporary card skew.
+    #[inline]
+    fn large_cache_skew_limit(&self, base_skew: usize, cached_pages: usize) -> usize {
+        if self.max_skew == 0 || cached_pages < LARGE_CACHE_MIN_PAGES {
+            return base_skew;
+        }
+        let bonus = cached_pages / LARGE_CACHE_PAGES_PER_SKEW_LANE;
+        base_skew
+            .max(self.max_skew)
+            .saturating_add(bonus)
+            .min(self.max_lanes_per_rank)
+    }
+
+    /// Bounded extra continuous-epoch queue slack above `max_lanes_per_rank +
+    /// affinity_slack` for returning conversations with large warm caches
+    /// (`>= LARGE_CACHE_MIN_PAGES`), keeping baseline slack untouched for small
+    /// prompts, wave/narrow mode (`!allow_slack`), and zero-slack configs.
+    #[inline]
+    fn large_cache_extra_slack(&self, allow_slack: bool, cached_pages: usize) -> usize {
+        if !allow_slack || self.affinity_slack == 0 || cached_pages < LARGE_CACHE_MIN_PAGES {
+            return 0;
+        }
+        (cached_pages / LARGE_CACHE_PAGES_PER_SLACK_LANE)
+            .min(self.max_lanes_per_rank / 2)
+            .min(LARGE_CACHE_MAX_EXTRA_SLACK)
+    }
+
+    #[inline]
     fn has_affinity_capacity(
         &self,
         rank: usize,
         estimated_pages: usize,
         allow_slack: bool,
     ) -> bool {
+        self.has_affinity_capacity_with_extra_slack(rank, estimated_pages, allow_slack, 0)
+    }
+
+    #[inline]
+    fn has_affinity_capacity_with_extra_slack(
+        &self,
+        rank: usize,
+        estimated_pages: usize,
+        allow_slack: bool,
+        extra_slack: usize,
+    ) -> bool {
         let cap = if allow_slack {
-            self.max_lanes_per_rank.saturating_add(self.affinity_slack)
+            self.max_lanes_per_rank
+                .saturating_add(self.affinity_slack)
+                .saturating_add(extra_slack)
         } else {
             self.max_lanes_per_rank
         };
@@ -1139,13 +1219,57 @@ impl DpRankAssigner {
         self.record_content_prefixes(prefixes, rank);
     }
 
+    /// Return the deepest byte length in `prefixes` that is warm on `rank` and
+    /// not yet warm on every rank in the world (i.e. rank-specific cache that
+    /// would be lost if moved off `rank`).
+    fn matched_bytes_on_rank(&self, prefixes: &ContentPrefixes, rank: usize) -> u32 {
+        if prefixes.is_empty() || self.world_size <= 1 || self.content_dir.is_empty() {
+            return 0;
+        }
+        let world_mask = if self.world_size >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.world_size) - 1
+        };
+        let bit = Affinity::rank_bit(rank);
+        for &(hash, bytes) in prefixes.as_slice().iter().rev() {
+            if bytes == 0 {
+                continue;
+            }
+            if let Some(entry) = self.content_dir.get(&hash) {
+                let mask = entry.warm_mask & world_mask;
+                if (mask.count_ones() as usize) >= self.world_size {
+                    return 0;
+                }
+                if (mask & bit) != 0 {
+                    return bytes;
+                }
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn affinity_home_cached_pages(
+        &self,
+        home: usize,
+        content_prefixes: &ContentPrefixes,
+        estimated_pages: usize,
+    ) -> usize {
+        if content_prefixes.is_empty() {
+            estimated_pages
+        } else {
+            Self::cached_pages_from_match(self.matched_bytes_on_rank(content_prefixes, home))
+        }
+    }
+
     /// Check whether progressive `content_prefixes` should disambiguate a
     /// multiplexed `prefix_hash` (e.g. a shared `X-Session-Id` or
     /// `prompt_cache_key` reused across a main agent and concurrent subagents).
     ///
-    /// Single-rank non-concurrent sessions (`!concurrent_dup && !a.multiplexed`)
-    /// return `None` in O(1) without touching `content_dir`, preserving the
-    /// zero-overhead fast path. Exact prompt duplicates
+    /// Single-rank non-concurrent sessions (`!concurrent_dup && !batch_dup &&
+    /// !a.multiplexed`) return `None` in O(1) without touching `content_dir`,
+    /// preserving the zero-overhead fast path. Exact prompt duplicates
     /// (`match_bytes == total_bytes`) during concurrent or same-batch bursts
     /// (`concurrent_dup || batch_dup`) also return `None` so replicated Turn-1
     /// bursts continue spreading evenly across ranks.
@@ -1160,7 +1284,7 @@ impl DpRankAssigner {
         if content_prefixes.is_empty() {
             return None;
         }
-        let multiplexed = concurrent_dup || affinity.is_some_and(|a| a.multiplexed);
+        let multiplexed = concurrent_dup || batch_dup || affinity.is_some_and(|a| a.multiplexed);
         if !multiplexed {
             return None;
         }
@@ -1532,7 +1656,9 @@ impl DpRankAssigner {
             )
         {
             let deep_match = match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096;
-            let skew_cap = min_active.saturating_add(narrow_skew);
+            let cached_pages = Self::cached_pages_from_match(match_bytes);
+            let skew_cap =
+                min_active.saturating_add(self.large_cache_skew_limit(narrow_skew, cached_pages));
             let best_warm = (0..world)
                 .filter(|&r| {
                     (warm_mask & Affinity::rank_bit(r)) != 0
@@ -1625,9 +1751,19 @@ impl DpRankAssigner {
                 let batch_dup_blocked = batch_dup
                     && any_below_bucket_all
                     && self.active_lanes[preferred] >= target_bucket;
-                if !batch_dup_blocked
-                    && self.active_lanes[preferred] <= min_active.saturating_add(narrow_skew)
-                {
+                let within_narrow_skew =
+                    self.active_lanes[preferred] <= min_active.saturating_add(narrow_skew) || {
+                        let cached_pages = self.affinity_home_cached_pages(
+                            preferred,
+                            &content_prefixes,
+                            estimated_pages,
+                        );
+                        self.active_lanes[preferred]
+                            <= min_active.saturating_add(
+                                self.large_cache_skew_limit(narrow_skew, cached_pages),
+                            )
+                    };
+                if !batch_dup_blocked && within_narrow_skew {
                     self.active_lanes[preferred] += 1;
                     self.increment_active_hash(prefix_hash);
                     self.stats.total_assignments += 1;
@@ -1659,7 +1795,9 @@ impl DpRankAssigner {
                 let skew_cap = if exact_batch_dup {
                     min_active
                 } else {
-                    min_active.saturating_add(narrow_skew)
+                    let cached_pages = Self::cached_pages_from_match(match_bytes);
+                    min_active
+                        .saturating_add(self.large_cache_skew_limit(narrow_skew, cached_pages))
                 };
                 let best_warm = (0..world)
                     .filter(|&r| {
@@ -1985,25 +2123,53 @@ impl DpRankAssigner {
         if min_active == usize::MAX {
             let slack_ok = if let Some((warm_mask, _, match_bytes, total_bytes)) = multiplexed_match
             {
+                let deep_match =
+                    match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096;
+                let extra_slack = self.large_cache_extra_slack(
+                    allow_slack && deep_match,
+                    Self::cached_pages_from_match(match_bytes),
+                );
                 allow_slack
-                    && (match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096)
+                    && deep_match
                     && (0..world).any(|r| {
                         (warm_mask & Affinity::rank_bit(r)) != 0
-                            && self.has_affinity_capacity(r, estimated_pages, true)
+                            && self.has_affinity_capacity_with_extra_slack(
+                                r,
+                                estimated_pages,
+                                true,
+                                extra_slack,
+                            )
                     })
             } else if effective_allow_slack {
                 if let Some(a) = affinity {
-                    self.has_affinity_capacity(a.home, estimated_pages, true)
+                    let home_cached_pages =
+                        self.affinity_home_cached_pages(a.home, &content_prefixes, estimated_pages);
+                    let extra_slack = self.large_cache_extra_slack(true, home_cached_pages);
+                    self.has_affinity_capacity_with_extra_slack(
+                        a.home,
+                        estimated_pages,
+                        true,
+                        extra_slack,
+                    )
                 } else {
                     let m = self.lookup_deepest_content_match(&content_prefixes);
                     cached_content_match = Some(m);
                     m.is_some_and(|(warm_mask, _, match_bytes, total_bytes)| {
                         let deep_match =
                             match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096;
+                        let extra_slack = self.large_cache_extra_slack(
+                            deep_match,
+                            Self::cached_pages_from_match(match_bytes),
+                        );
                         deep_match
                             && (0..world).any(|r| {
                                 (warm_mask & Affinity::rank_bit(r)) != 0
-                                    && self.has_affinity_capacity(r, estimated_pages, true)
+                                    && self.has_affinity_capacity_with_extra_slack(
+                                        r,
+                                        estimated_pages,
+                                        true,
+                                        extra_slack,
+                                    )
                             })
                     })
                 }
@@ -2068,25 +2234,39 @@ impl DpRankAssigner {
 
         if let Some((warm_mask, last_rank, match_bytes, total_bytes)) = multiplexed_match {
             let deep_match = match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096;
-            let content_skew = if deep_match {
+            let cached_pages = Self::cached_pages_from_match(match_bytes);
+            let base_content_skew = if deep_match {
                 let cap = if min_active < 8 { 3 } else { 6 };
                 self.max_skew.min(cap)
             } else {
                 self.max_skew.min(2)
             };
+            let content_skew = if deep_match {
+                self.large_cache_skew_limit(base_content_skew, cached_pages)
+            } else {
+                base_content_skew
+            };
             let content_skew_limit = min_active.saturating_add(content_skew);
             let content_allow_slack = allow_slack && deep_match;
+            let content_extra_slack =
+                self.large_cache_extra_slack(content_allow_slack, cached_pages);
             let best_warm = (0..world)
                 .filter(|&r| {
                     (warm_mask & Affinity::rank_bit(r)) != 0
-                        && self.has_affinity_capacity(r, estimated_pages, content_allow_slack)
+                        && self.has_affinity_capacity_with_extra_slack(
+                            r,
+                            estimated_pages,
+                            content_allow_slack,
+                            content_extra_slack,
+                        )
                         && self.active_lanes[r] <= content_skew_limit
-                        && !is_binding(r, self.active_lanes[r])
+                        && (deep_match || !is_binding(r, self.active_lanes[r]))
                         && (deep_match
                             || !(any_below_bucket && self.active_lanes[r] >= target_bucket))
                 })
                 .min_by_key(|&r| {
                     (
+                        is_binding(r, self.active_lanes[r]),
                         self.is_kv_tight(r),
                         any_below_bucket && self.active_lanes[r] >= target_bucket,
                         self.is_heavy_prefill_rank(r),
@@ -2189,9 +2369,30 @@ impl DpRankAssigner {
             // reuse warm `alt` before cold-spilling onto a third rank. On a
             // skew override `active[alt] <= skew_limit < active[home]`, so
             // taking `alt` never raises `max(active_lanes)`.
-            let home_has_cap =
+            let home_has_cap_base =
                 self.has_affinity_capacity(preferred, estimated_pages, effective_allow_slack);
-            let home_within_skew = home_has_cap && self.active_lanes[preferred] <= skew_limit;
+            let home_within_skew_base =
+                home_has_cap_base && self.active_lanes[preferred] <= skew_limit;
+            let (home_has_cap, home_within_skew) = if home_within_skew_base {
+                (true, true)
+            } else {
+                let home_cached_pages =
+                    self.affinity_home_cached_pages(preferred, &content_prefixes, estimated_pages);
+                let home_extra_slack =
+                    self.large_cache_extra_slack(effective_allow_slack, home_cached_pages);
+                let home_skew_limit = min_active
+                    .saturating_add(self.large_cache_skew_limit(self.max_skew, home_cached_pages));
+                let has_cap = self.has_affinity_capacity_with_extra_slack(
+                    preferred,
+                    estimated_pages,
+                    effective_allow_slack,
+                    home_extra_slack,
+                );
+                (
+                    has_cap,
+                    has_cap && self.active_lanes[preferred] <= home_skew_limit,
+                )
+            };
             let batch_dup_over_bucket =
                 batch_dup && any_below_bucket && self.active_lanes[preferred] >= target_bucket;
             // Only bucket-redirect to `alt` while the session is already riding
@@ -2242,25 +2443,39 @@ impl DpRankAssigner {
             // (e.g. 4x agent runs) coalesce onto one warm rank and multi-turn
             // headerless agents return to their deepest warm prefix rank.
             let deep_match = match_bytes.saturating_mul(2) >= total_bytes || match_bytes >= 4_096;
-            let content_skew = if deep_match {
+            let cached_pages = Self::cached_pages_from_match(match_bytes);
+            let base_content_skew = if deep_match {
                 let cap = if min_active < 8 { 3 } else { 6 };
                 self.max_skew.min(cap)
             } else {
                 self.max_skew.min(2)
             };
+            let content_skew = if deep_match {
+                self.large_cache_skew_limit(base_content_skew, cached_pages)
+            } else {
+                base_content_skew
+            };
             let content_skew_limit = min_active.saturating_add(content_skew);
             let content_allow_slack = effective_allow_slack && deep_match;
+            let content_extra_slack =
+                self.large_cache_extra_slack(content_allow_slack, cached_pages);
             let best_warm = (0..world)
                 .filter(|&r| {
                     (warm_mask & Affinity::rank_bit(r)) != 0
-                        && self.has_affinity_capacity(r, estimated_pages, content_allow_slack)
+                        && self.has_affinity_capacity_with_extra_slack(
+                            r,
+                            estimated_pages,
+                            content_allow_slack,
+                            content_extra_slack,
+                        )
                         && self.active_lanes[r] <= content_skew_limit
-                        && !is_binding(r, self.active_lanes[r])
+                        && (deep_match || !is_binding(r, self.active_lanes[r]))
                         && (deep_match
                             || !(any_below_bucket && self.active_lanes[r] >= target_bucket))
                 })
                 .min_by_key(|&r| {
                     (
+                        is_binding(r, self.active_lanes[r]),
                         self.is_kv_tight(r),
                         any_below_bucket && self.active_lanes[r] >= target_bucket,
                         self.is_heavy_prefill_rank(r),

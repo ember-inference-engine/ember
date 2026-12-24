@@ -524,6 +524,9 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     if let Err(message) = parse_cache_salt_json(body) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_prefix_requirement_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
     if let Err(message) = validate_timings_json(body) {
         return Err(ProtocolError::bad_request(message));
     }
@@ -531,6 +534,7 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     // is the one parser (and one boot gate) on this route too.
     TestControls::carry(body, &mut canonical);
     carry_cache_salt(body, &mut canonical);
+    carry_prefix_requirement(body, &mut canonical);
     carry_include_timings(body, &mut canonical);
     // Every prompt gets its own canonical body. The shared body is a template:
     // only `prompt` differs, so sampling, stop and stream controls are staged
@@ -1151,6 +1155,8 @@ pub(crate) struct CompletionInput {
     pub(crate) test: TestControls,
     /// Optional request-level prefix-cache namespace salt.
     pub(crate) cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    /// Optional fail-fast prefix-cache admission guard.
+    pub(crate) prefix_requirement: PrefixRequirement,
 }
 
 /// Why a completion group could not be admitted. Pre-SSE variants are answered
@@ -1159,6 +1165,7 @@ pub(crate) enum CompletionGroupRefusal {
     Protocol(ProtocolError),
     Context(String),
     Capacity { message: String, code: &'static str },
+    PrefixCacheMiss(PrefixCacheMiss),
     Server(anyhow::Error),
 }
 
@@ -1308,6 +1315,9 @@ pub(crate) trait CompletionLaneHost {
     ) -> Option<String>;
     fn completion_pages_per_request(&self) -> i64;
     fn completion_page_tokens(&self) -> usize;
+    fn completion_exact_continue(&self) -> bool {
+        false
+    }
     #[allow(clippy::too_many_arguments)]
     fn completion_prefix_admit(
         &mut self,
@@ -1369,6 +1379,16 @@ pub(crate) trait CompletionLaneHost {
         snapshot_slot: i64,
     );
     fn completion_abandon(&mut self, ticket: Option<Ticket>, prefix_slot: i64, snapshot_slot: i64);
+    fn completion_abandon_prelaunch(
+        &mut self,
+        slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        let _ = slot;
+        self.completion_abandon(ticket, prefix_slot, snapshot_slot);
+    }
     /// Move this choice's answer counters; `token` is the name that
     /// authenticated the request, for the per-token `/metrics` series.
     fn completion_record_answer(
@@ -1411,6 +1431,10 @@ impl CompletionLaneHost for Serving {
 
     fn completion_page_tokens(&self) -> usize {
         self.page_tokens
+    }
+
+    fn completion_exact_continue(&self) -> bool {
+        self.exact_continue
     }
 
     fn completion_prefix_admit(
@@ -1523,6 +1547,11 @@ impl CompletionLaneHost for Serving {
                 lane.cache_salt,
             );
         if stored {
+            self.note_session_slot(
+                lane.session.as_deref(),
+                lane.cache_salt,
+                lane.resume.snapshot_slot,
+            );
             self.stamp_snapshot_writer(
                 lane.resume.snapshot_slot,
                 lane.slot,
@@ -1547,6 +1576,16 @@ impl CompletionLaneHost for Serving {
 
     fn completion_abandon(&mut self, ticket: Option<Ticket>, prefix_slot: i64, snapshot_slot: i64) {
         self.prefix_abandon(ticket, prefix_slot, snapshot_slot);
+    }
+
+    fn completion_abandon_prelaunch(
+        &mut self,
+        slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        self.prefix_abandon_prelaunch_lane(slot, ticket, prefix_slot, snapshot_slot);
     }
 
     fn completion_record_answer(
@@ -1617,6 +1656,20 @@ pub(crate) fn admit_completion_lane_with(
     let mut resume = admission.resume;
     let prefix_ticket = admission.ticket;
     let prefix_view = admission.view;
+    if let Some(miss) = input.prefix_requirement.check(
+        resume.prefix_len,
+        input.ids.len(),
+        host.completion_page_tokens(),
+        host.completion_exact_continue(),
+    ) {
+        host.completion_abandon_prelaunch(
+            slot as i64,
+            prefix_ticket,
+            resume.prefix_slot,
+            resume.snapshot_slot,
+        );
+        return Err(CompletionGroupRefusal::PrefixCacheMiss(miss));
+    }
     let restored = resume.prefix_len / host.completion_page_tokens().max(1);
     // This arm still reserves the full prompt + `max_tokens` window. The page
     // table row IS restaged on every decode launch (`decode_batch` stages
@@ -1706,6 +1759,7 @@ pub(crate) fn admit_completion_lane_with(
         grammar: None,
         tool: false,
         native: None,
+        packed_mask: None,
         reasoning_expected: input.reasoning_expected,
         cache_salt: input.cache_salt,
         logprob_answer_started: true,
@@ -2148,9 +2202,15 @@ pub(crate) fn completion_refusal_error(refusal: CompletionGroupRefusal) -> anyho
         CompletionGroupRefusal::Context(message) => {
             anyhow::anyhow!("completion admission refused: {message}")
         }
-        CompletionGroupRefusal::Capacity { message, .. } => {
-            anyhow::anyhow!("completion admission capacity: {message}")
+        CompletionGroupRefusal::Capacity { message, code } => {
+            anyhow::anyhow!("completion admission capacity ({code}): {message}")
         }
+        CompletionGroupRefusal::PrefixCacheMiss(miss) => anyhow::anyhow!(
+            "prefix cache miss: cached {} of {} prompt tokens (required >= {})",
+            miss.cached_tokens,
+            miss.prompt_tokens,
+            miss.required_tokens
+        ),
         CompletionGroupRefusal::Server(error) => error,
     }
 }

@@ -45,8 +45,10 @@ use super::{
 /// checkpoint from a peer rank in Wide mode (4 pages = 512 tokens).
 pub(crate) const DEFAULT_WIDE_HYDRATION_MIN_GAIN_TOKENS: usize = 512;
 /// Default upper bound on estimated single-request Wide P2P hydration latency
-/// (`25 ms`; a 64k-token / 512-page transfer at 27.0 GB/s is ~2.3 ms).
-pub(crate) const DEFAULT_WIDE_HYDRATION_MAX_TRANSFER_US: u64 = 25_000;
+/// (`40 ms`). A 1M-token DSV41 checkpoint costs about 35 ms at 27 GB/s
+/// or 38 ms at 24.7 GB/s. Keep a separate bound on peer occupancy even
+/// when recomputing the prefix would be much slower.
+pub(crate) const DEFAULT_WIDE_HYDRATION_MAX_TRANSFER_US: u64 = 40_000;
 /// Conservative single-rank DP4 cold-prefill throughput floor (tokens/ms) used
 /// to verify that P2P hydration strictly beats local recomputation.
 pub(crate) const DEFAULT_WIDE_PREFILL_TOKENS_PER_MS: f64 = 16.0;
@@ -1726,6 +1728,137 @@ mod tests {
             plan_wide_peer_hydration(&aligned, Some(2), 1, 3, 4, 0, &empty, 6, geom, policy,)
                 .unwrap(),
             WidePeerHydrationDecision::Hydrate { .. }
+        ));
+    }
+
+    #[test]
+    fn wide_peer_hydration_accepts_million_token_prefix_above_legacy_25ms_ceiling() {
+        let geom = TransferGeometry::dsv41_gen4_measured();
+        let tokens = 1_048_576usize;
+        let pages = tokens / geom.page_tokens;
+        assert_eq!(pages, 8_192);
+        let blocks: Vec<BlockDigest> = (0..pages as u64).map(digest).collect();
+        let cp = ParkedCheckpoint {
+            checkpoint_id: 0x1_000_000,
+            owner_rank: 0,
+            parked_tokens: tokens,
+            block_digests: blocks,
+            tail_tokens: Vec::new(),
+            page_ids: (0..pages as u32).collect(),
+            has_snapshot_row: true,
+        };
+        let empty = BTreeSet::new();
+        let free_pages = pages + WidePeerHydrationPolicy::default().min_free_pages_headroom;
+
+        // Regression proof: the legacy 25 ms ceiling refused this exact 1M
+        // shared prefix despite a ~65 s conservative local prefill cost.
+        let legacy = WidePeerHydrationPolicy {
+            max_transfer_us: 25_000,
+            ..WidePeerHydrationPolicy::default()
+        };
+        let legacy_decision =
+            plan_wide_peer_hydration(&cp, Some(2), 2, 3, 4, 0, &empty, free_pages, geom, legacy)
+                .unwrap();
+        let (estimated_us, max_transfer_us) = match legacy_decision {
+            WidePeerHydrationDecision::Decline(
+                WidePeerHydrationRejection::ExceedsTransferBudget {
+                    estimated_us,
+                    max_transfer_us,
+                },
+            ) => (estimated_us, max_transfer_us),
+            other => {
+                panic!("legacy 25 ms policy must decline a 1M-token Gen4 transfer: {other:?}")
+            }
+        };
+        assert!(estimated_us > 25_000, "estimated_us={estimated_us}");
+        assert_eq!(max_transfer_us, 25_000);
+
+        // Default policy accepts the same transfer: the profitability gate
+        // (P2P vs local prefill) and headroom gate still pass, while the hard
+        // ceiling is now above the measured 1M transfer cost.
+        let WidePeerHydrationDecision::Hydrate {
+            plan,
+            hit_tokens,
+            saved_tokens,
+            estimated_prefill_us,
+            ..
+        } = plan_wide_peer_hydration(
+            &cp,
+            Some(2),
+            2,
+            3,
+            4,
+            0,
+            &empty,
+            free_pages,
+            geom,
+            WidePeerHydrationPolicy::default(),
+        )
+        .unwrap()
+        else {
+            panic!("default policy must hydrate a profitable 1M shared prefix");
+        };
+        assert_eq!(hit_tokens, tokens);
+        assert_eq!(saved_tokens, tokens);
+        assert_eq!(plan.page_copies.len(), pages);
+        assert!(plan.estimated_us > 25_000);
+        assert!(plan.estimated_us <= DEFAULT_WIDE_HYDRATION_MAX_TRANSFER_US);
+        assert!(plan.estimated_us < estimated_prefill_us);
+
+        // Profitability alone would still admit a slow peer at ~234 ms.
+        for (gb_s, accept) in [(24.7, true), (4.0, false)] {
+            let decision = plan_wide_peer_hydration(
+                &cp,
+                Some(2),
+                2,
+                3,
+                4,
+                0,
+                &empty,
+                free_pages,
+                TransferGeometry {
+                    peer_bandwidth_gb_s: gb_s,
+                    ..geom
+                },
+                WidePeerHydrationPolicy::default(),
+            )
+            .unwrap();
+            if accept {
+                assert!(matches!(
+                    decision,
+                    WidePeerHydrationDecision::Hydrate { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    decision,
+                    WidePeerHydrationDecision::Decline(
+                        WidePeerHydrationRejection::ExceedsTransferBudget { .. }
+                    )
+                ));
+            }
+        }
+
+        // The explicit policy cap is still honored fail-closed.
+        assert!(matches!(
+            plan_wide_peer_hydration(
+                &cp,
+                Some(2),
+                2,
+                3,
+                4,
+                0,
+                &empty,
+                free_pages,
+                geom,
+                WidePeerHydrationPolicy {
+                    max_transfer_us: plan.estimated_us.saturating_sub(1),
+                    ..WidePeerHydrationPolicy::default()
+                },
+            )
+            .unwrap(),
+            WidePeerHydrationDecision::Decline(
+                WidePeerHydrationRejection::ExceedsTransferBudget { .. }
+            )
         ));
     }
 

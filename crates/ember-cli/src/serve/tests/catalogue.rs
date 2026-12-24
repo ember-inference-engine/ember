@@ -280,7 +280,7 @@ fn a_seed_report_is_one_sets_pair() {
 
 /// The pre-`/health` tier is the state rungs a first turn names (the init
 /// choices, one snapshot, the prebuilt restore) and the 4k rung: the boot
-/// budget moved every other state width, `resume*`, the other prefill rungs,
+/// budget moved rank-local alternatives, `resume*`, the other prefill rungs,
 /// vision/audio and every speculative shape behind `/health`.
 #[test]
 fn the_pre_health_tier_is_the_first_turn_state_and_prefill_4096() {
@@ -330,10 +330,8 @@ fn the_pre_health_tier_is_the_first_turn_state_and_prefill_4096() {
         .map(|seed| seed.name.as_str())
         .collect();
     assert!(
-        deferred
-            .iter()
-            .any(|name| name.starts_with("init") && !first.contains(name)),
-        "an unused init width seeds after /health: {deferred:?}"
+        !deferred.iter().any(|name| name.starts_with("init")),
+        "the reference rank-local INIT is already in tier one: {deferred:?}"
     );
     assert!(
         deferred.iter().any(|name| name.starts_with("resume")),
@@ -401,6 +399,40 @@ fn the_boot_line_repeats_the_health_counts() {
     }
 }
 
+#[test]
+fn catalogue_keeps_distinct_state_selectors_and_encoder_only_prefill() {
+    use crate::contract_stage::kind;
+    let mut serving = replay_serving(false, &[], false);
+    serving.contracts.model.graphs = vec![
+        transfer_graph("init8-no-mtp", kind::INIT),
+        transfer_graph("init1", kind::INIT),
+        transfer_graph("init", kind::INIT),
+        transfer_graph("init4", kind::INIT),
+        transfer_graph("snapshot2-no-mtp", kind::SNAPSHOT),
+        transfer_graph("snapshot16-no-mtp", kind::SNAPSHOT),
+        transfer_graph("snapshot8-no-mtp", kind::SNAPSHOT),
+        transfer_graph("restore1x8", kind::RESTORE),
+        transfer_graph("restore1x2", kind::RESTORE),
+        transfer_graph("restore1-no-mtp", kind::RESTORE),
+        transfer_graph("prefill4096", kind::PREFILL),
+        transfer_graph("terminal_prefill4096", kind::TERMINAL_PREFILL),
+    ];
+    let plan = serving.catalogue_seed_plan();
+    let tier = |name: &str| plan.iter().find(|s| s.name == name).map(|s| s.deferred);
+    for name in ["init8-no-mtp", "init1", "snapshot2-no-mtp", "restore1x2"] {
+        assert_eq!(tier(name), Some(false), "{name}");
+    }
+    for name in ["init", "snapshot16-no-mtp"] {
+        assert_eq!(tier(name), Some(true), "{name}");
+    }
+    for name in ["init4", "snapshot8-no-mtp", "restore1x8", "restore1-no-mtp"] {
+        assert_eq!(tier(name), None, "{name}");
+    }
+    for name in ["prefill4096", "terminal_prefill4096"] {
+        assert!(tier(name).is_some(), "text deferral needs {name}");
+    }
+}
+
 /// The deferred pass orders the graphs a first request is most likely to
 /// name first: the one-lane speculative family the controller opens with,
 /// `resume*`, the remaining state widths, the prefill rungs by size, the
@@ -409,7 +441,13 @@ fn the_boot_line_repeats_the_health_counts() {
 fn the_deferred_tier_is_ordered_by_likely_first_use() {
     use crate::contract_stage::kind;
     use crate::serve::ladder::SeedPriority;
-    let serving = catalogue_serving(true);
+    let mut serving = catalogue_serving(true);
+    // A distinct rank-local INIT exercises the deferred state band.
+    serving
+        .contracts
+        .model
+        .graphs
+        .push(transfer_graph("init", kind::INIT));
     let plan = serving.catalogue_seed_plan();
     let deferred: Vec<&crate::serve::ladder::CatalogueSeed> =
         plan.iter().filter(|seed| seed.deferred).collect();

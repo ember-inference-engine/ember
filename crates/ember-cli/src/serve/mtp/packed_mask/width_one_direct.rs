@@ -110,34 +110,28 @@ pub(super) fn fill_width_one_masks(
         );
         let slot = usize::try_from(live.slot)
             .with_context(|| format!("width-1 mask lane has negative slot {}", live.slot))?;
-        let Some(mask_lane) = live
-            .native
-            .as_mut()
-            .and_then(|native| native.mask.as_deref_mut())
-        else {
+        let live_slot = live.slot;
+        let Some(mask_lane) = live.packed_mask_mut() else {
             continue;
         };
         mask_lane.catch_up(
             &state.vocabulary,
             &state.tokenizer,
-            (live.slot, generation),
+            (live_slot, generation),
             &lane.lane.text,
         )?;
         if mask_lane.retired {
             continue;
         }
         state.scratch_tail_ones_from = state.scratch_tail_ones_from.max(words);
-        let masks = state
-            .vocabulary
-            .prepare_draft_masks(
-                &mask_lane.parser,
-                &mask_lane.undecoded,
-                &mask_lane.stop_ids,
-                &[],
+        let masks = mask_lane
+            .fill_width_one_row(
+                &state.vocabulary,
+                &state.structured_vocab,
                 &mut state.scratch[..words],
                 words,
             )
-            .map_err(|error| anyhow::anyhow!("width-1 DSML slot {slot}: {}", error.message))?;
+            .with_context(|| format!("width-1 mask slot {slot}"))?;
         match masks {
             DraftMaskRows::AllOnes => {}
             DraftMaskRows::StopsOnly(_) => {

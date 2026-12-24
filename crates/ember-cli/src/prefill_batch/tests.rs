@@ -68,6 +68,9 @@ fn only_a_signed_wide_prefill_row_is_a_candidate() {
     let rows = vec![
         execution("prefill4096", "prefill", 1, 4096, 0),
         execution("decode32", "decode", 32, 1, 0),
+        execution("coexec_cp2_prefill2048", "prefill", 1, 2048, 0),
+        // Unsupported narrow spellings must stay out even if batchable.
+        execution("narrow-coexec_cp2_prefill2048", "prefill", 2, 2048, 0),
         execution("prefill8192", "prefill", 32, 8192, 9000),
         execution("prefill512", "prefill", 8, 512, 0),
     ];
@@ -81,12 +84,35 @@ fn only_a_signed_wide_prefill_row_is_a_candidate() {
         ],
         "batch_capacity: 1 and decode rows are not prefill cohort candidates"
     );
+    assert!(BatchGraph::from_execution_narrow(&rows).is_empty());
     assert_eq!(
         BatchGraph::from_execution(&rows[..2]).len(),
         0,
         "a batch-1 package has no candidate at all"
     );
     let mut terminal = rows.clone();
+    terminal.push(execution(
+        "coexec_terminal_prefill512",
+        "terminal_prefill",
+        1,
+        512,
+        0,
+    ));
+    assert_eq!(BatchGraph::from_execution(&terminal), candidates);
+    let coexec_packed = BatchGraph::coexec_packed_terminal_from_name(
+        "coexec_packed_terminal_prefill-b4-w512-p512",
+        Some(true),
+    )
+    .expect("valid coexec packed terminal descriptor");
+    assert_eq!(
+        coexec_packed.launch_name(true),
+        Some("coexec_packed_terminal_prefill-b4-w512-p512")
+    );
+    assert_eq!(
+        coexec_packed.launch_name(false),
+        None,
+        "terminal-only coexec packed graph must never match encoder-only (sample=false) launches"
+    );
     terminal.push(execution(
         "terminal_prefill8192",
         "terminal_prefill",

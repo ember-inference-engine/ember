@@ -120,9 +120,10 @@ pub(crate) use self::parse::parse_engram;
 pub use self::read::DirectGraphRaw;
 pub(crate) use self::schema::engram_encoding_geometry;
 pub use self::validate::{
-    is_cp_decode_graph_name, is_narrow_graph_name, is_served_graph_name,
-    strip_cp_decode_graph_prefix, strip_logical_decode_graph_prefix, strip_narrow_graph_prefix,
-    unserved_graphs, UnservedGraph, NARROW_GRAPH_PREFIX,
+    cp4_terminal_prefill_capacity, is_cp_decode_graph_name, is_narrow_graph_name,
+    is_served_graph_name, parse_coexec_packed_terminal_prefill, strip_cp_decode_graph_prefix,
+    strip_logical_decode_graph_prefix, strip_narrow_graph_prefix, unserved_graphs, UnservedGraph,
+    NARROW_GRAPH_PREFIX,
 };
 
 /// Payload carrier version this build reads.

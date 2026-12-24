@@ -337,8 +337,7 @@ fn setup_frames(
 ) {
     let ring_consumed = Arc::new(AtomicU64::new(0));
     let error = Arc::new(ErrorSlots::new());
-    let stats: Arc<[Stats; STAGING_FRAMES]> =
-        Arc::new(std::array::from_fn(|_| Stats::default()));
+    let stats: Arc<[Stats; STAGING_FRAMES]> = Arc::new(std::array::from_fn(|_| Stats::default()));
     let setup = WorkerSetup {
         layer,
         geometry,
@@ -386,13 +385,7 @@ impl FrameTransfer for RecordingTransfer {
         Ok(())
     }
 
-    fn upload(
-        &self,
-        _dst: u64,
-        _src: *const u8,
-        bytes: usize,
-        what: &'static str,
-    ) -> Result<()> {
+    fn upload(&self, _dst: u64, _src: *const u8, bytes: usize, what: &'static str) -> Result<()> {
         assert!(bytes > 0, "a zero-byte upload is not enqueued");
         self.calls.borrow_mut().push(what);
         Ok(())
@@ -586,13 +579,7 @@ impl FrameTransfer for PairRecordingTransfer {
         Ok(())
     }
 
-    fn upload(
-        &self,
-        _dst: u64,
-        _src: *const u8,
-        _bytes: usize,
-        _what: &'static str,
-    ) -> Result<()> {
+    fn upload(&self, _dst: u64, _src: *const u8, _bytes: usize, _what: &'static str) -> Result<()> {
         panic!("PairRecordingTransfer expects fused upload_pair, not separate upload");
     }
 
@@ -807,15 +794,9 @@ fn an_8192_token_job_gathers_every_compact_row() {
     // once, and a source shorter than the gather would fail the job.
     let weights = plane(rows, 8);
     let scales = plane(rows, 2);
-    let source = ember_core::engram::RowSource::ram(
-        1,
-        rows as u64,
-        8,
-        2,
-        weights.clone(),
-        scales.clone(),
-    )
-    .expect("source");
+    let source =
+        ember_core::engram::RowSource::ram(1, rows as u64, 8, 2, weights.clone(), scales.clone())
+            .expect("source");
     // Reversed ids name every compact row exactly once, so a gather that
     // ignored the ring and copied the plane in order cannot pass.
     let ids: Vec<i64> = (0..rows).map(|index| (rows - 1 - index) as i64).collect();
@@ -1065,7 +1046,11 @@ fn ef885_window_ids_vs_pinned_graph_equation() {
                         assert_eq!(host, -1);
                         assert!(graph >= 0);
                         if image == 0 {
-                            eprintln!("first OOV pos={} layer={} head={head} host={host} graph={graph}",start+idx,t.layer);
+                            eprintln!(
+                                "first OOV pos={} layer={} head={head} host={host} graph={graph}",
+                                start + idx,
+                                t.layer
+                            );
                         }
                         image += 1;
                     }
@@ -1701,8 +1686,7 @@ fn a_failed_gather_zeroes_the_plane_and_publishes_a_failure() {
     let geometry = small_geometry(heads, rows);
     let weights = plane(8, 8);
     let scales = plane(8, 2);
-    let source =
-        ember_core::engram::RowSource::ram(1, 8, 8, 2, weights, scales).expect("source");
+    let source = ember_core::engram::RowSource::ram(1, 8, 8, 2, weights, scales).expect("source");
     // 100 is outside the 8-row source: `stage_ids` must fail.
     let ids = vec![100i64; rows];
     let mut ring = vec![0i64; rows + 1];
@@ -2307,7 +2291,11 @@ fn mailbox_ring_scratch_reuses_allocation_and_interns_ticket_graph() {
         &mut scratch,
     )
     .expect("job 2");
-    assert_eq!(scratch.as_ptr(), ptr_after_1, "ring scratch reused in place");
+    assert_eq!(
+        scratch.as_ptr(),
+        ptr_after_1,
+        "ring scratch reused in place"
+    );
     assert_eq!(scratch.capacity(), cap_after_1);
     assert_eq!(ring_consumed.load(Ordering::Acquire), 2);
     assert_eq!(
@@ -2378,7 +2366,7 @@ fn wait_predictor_tracks_rolling_min_and_separates_row_buckets() {
     let mut pred = WaitPredictor::default();
     assert!(pred.spin_window(768).is_none());
 
-    // Single observation wakes SPIN_LEAD ahead of the floor and spans MIN_PREDICTED_SPIN.
+    // A single observation keeps the conservative 120 us lead.
     pred.record(768, 800_000);
     let (wake, end) = pred.spin_window(768).expect("warm decode bucket");
     assert_eq!(wake, Duration::from_micros(680));
@@ -2412,7 +2400,7 @@ fn wait_predictor_tracks_rolling_min_and_separates_row_buckets() {
         pred.record(768, 2_000_000);
     }
     let (shifted_wake, shifted_end) = pred.spin_window(768).expect("shifted bucket");
-    assert_eq!(shifted_wake, Duration::from_micros(1_880));
+    assert_eq!(shifted_wake, Duration::from_micros(1_960));
     assert_eq!(shifted_end, shifted_wake + MIN_PREDICTED_SPIN);
 }
 
@@ -2434,7 +2422,11 @@ fn engram_gather_counters_integer_buckets_match_f64_cumulative_bounds_and_roundt
         samples.push(b + 1);
     }
     for (idx, &ns) in samples.iter().enumerate() {
-        let rows = if idx % 3 == 0 { 0 } else { (idx as u64 + 1) * 24 };
+        let rows = if idx % 3 == 0 {
+            0
+        } else {
+            (idx as u64 + 1) * 24
+        };
         let faults = if idx % 5 == 0 { 2 } else { 0 };
         counters.observe(ns, rows, faults);
 
@@ -2547,7 +2539,9 @@ fn early_signal_publishes_staging_flag_and_graph_rows_cache_reuses_entries() {
     // `process_job_with_state(..., signal_early = true)` signals staging_flag
     // directly on the non-prefetch, non-trace success path and updates counters.
     let geometry = small_geometry(4, 16);
-    let weights: Vec<u8> = (0..32usize).flat_map(|r| [(r as u8).wrapping_mul(7); 8]).collect();
+    let weights: Vec<u8> = (0..32usize)
+        .flat_map(|r| [(r as u8).wrapping_mul(7); 8])
+        .collect();
     let scales: Vec<u8> = (0..32usize).flat_map(|r| [(r as u8) ^ 0x5A; 2]).collect();
     let mut source =
         ember_core::engram::RowSource::ram(1, 32, 8, 2, weights.clone(), scales.clone()).unwrap();
@@ -2618,21 +2612,21 @@ fn early_signal_publishes_staging_flag_and_graph_rows_cache_reuses_entries() {
     );
 }
 
+fn dummy_job(seq: i64) -> Job {
+    Job {
+        sequence: seq,
+        rows: seq as usize,
+        generation: seq as u32,
+        frame: (seq as usize) & 1,
+        cancel_generation: 0,
+        ids: None,
+        prefetch: None,
+        coalesce: CoalesceHint::Auto,
+    }
+}
+
 #[test]
 fn spsc_job_channel_preserves_order_rendezvous_and_close_semantics() {
-    fn dummy_job(seq: i64) -> Job {
-        Job {
-            sequence: seq,
-            rows: seq as usize,
-            generation: seq as u32,
-            frame: (seq as usize) & 1,
-            cancel_generation: 0,
-            ids: None,
-            prefetch: None,
-            coalesce: CoalesceHint::Auto,
-        }
-    }
-
     // 1. Bounded SPSC ring (`STAGING_FRAMES`) burst + idle wakeups + drain on close.
     let (tx, rx) = job_channel(STAGING_FRAMES);
     let consumer = thread::spawn(move || {
@@ -2675,6 +2669,43 @@ fn spsc_job_channel_preserves_order_rendezvous_and_close_semantics() {
     let (tx_dead, rx_dead) = job_channel(STAGING_FRAMES);
     drop(rx_dead);
     assert!(tx_dead.send(dummy_job(1)).is_err());
+}
+
+#[test]
+fn job_receiver_spin_budget_stays_high_for_burst_and_drops_after_idle_park() {
+    // An observed backlog behind the popped item keeps the active spin budget.
+    let (tx, rx) = job_channel(STAGING_FRAMES);
+    tx.send(dummy_job(1)).expect("first queued job");
+    tx.send(dummy_job(2)).expect("backlog job");
+    rx.recv_spin.set(WORKER_IDLE_RECV_SPINS);
+    assert_eq!(rx.recv().expect("first pop").sequence, 1);
+    assert_eq!(rx.recv_spin.get(), WORKER_RECV_SPINS);
+    assert_eq!(rx.recv().expect("second pop").sequence, 2);
+
+    // A receive that actually parks on an empty queue lowers the next empty
+    // check's probe budget, so quiet inter-step gaps stop burning 1024 pauses.
+    let (tx, rx) = job_channel(1);
+    let consumer = thread::spawn(move || {
+        let job = rx.recv().expect("woken job");
+        assert_eq!(job.sequence, 7);
+        rx
+    });
+    // Observe the flag under the park mutex: the consumer has released it
+    // inside wait(), not merely announced its intention to park.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let guard = tx.queue.park_mu.lock().unwrap();
+        if tx.queue.consumer_parked.load(Ordering::Acquire) {
+            break;
+        }
+        drop(guard);
+        assert!(Instant::now() < deadline, "receiver never parked");
+        thread::yield_now();
+    }
+    tx.send(dummy_job(7)).expect("wake parked receiver");
+    let rx = consumer.join().expect("consumer joined");
+    assert_eq!(rx.recv_spin.get(), WORKER_IDLE_RECV_SPINS);
+    drop(tx);
 }
 
 #[test]
@@ -2738,15 +2769,9 @@ fn offloaded_hash_window_reuses_worker_scratch_and_matches_ready_ids() {
         scales.clone(),
     )
     .expect("offload source");
-    let mut source_sync = ember_core::engram::RowSource::ram(
-        table.layer,
-        max_row as u64,
-        8,
-        2,
-        weights,
-        scales,
-    )
-    .expect("sync source");
+    let mut source_sync =
+        ember_core::engram::RowSource::ram(table.layer, max_row as u64, 8, 2, weights, scales)
+            .expect("sync source");
     let geometry = small_geometry(table.staged_heads(), rows);
 
     let slot_offload = Arc::new(PrefetchSlot::new(0));

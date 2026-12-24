@@ -1367,8 +1367,11 @@ impl Serving {
         self.reserved_snapshots.remove(&row);
         if let Err(reason) = stored {
             self.reply_skip(lane.slot, reason);
-        } else if verified {
-            self.stamp_snapshot_writer(row, lane.slot, lane.resume.generation);
+        } else {
+            self.note_session_slot(lane.session.as_deref(), lane.cache_salt, row);
+            if verified {
+                self.stamp_snapshot_writer(row, lane.slot, lane.resume.generation);
+            }
         }
     }
 
@@ -1565,6 +1568,7 @@ impl Serving {
             &mut self.cached,
             self.page_tokens,
             capacity_pages,
+            Some(&self.continuations),
             now_ms,
             plan.key,
             row,
@@ -1829,6 +1833,12 @@ impl Serving {
         {
             return false;
         }
+        if self
+            .pinned_anchor_protected_slots()
+            .is_some_and(|pins| pins.contains(&parent))
+        {
+            return false;
+        }
         let mut released = Vec::new();
         let merged = merge_interior_slot(&mut self.cached, parent, &mut released);
         self.note_row_releases(&released);
@@ -1857,6 +1867,12 @@ impl Serving {
             .cached
             .iter()
             .any(|entry| entry.slot == slot && !entry.in_use && entry.shared_readers == 0)
+        {
+            return false;
+        }
+        if self
+            .pinned_anchor_protected_slots()
+            .is_some_and(|pins| pins.contains(&slot))
         {
             return false;
         }
@@ -2314,8 +2330,8 @@ impl Serving {
         // ladder retries it, a finished lane has nothing to retry with.
         if row_header.status == 3 {
             return Ok(Some(format!(
-                "the package refused the transfer (status 3, error {})",
-                row_header.error
+                "the package refused the transfer (status 3, {})",
+                row_header.error_detail()
             )));
         }
         Ok(state_transfer_refusal(kind, &resume, &row_header, facts)
@@ -2337,7 +2353,7 @@ mod tests {
     ) -> CachedPrefix {
         let pages = 1 + (seq as usize % 5);
         let key = PackageIdentity::new(crate::prefix_cache::PrefixIdentity {
-            tokens: vec![1u32; pages * 128],
+            tokens: vec![1u32; pages * 128].into(),
             render: crate::prefix_cache::RenderIdentity {
                 style: 0,
                 thinking: false,

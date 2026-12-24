@@ -7,22 +7,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Two-stage bounded adaptive spin before parking on the condvar, shaped by
-/// the gate's [`SpinBudget`] (200 µs tight / 1 ms total):
-/// 1. Tight `spin_loop` up to `spin.tight` catches lockstep arrivals on
-///    dedicated TP cores in nanoseconds with zero syscalls.
-/// 2. Cooperative `yield_now` up to `spin.total` avoids burning CPU on
-///    oversubscribed cores while still re-syncing after a brief preemption
-///    (~60-120 us condvar wake tail) instead of falling into a sustained
-///    futex-convoy loop.
-///
-/// The tight phase reads the clock once every `SPIN_CHECK_STRIDE` iterations.
-const SPIN_CHECK_STRIDE: u32 = 32;
 const GATE_FLAG_ABORTED: u64 = 1 << 0;
 const GATE_FLAG_FAILED: u64 = 1 << 1;
 const GATE_FLAG_SLOW: u64 = 1 << 2;
 const GATE_FLAG_RELEASING: u64 = 1 << 3;
 const GATE_GEN_SHIFT: u32 = 4;
+
+/// Packed atomic state for [`LaunchGate::copy_barrier`]:
+/// `(epoch << 18) | ABORTED(1<<17) | PARKED(1<<16) | waiting(0..65535)`.
+/// Allows both pre-submit and post-drain peer-copy barriers to complete with
+/// zero mutex acquisitions on the steady spinning path while remaining
+/// linearizable with condvar parking, timeout, and abort.
+const COPY_WAIT_MASK: u64 = 0xFFFF;
+const COPY_FLAG_PARKED: u64 = 1 << 16;
+const COPY_FLAG_ABORTED: u64 = 1 << 17;
+const COPY_EPOCH_SHIFT: u32 = 18;
 
 const BANK_EMPTY: u8 = 0;
 const BANK_WRITING: u8 = 1;
@@ -289,8 +288,9 @@ struct GateFastState {
     word: AtomicU64,
     /// Double-buffered arrival & release banks indexed by `(generation & 1)`.
     banks: [FastBank; 2],
-    /// Monotonic epoch incremented on each completed `copy_barrier`.
-    copy_epoch: AtomicU64,
+    /// Packed lock-free state for `copy_barrier`:
+    /// `(epoch << 18) | ABORTED(1<<17) | PARKED(1<<16) | waiting(0..65535)`.
+    copy_state: AtomicU64,
 }
 
 /// What one gated launch is: the wave (or single-request) generation, the
@@ -659,9 +659,6 @@ struct GateState {
     arrival: Option<Arrival>,
     peer_arrived: bool,
     released_peer: bool,
-    copy_waiting: usize,
-    copy_parked: usize,
-    copy_epoch: u64,
     /// When the last arriver released the previous generation. A waiter of
     /// that generation reads it before any later release: the next
     /// generation needs this waiter's own arrival.
@@ -712,6 +709,10 @@ impl LaunchGate {
         on_copy_fault: Option<fn(&str)>,
         spin: SpinBudget,
     ) -> Arc<Self> {
+        assert!(
+            degree <= COPY_WAIT_MASK as usize,
+            "LaunchGate degree {degree} exceeds copy_barrier capacity {COPY_WAIT_MASK}"
+        );
         Arc::new(Self {
             id: NEXT_LAUNCH_GATE_ID.fetch_add(1, Ordering::Relaxed),
             degree,
@@ -731,7 +732,7 @@ impl LaunchGate {
             fast: GateFastState {
                 word: AtomicU64::new(0),
                 banks: [FastBank::new(), FastBank::new()],
-                copy_epoch: AtomicU64::new(0),
+                copy_state: AtomicU64::new(0),
             },
             copy_catalog: Mutex::new(HashMap::new()),
             copy_catalog_version: AtomicU64::new(0),
@@ -745,9 +746,6 @@ impl LaunchGate {
                 arrival: None,
                 peer_arrived: false,
                 released_peer: false,
-                copy_waiting: 0,
-                copy_parked: 0,
-                copy_epoch: 0,
                 released_at: None,
             }),
             cv: Condvar::new(),
@@ -835,6 +833,9 @@ impl LaunchGate {
         let mut flags = 0u64;
         if state.aborted.is_some() {
             flags |= GATE_FLAG_ABORTED | GATE_FLAG_SLOW;
+            self.fast
+                .copy_state
+                .fetch_or(COPY_FLAG_ABORTED, Ordering::Release);
         }
         if state.failed.is_some() {
             flags |= GATE_FLAG_FAILED | GATE_FLAG_SLOW;
@@ -1061,6 +1062,85 @@ impl LaunchGate {
     fn copy_barrier(&self, rank: usize, id: LaunchIdentity, submitted: bool) -> anyhow::Result<()> {
         let entered = Instant::now();
         let deadline = entered + self.copy_timeout;
+        let degree_u64 = self.degree as u64;
+
+        // Lock-free atomic arrival: increments `waiting` in the current epoch,
+        // or rolls `(epoch + 1) << COPY_EPOCH_SHIFT` (clearing `waiting` and
+        // `COPY_FLAG_PARKED`) when the final rank arrives. Zero mutex
+        // acquisitions on the steady non-parking path.
+        let (epoch, is_last, had_parked) = loop {
+            let cur = self.fast.copy_state.load(Ordering::Acquire);
+            if (cur & COPY_FLAG_ABORTED) != 0
+                || (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0
+            {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+                if let Some(error) = &state.aborted {
+                    return Err(error.clone().into());
+                }
+                continue;
+            }
+            let epoch = cur >> COPY_EPOCH_SHIFT;
+            let waiting = cur & COPY_WAIT_MASK;
+            let next_waiting = waiting + 1;
+            if next_waiting == degree_u64 {
+                let next_word = epoch.wrapping_add(1) << COPY_EPOCH_SHIFT;
+                if self
+                    .fast
+                    .copy_state
+                    .compare_exchange_weak(cur, next_word, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break (epoch, true, (cur & COPY_FLAG_PARKED) != 0);
+                }
+            } else {
+                let next_word = cur + 1;
+                if self
+                    .fast
+                    .copy_state
+                    .compare_exchange_weak(cur, next_word, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break (epoch, false, false);
+                }
+            }
+        };
+
+        if is_last {
+            if had_parked {
+                // Synchronize with any rank setting `COPY_FLAG_PARKED` under
+                // `self.state` before signaling `self.cv` so no wakeup is lost.
+                let _guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
+                drop(_guard);
+                self.cv.notify_all();
+            }
+            return Ok(());
+        }
+
+        if !self.copy_timeout.is_zero() && !self.spin.is_zero() {
+            let mut backoff = self.spin.backoff(entered, deadline);
+            loop {
+                let cur = self.fast.copy_state.load(Ordering::Acquire);
+                if (cur & COPY_FLAG_ABORTED) != 0
+                    || (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0
+                {
+                    break;
+                }
+                if (cur >> COPY_EPOCH_SHIFT) != epoch {
+                    return Ok(());
+                }
+                if !backoff() {
+                    break;
+                }
+            }
+        }
+
+        // Slow path: spin window elapsed (or spin disabled) or gate aborted.
         let mut state = self
             .state
             .lock()
@@ -1068,107 +1148,101 @@ impl LaunchGate {
         if let Some(error) = &state.aborted {
             return Err(error.clone().into());
         }
-        let epoch = state.copy_epoch;
-        state.copy_waiting += 1;
-        if state.copy_waiting == self.degree {
-            state.copy_waiting = 0;
-            state.copy_epoch += 1;
-            self.fast
-                .copy_epoch
-                .store(state.copy_epoch, Ordering::Release);
-            let wake_cv = state.copy_parked > 0;
-            drop(state);
-            if wake_cv {
-                self.cv.notify_all();
+        // Mark `COPY_FLAG_PARKED` strictly on `epoch` while holding `self.state`
+        // so the last arriver either already advanced `epoch` (observed below)
+        // or observes `had_parked == true` and synchronizes on `self.state`
+        // before calling `cv.notify_all()`.
+        loop {
+            let cur = self.fast.copy_state.load(Ordering::Acquire);
+            if (cur & COPY_FLAG_ABORTED) != 0 {
+                if let Some(error) = &state.aborted {
+                    return Err(error.clone().into());
+                }
+                return Err(
+                    LaunchGateError::Aborted(format!("peer-copy barrier {id} aborted")).into(),
+                );
             }
-            return Ok(());
-        }
-        if !self.copy_timeout.is_zero() && !self.spin.is_zero() {
-            drop(state);
-            let tight_until = (entered + self.spin.tight).min(deadline);
-            let spin_until = (entered + self.spin.total).min(deadline);
-            let mut iter = 0u32;
-            let mut yielding = false;
-            loop {
-                if self.fast.copy_epoch.load(Ordering::Acquire) != epoch {
-                    if (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0 {
-                        break;
-                    }
-                    return Ok(());
-                }
-                if (self.fast.word.load(Ordering::Acquire) & GATE_FLAG_ABORTED) != 0 {
-                    break;
-                }
-                if yielding {
-                    if Instant::now() >= spin_until {
-                        break;
-                    }
-                    std::thread::yield_now();
-                } else {
-                    iter = iter.wrapping_add(1);
-                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                        let now = Instant::now();
-                        if now >= spin_until {
-                            break;
-                        }
-                        if now >= tight_until {
-                            yielding = true;
-                            std::thread::yield_now();
-                            continue;
-                        }
-                    }
-                    std::hint::spin_loop();
-                }
+            if (cur >> COPY_EPOCH_SHIFT) != epoch {
+                return Ok(());
             }
-            state = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
-        }
-        if let Some(error) = &state.aborted {
-            return Err(error.clone().into());
-        }
-        if state.copy_epoch != epoch {
-            return Ok(());
+            if (cur & COPY_FLAG_PARKED) != 0 {
+                break;
+            }
+            if self
+                .fast
+                .copy_state
+                .compare_exchange_weak(
+                    cur,
+                    cur | COPY_FLAG_PARKED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            state.copy_parked += 1;
             self.note_park(rank);
-            let (mut next, _) = self
+            #[cfg(test)]
+            crate::wait_observer::parking();
+            let (next, _) = self
                 .cv
                 .wait_timeout_while(state, remaining, |s| {
-                    s.copy_epoch == epoch && s.aborted.is_none()
+                    s.aborted.is_none()
+                        && (self.fast.copy_state.load(Ordering::Acquire) >> COPY_EPOCH_SHIFT)
+                            == epoch
                 })
                 .map_err(|_| anyhow::anyhow!("launch gate mutex poisoned"))?;
-            next.copy_parked -= 1;
             state = next;
         }
         if let Some(error) = &state.aborted {
             return Err(error.clone().into());
         }
-        if state.copy_epoch == epoch {
-            self.seal_or_sync_fast(&mut state, None);
-            let error = if submitted {
-                LaunchGateError::Aborted(format!(
-                    "unproven device completion at peer-copy fence {id}"
-                ))
-            } else {
-                LaunchGateError::TimedOut {
-                    waiting: state.copy_waiting,
-                    degree: self.degree,
-                    timeout: self.copy_timeout,
-                    rank,
-                    at: id,
-                    states: self.snapshot_last_entered(),
-                }
-            };
-            state.aborted = Some(error.clone());
-            self.publish_fast(&state, true);
-            self.cv.notify_all();
-            return Err(error.into());
-        }
-        Ok(())
+        // Atomically transition `epoch` to `ABORTED` only if the final rank has
+        // not already released it while `wait_timeout_while` was waking.
+        let timed_out_waiting = loop {
+            let cur = self.fast.copy_state.load(Ordering::Acquire);
+            if (cur >> COPY_EPOCH_SHIFT) != epoch {
+                return Ok(());
+            }
+            if (cur & COPY_FLAG_ABORTED) != 0 {
+                break (cur & COPY_WAIT_MASK) as usize;
+            }
+            if self
+                .fast
+                .copy_state
+                .compare_exchange_weak(
+                    cur,
+                    cur | COPY_FLAG_ABORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break (cur & COPY_WAIT_MASK) as usize;
+            }
+        };
+        self.seal_or_sync_fast(&mut state, None);
+        let error = if submitted {
+            LaunchGateError::Aborted(format!(
+                "unproven device completion at peer-copy fence {id}"
+            ))
+        } else {
+            LaunchGateError::TimedOut {
+                waiting: timed_out_waiting,
+                degree: self.degree,
+                timeout: self.copy_timeout,
+                rank,
+                at: id,
+                states: self.snapshot_last_entered(),
+            }
+        };
+        state.aborted = Some(error.clone());
+        self.publish_fast(&state, true);
+        self.cv.notify_all();
+        Err(error.into())
     }
 
     /// Wait for every rank at this launch with the gate's configured deadline.
@@ -1324,11 +1398,8 @@ impl LaunchGate {
         timeout: Duration,
     ) -> Option<bool> {
         let deadline = entered + timeout;
-        let tight_until = (entered + self.spin.tight).min(deadline);
-        let spin_until = (entered + self.spin.total).min(deadline);
         let bank = &self.fast.banks[(generation & 1) as usize];
-        let mut iter = 0u32;
-        let mut yielding = false;
+        let mut backoff = self.spin.backoff(entered, deadline);
         loop {
             let word = self.fast.word.load(Ordering::Acquire);
             if (word & GATE_FLAG_ABORTED) != 0 {
@@ -1351,28 +1422,8 @@ impl LaunchGate {
                     .store(now_ns.saturating_sub(rel_ns), Ordering::Relaxed);
                 return Some(released_peer);
             }
-            if (word & GATE_FLAG_FAILED) != 0 {
+            if (word & GATE_FLAG_FAILED) != 0 || !backoff() {
                 return None;
-            }
-            if yielding {
-                if Instant::now() >= spin_until {
-                    return None;
-                }
-                std::thread::yield_now();
-            } else {
-                iter = iter.wrapping_add(1);
-                if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                    let now = Instant::now();
-                    if now >= spin_until {
-                        return None;
-                    }
-                    if now >= tight_until {
-                        yielding = true;
-                        std::thread::yield_now();
-                        continue;
-                    }
-                }
-                std::hint::spin_loop();
             }
         }
     }
@@ -1786,6 +1837,46 @@ mod launch_gate_tests {
         assert!(gate.parks(0) >= 1, "the early rank parked");
         assert_eq!(gate.parks(1), 0, "the last arrival never parks");
         assert_eq!(gate.parks(7), 0, "an out-of-range rank reads 0");
+    }
+
+    #[test]
+    fn cooperative_vote_parks_and_wakes_on_peer_arrival() {
+        let shape = BatchFingerprint::unshaped();
+        let gate =
+            LaunchGate::with_spin(2, GENEROUS, GENEROUS, None, SpinBudget::from_us(0, 2_000));
+        let early = {
+            let gate = Arc::clone(&gate);
+            spawn_parked(move || gate.wait(0, id(1, "decode"), shape))
+        };
+        gate.wait(1, id(1, "decode"), shape).unwrap();
+        early.join().unwrap().unwrap();
+        assert!(gate.parks(0) >= 1);
+        assert_eq!(gate.parks(1), 0);
+        assert!(gate.last_wait_ns(0).0 >= 2_000_000);
+    }
+
+    #[test]
+    fn cooperative_copy_parks_and_wakes_on_peer_arrival() {
+        let budget = SpinBudget::from_us(0, 2_000);
+        let gate = LaunchGate::with_spin(2, GENEROUS, GENEROUS, None, budget);
+        for submitted in [false, true] {
+            let before = gate.parks(0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let early = {
+                let gate = Arc::clone(&gate);
+                spawn_parked(move || {
+                    tx.send(std::time::Instant::now()).unwrap();
+                    gate.copy_barrier(0, id(1, "decode"), submitted)
+                })
+            };
+            // The worker has reached the condvar, not merely entered the gate.
+            let elapsed = rx.recv().unwrap().elapsed();
+            gate.copy_barrier(1, id(1, "decode"), submitted).unwrap();
+            early.join().unwrap().unwrap();
+            assert!(elapsed >= budget.total);
+            assert!(gate.parks(0) > before);
+            assert_eq!(gate.parks(1), 0);
+        }
     }
 
     #[test]
@@ -3001,5 +3092,156 @@ mod launch_gate_tests {
             1,
             "post-commit error must never be downgraded to the pre-submit timeout path"
         );
+    }
+
+    #[test]
+    fn lockfree_copy_barrier_4rank_stress_preserves_ordering_zero_park_fastpath_and_parked_wakeup()
+    {
+        // Part A: 4 ranks x 500 peer-copy launches (1,000 copy_barriers) with spin enabled.
+        let gate = LaunchGate::with_spin(
+            4,
+            GENEROUS,
+            GENEROUS,
+            None,
+            SpinBudget {
+                tight: Duration::from_millis(2),
+                total: Duration::from_millis(10),
+            },
+        );
+        let submitted = AtomicUsize::new(0);
+        let drained = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|rank| {
+                    let gate = Arc::clone(&gate);
+                    let submitted = &submitted;
+                    let drained = &drained;
+                    s.spawn(move || {
+                        for step in 0..500u64 {
+                            let at = id(step + 1, "narrow_peer_stress");
+                            gate.launch(
+                                rank,
+                                at,
+                                BatchFingerprint::unshaped(),
+                                true,
+                                || {
+                                    // Pre-submit barrier guarantees no rank submits step k
+                                    // before all 4 finished step k-1 drain.
+                                    assert!(
+                                        submitted.load(Ordering::Acquire) <= (step as usize) * 4
+                                    );
+                                    Ok(())
+                                },
+                                || {
+                                    submitted.fetch_add(1, Ordering::AcqRel);
+                                    Ok(())
+                                },
+                                || {
+                                    drained.fetch_add(1, Ordering::AcqRel);
+                                    Ok(())
+                                },
+                            )
+                            .expect("peer launch step must succeed");
+                            assert!(
+                                drained.load(Ordering::Acquire) >= (step as usize + 1) * 4,
+                                "post-drain copy_barrier must hold until all 4 ranks finished drain"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(submitted.load(Ordering::Acquire), 2000);
+        assert_eq!(drained.load(Ordering::Acquire), 2000);
+
+        // Part B: 4 ranks x 60 peer-copy launches with zero spin (forces
+        // condvar parking on every single barrier; verifies zero lost wakeups).
+        let zero_spin = SpinBudget {
+            tight: Duration::ZERO,
+            total: Duration::ZERO,
+        };
+        let park_gate = LaunchGate::with_spin(4, GENEROUS, GENEROUS, None, zero_spin);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|rank| {
+                    let gate = Arc::clone(&park_gate);
+                    s.spawn(move || {
+                        for step in 0..60u64 {
+                            let at = id(step + 1, "narrow_peer_park");
+                            gate.launch(
+                                rank,
+                                at,
+                                BatchFingerprint::unshaped(),
+                                true,
+                                || Ok(()),
+                                || Ok(()),
+                                || Ok(()),
+                            )
+                            .expect("parked copy_barrier must never lose a wakeup");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let total_parks: u64 = (0..4).map(|r| park_gate.parks(r)).sum();
+        assert!(
+            total_parks > 0,
+            "SpinBudget::ZERO stress must exercise the condvar park/wake path"
+        );
+
+        // Part C: Pre-submit timeout with 3 waiting ranks reports exact `waiting == 3`
+        // and wakes all parked peers cleanly.
+        let timeout_gate =
+            LaunchGate::with_spin(4, GENEROUS, Duration::from_millis(40), None, zero_spin);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|rank| {
+                    let gate = Arc::clone(&timeout_gate);
+                    s.spawn(move || {
+                        let at = id(1, "narrow_peer_timeout");
+                        gate.launch(
+                            rank,
+                            at,
+                            BatchFingerprint::unshaped(),
+                            true,
+                            || {
+                                if rank == 3 {
+                                    std::thread::sleep(Duration::from_millis(120));
+                                }
+                                Ok(())
+                            },
+                            || Ok(()),
+                            || Ok(()),
+                        )
+                    })
+                })
+                .collect();
+            let mut saw_timed_out_3 = false;
+            for h in handles {
+                let err = h
+                    .join()
+                    .unwrap()
+                    .expect_err("stalled rank 3 must fail the peer-copy epoch");
+                if let LaunchGateError::TimedOut {
+                    waiting, degree, ..
+                } = typed(err)
+                {
+                    assert_eq!(waiting, 3);
+                    assert_eq!(degree, 4);
+                    saw_timed_out_3 = true;
+                }
+            }
+            assert!(
+                saw_timed_out_3,
+                "at least one waiting rank must report TimedOut with waiting=3, degree=4"
+            );
+        });
+        assert!(timeout_gate.copy_faulted());
     }
 }

@@ -5,11 +5,47 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 /// Upper bound on the host tier across the whole world, before per-rank
-/// division. Scales dynamically with `usable_host_bytes() / 2` up to 256 GiB
-/// (4× the original 64 GiB cap) so 256–512 GiB returning-user hosts (`c118601`)
-/// keep multi-hour sessions warm in host DRAM while never promising a terabyte
-/// on a 1 TiB host or exceeding cgroup v2 headroom.
+/// division. Scales dynamically with usable memory above the OS safety floor
+/// up to 256 GiB (4× the original 64 GiB cap) so 256–512 GiB returning-user
+/// hosts (`c118601`) keep multi-hour sessions warm in host DRAM while never
+/// promising a terabyte on a 1 TiB host or exceeding cgroup v2 headroom.
 pub(super) const WORLD_HOST_TIER_CAP_BYTES: u64 = 256 << 30;
+
+/// Host RAM safety floor preserved for OS, runtime, and sibling host tiers
+/// (`32 GiB`, sharing the canonical constant with
+/// [`crate::session::vmm_tier::AUTO_HOST_VMM_OS_HEADROOM_BYTES`]). On smaller
+/// hosts (`< 128 GiB` total RAM / cgroup limit), [`host_tier_os_reserve_bytes`]
+/// scales the floor to a quarter of the total limit so small dev/CI machines
+/// keep 25% headroom without disabling the tier prematurely.
+pub(super) const HOST_TIER_OS_RESERVE_BYTES: u64 =
+    crate::session::vmm_tier::AUTO_HOST_VMM_OS_HEADROOM_BYTES;
+
+/// Minimum wall-clock interval between live `/proc/meminfo` + cgroup v2
+/// headroom probes on active park/pre-park/restore paths (`250 ms`), keeping
+/// multi-victim eviction bursts to one OS read and preventing feedback
+/// over-trimming within a single burst.
+pub(super) const LIVE_HEADROOM_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Minimum wall-clock interval between background wave-boundary headroom
+/// maintenance checks (`1 s`) when `HostTier` holds reclaimable bytes.
+pub(super) const BACKGROUND_HEADROOM_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Retry cooldown (`5 s`) when initial host-tier activation finds readable OS
+/// memory temporarily at or below the OS reserve floor (distinct from
+/// unreadable cgroup v1 / missing `/proc/meminfo`, which still fails closed).
+pub(super) const LOW_MEMORY_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Compute the OS safety reserve floor from the host's effective total memory
+/// limit (`min(MemTotal, cgroup memory.max)`): `min(limit / 4, 32 GiB)` when
+/// known (`32 GiB` on `>= 128 GiB` servers, `16 GiB` on `64 GiB`, `8 GiB` on
+/// `32 GiB`), or conservatively [`HOST_TIER_OS_RESERVE_BYTES`] (`32 GiB`) when
+/// unreadable.
+pub(super) fn host_tier_os_reserve_bytes(host_total_limit: Option<u64>) -> u64 {
+    match host_total_limit {
+        Some(limit) => (limit / 4).min(HOST_TIER_OS_RESERVE_BYTES),
+        None => HOST_TIER_OS_RESERVE_BYTES,
+    }
+}
 
 /// One staging window a rank keeps for every park and return. It is never
 /// larger than an eighth of the rank's budget.
@@ -45,16 +81,62 @@ pub(super) const PREPARK_QUIESCE_ROUNDS: u8 = 2;
 /// backing stores to reject incompatible on-disk metadata cleanly.
 pub(super) const HOST_BACKING_STORE_FORMAT_VERSION: u16 = 1;
 
-/// Compute the per-rank host-tier byte budget from a `usable_host_bytes()`
-/// reading and world `degree`: halves usable memory for OS/runtime safety,
-/// clamps to [`WORLD_HOST_TIER_CAP_BYTES`], divides evenly across ranks, and
-/// fails closed (`None`) below [`MIN_USEFUL_TIER_BYTES`].
-pub(super) fn resolve_per_rank_tier_bound(usable: Option<u64>, degree: usize) -> Option<u64> {
-    let total = usable
-        .map(|available| available / 2)
-        .map(|reserved| reserved.min(WORLD_HOST_TIER_CAP_BYTES))?;
+/// Compute the per-rank host-tier byte budget from a usable host-memory
+/// reading, an explicit OS safety `reserve_bytes` floor, and world `degree`:
+/// takes `min(usable / 2, usable.saturating_sub(reserve_bytes))`, clamps to
+/// [`WORLD_HOST_TIER_CAP_BYTES`], divides evenly across ranks, and fails
+/// closed (`None`) below [`MIN_USEFUL_TIER_BYTES`].
+pub(super) fn resolve_per_rank_tier_bound_with_reserve(
+    usable: Option<u64>,
+    reserve_bytes: u64,
+    degree: usize,
+) -> Option<u64> {
+    let available = usable?;
+    let above_reserve = available.saturating_sub(reserve_bytes);
+    let total = (available / 2)
+        .min(above_reserve)
+        .min(WORLD_HOST_TIER_CAP_BYTES);
     let per_rank = total / degree.max(1) as u64;
     (per_rank >= MIN_USEFUL_TIER_BYTES).then_some(per_rank)
+}
+
+/// Compute the per-rank host-tier byte budget using the default
+/// [`HOST_TIER_OS_RESERVE_BYTES`] (`32 GiB`) safety floor.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn resolve_per_rank_tier_bound(usable: Option<u64>, degree: usize) -> Option<u64> {
+    resolve_per_rank_tier_bound_with_reserve(usable, HOST_TIER_OS_RESERVE_BYTES, degree)
+}
+
+/// Compute the live per-rank effective host-tier byte ceiling from a fresh OS
+/// `usable` reading, the rank's `current_charged` footprint, the OS safety
+/// `reserve_bytes`, world `degree`, and the initial probed `static_bound`:
+/// - When `usable >= reserve_bytes`, each rank may grow by at most
+///   `(usable - reserve_bytes) / degree` above its current footprint (clamped
+///   to `static_bound`). At `usable == reserve_bytes`, net growth stops and
+///   new parks switch to steady-state LRU replacement.
+/// - When `usable < reserve_bytes`, each rank shrinks its target by
+///   `(reserve_bytes - usable).div_ceil(degree)` so the world collectively
+///   returns the deficit to the OS without oscillating.
+/// - When `usable` is `None` (unreadable / cgroup v1), fails closed to `0`.
+pub(super) fn compute_live_per_rank_bound(
+    static_bound: u64,
+    current_charged: u64,
+    usable: Option<u64>,
+    reserve_bytes: u64,
+    degree: usize,
+) -> u64 {
+    let Some(available) = usable else {
+        return 0;
+    };
+    let ranks = degree.max(1) as u64;
+    let live = if available >= reserve_bytes {
+        let surplus_per_rank = (available - reserve_bytes) / ranks;
+        current_charged.saturating_add(surplus_per_rank)
+    } else {
+        let deficit_per_rank = (reserve_bytes - available).div_ceil(ranks);
+        current_charged.saturating_sub(deficit_per_rank)
+    };
+    live.min(static_bound)
 }
 
 /// Versioned `(world_domain, deployment_config, user_group)` identity stamped

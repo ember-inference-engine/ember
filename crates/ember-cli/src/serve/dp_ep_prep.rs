@@ -242,6 +242,7 @@ pub(crate) trait ChatInputContext {
     fn native_schemas(&self) -> &crate::grammar_serve::NativeSchemaCache;
     fn render(&self) -> &ember_core::chat::RenderOptions;
     fn grammar(&self) -> Option<&crate::grammar_serve::GrammarBoot>;
+    fn packed_grammar_engine(&self) -> Option<&ember_core::grammar::GrammarEngine>;
     fn speculation_mode(&self) -> super::speculative_only::Speculation;
     fn allow_ignore_eos(&self) -> bool;
     fn allow_test_requests(&self) -> bool;
@@ -304,6 +305,12 @@ impl ChatInputContext for Serving {
 
     fn grammar(&self) -> Option<&crate::grammar_serve::GrammarBoot> {
         self.grammar.as_ref()
+    }
+
+    fn packed_grammar_engine(&self) -> Option<&ember_core::grammar::GrammarEngine> {
+        self.packed_masks
+            .as_ref()
+            .and_then(mtp::packed_mask::PackedMasks::grammar_engine)
     }
 
     fn speculation_mode(&self) -> super::speculative_only::Speculation {
@@ -411,8 +418,11 @@ impl ChatInputContext for Serving {
 /// background DP-EP pre-preparation workers.
 pub(crate) struct BatchPrepEnv {
     rank: usize,
+    world: bool,
     context_dead: Arc<AtomicBool>,
     files: Arc<files::FileStore>,
+    continuations: Arc<continuations::ContinuationStore>,
+    cache_epoch: Instant,
     api_keys: Option<Arc<api_keys::ApiKeys>>,
     tokenizer: Arc<ember_core::Tokenizer>,
     prompt_tokens: Arc<Mutex<crate::prompt_token_cache::PromptTokenCache>>,
@@ -427,6 +437,7 @@ pub(crate) struct BatchPrepEnv {
     logprob_surface_error: Option<crate::logprobs_claim::SurfaceError>,
     prompt_logprob_surface: PromptLogprobSurface,
     grammar: Option<crate::grammar_serve::GrammarBoot>,
+    packed_grammar_engine: Option<ember_core::grammar::GrammarEngine>,
     speculation_mode: super::speculative_only::Speculation,
     allow_ignore_eos: bool,
     allow_test_requests: bool,
@@ -468,8 +479,11 @@ impl Serving {
             .id();
         BatchPrepEnv {
             rank: self.rank,
+            world: self.world,
             context_dead,
             files: Arc::clone(&self.files),
+            continuations: Arc::clone(&self.continuations),
+            cache_epoch: self.cache_epoch,
             api_keys: self.api_keys.clone(),
             tokenizer: Arc::clone(&self.tokenizer),
             prompt_tokens: Arc::clone(&self.prompt_tokens),
@@ -484,6 +498,11 @@ impl Serving {
             logprob_surface_error: self.logprob_surface_error.clone(),
             prompt_logprob_surface: self.prompt_logprob_surface.clone(),
             grammar: self.grammar.clone(),
+            packed_grammar_engine: self
+                .packed_masks
+                .as_ref()
+                .and_then(mtp::packed_mask::PackedMasks::grammar_engine)
+                .cloned(),
             speculation_mode: self.speculation(self.mtp),
             allow_ignore_eos: self.allow_ignore_eos,
             allow_test_requests: self.allow_test_requests,
@@ -544,6 +563,10 @@ impl ChatInputContext for BatchPrepEnv {
 
     fn grammar(&self) -> Option<&crate::grammar_serve::GrammarBoot> {
         self.grammar.as_ref()
+    }
+
+    fn packed_grammar_engine(&self) -> Option<&ember_core::grammar::GrammarEngine> {
+        self.packed_grammar_engine.as_ref()
     }
 
     fn speculation_mode(&self) -> super::speculative_only::Speculation {
@@ -777,6 +800,7 @@ fn pre_prepare_dp_ep_batch_lane_inner(
     let Ok(decoded) = crate::http_body::decode_cow(body, headers, MAX_REQUEST_BODY_BYTES) else {
         return;
     };
+    let mut delta_tokens_saved = 0u64;
     let prepared: Option<(Arc<serde_json::Value>, ChatInput, SharedLaneReply)> = match shape {
         BatchShape::Chat => match try_fast_chat_prep(env, headers, &decoded, path) {
             FastChatPrep::Admitted(req, input) => Some((req, input, SharedLaneReply::Chat)),
@@ -825,41 +849,31 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                 if let Some(hit) = fast_retry {
                     Some(hit)
                 } else {
-                    let Ok(req) = parse_batch_json(&decoded) else {
-                        return;
-                    };
-                    if requests_stream_resume(headers, &req) {
-                        return;
-                    }
-                    match chat_input_with_raw(
+                    pre_prepare_chat_fallback(
                         env,
                         &env.tokenizer,
-                        &req,
                         path,
-                        None,
-                        !env.keep_batch_payload,
-                    ) {
-                        Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
-                            if ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                                &req, &decoded,
-                            )
-                            .is_err()
-                            {
-                                return;
-                            }
-                            let shared_req =
-                                super::raw_body_cache::record_chat_raw_body_and_compact(
-                                    env.raw_body_cache(),
-                                    &decoded,
-                                    req,
-                                    hint.as_ref(),
-                                    &input,
-                                    env.keep_batch_payload,
+                        headers,
+                        &decoded,
+                        env.keep_batch_payload,
+                        &mut delta_tokens_saved,
+                        |req| {
+                            let local_now_ms = u64::try_from(env.cache_epoch.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            let now_ms =
+                                crate::rank_group::continuation_clock::effective_continuation_now_ms(
+                                    env.world,
+                                    headers,
+                                    local_now_ms,
                                 );
-                            Some((shared_req, input, SharedLaneReply::Chat))
-                        }
-                        _ => None,
-                    }
+                            env.continuations.expand_chat_request_measured(
+                                req,
+                                &files::scope(headers),
+                                headers,
+                                now_ms,
+                            )
+                        },
+                    )
                 }
             }
         },
@@ -878,8 +892,12 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                 super::raw_body_cache::RawMessagesAdmit::Admitted {
                     req, input, plan, ..
                 } => {
-                    let shared_req =
-                        compact_shared_req(req, env.keep_batch_payload || input.grammar.is_some());
+                    let shared_req = compact_shared_req(
+                        req,
+                        env.keep_batch_payload
+                            || input.grammar.is_some()
+                            || input.packed_grammar.is_some(),
+                    );
                     Some((shared_req, input, SharedLaneReply::Messages(plan)))
                 }
                 super::raw_body_cache::RawMessagesAdmit::Rejected(_) => return,
@@ -920,7 +938,9 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                                     }
                                     let shared_req = compact_shared_req(
                                         canonical,
-                                        env.keep_batch_payload || input.grammar.is_some(),
+                                        env.keep_batch_payload
+                                            || input.grammar.is_some()
+                                            || input.packed_grammar.is_some(),
                                     );
                                     Some((shared_req, input, SharedLaneReply::Messages(plan)))
                                 }
@@ -942,8 +962,12 @@ fn pre_prepare_dp_ep_batch_lane_inner(
             super::raw_body_cache::RawResponsesAdmit::Admitted {
                 req, input, plan, ..
             } => {
-                let shared_req =
-                    compact_shared_req(req, env.keep_batch_payload || input.grammar.is_some());
+                let shared_req = compact_shared_req(
+                    req,
+                    env.keep_batch_payload
+                        || input.grammar.is_some()
+                        || input.packed_grammar.is_some(),
+                );
                 Some((shared_req, input, SharedLaneReply::Responses(plan)))
             }
             super::raw_body_cache::RawResponsesAdmit::Rejected(_) => return,
@@ -972,7 +996,9 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                         }
                         let shared_req = compact_shared_req(
                             parsed.chat,
-                            env.keep_batch_payload || parsed.input.grammar.is_some(),
+                            env.keep_batch_payload
+                                || parsed.input.grammar.is_some()
+                                || parsed.input.packed_grammar.is_some(),
                         );
                         (
                             shared_req,
@@ -988,6 +1014,9 @@ fn pre_prepare_dp_ep_batch_lane_inner(
     };
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
+    if apply_header_prefix_requirement(&mut input, headers).is_err() {
+        return;
+    }
     // Pre-compute the resident session-cache `BlockChain` (and dual-mode
     // `dm_chain` when sibling ranks hold parked Wide snapshots) here on the
     // background CPU worker so long-context (100k-450k token) SHA-256 hashing
@@ -1035,12 +1064,14 @@ fn pre_prepare_dp_ep_batch_lane_inner(
             reply,
             local_chain,
             dm_chain,
+            delta_tokens_saved,
         }),
         1,
     );
 }
 
 pub(crate) struct PrePrepTask {
+    pub(super) _continuation: Option<Arc<super::continuations::dispatch::Read>>,
     method: String,
     path: String,
     body: Vec<u8>,
@@ -1152,6 +1183,7 @@ impl DpEpPrePrepHandle {
         BatchShape::from_path(path)?;
         let stamp_key = RequestStamp::from_headers(headers).witness_key()?;
         Some(PrePrepTask {
+            _continuation: None,
             method: method.to_owned(),
             path: path.to_owned(),
             body: body.to_vec(),

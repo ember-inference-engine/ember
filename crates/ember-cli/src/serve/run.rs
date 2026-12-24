@@ -2815,17 +2815,14 @@ pub(crate) fn serve(
     }
     let logits_dump =
         crate::logprobs_live::LogitsDump::detect().map_err(crate::serve::config_refusal)?;
-    let grammar = crate::grammar_serve::detect(
-        &mut s,
-        &contracts,
-        namespace,
-        boot_overlap.take_grammar_engine(),
-    )
-    .map_err(|error| {
-        crate::serve::config_refusal(format!(
-            "validating the package's grammar capability: {error:#}"
-        ))
-    })?;
+    let mut prebuilt_grammar = boot_overlap.take_grammar_engine();
+    let grammar =
+        crate::grammar_serve::detect(&mut s, &contracts, namespace, &mut prebuilt_grammar)
+            .map_err(|error| {
+                crate::serve::config_refusal(format!(
+                    "validating the package's grammar capability: {error:#}"
+                ))
+            })?;
 
     // On legacy/reference/VMM boots (`!pre_cache_graph_seed`), finalize the
     // snapshot ring, KV pool, overflow tier, and warm-restart state now; on
@@ -3069,10 +3066,15 @@ pub(crate) fn serve(
                 }
             })?;
     let mask_layout = mask_detected.as_ref().map(|(layout, _)| *layout);
-    let mask_width_one_attested = mask_detected.as_ref().is_some_and(|(_, w1)| w1.attested);
+    let mask_width_one_attested = mask_detected
+        .as_ref()
+        .is_some_and(|(_, att)| att.width_one.attested);
     let mask_width_one_reason = mask_detected
         .as_ref()
-        .and_then(|(_, w1)| w1.reason.as_deref());
+        .and_then(|(_, att)| att.width_one.reason.as_deref());
+    let mask_proposals_bind_slot_mask = mask_detected
+        .as_ref()
+        .is_some_and(|(_, att)| att.proposals_bind_slot_mask);
     if let Some(world) = crate::rank_group::installed_ref() {
         world.agree_packed_mask_boot(
             rank.unwrap_or(0),
@@ -3085,12 +3087,63 @@ pub(crate) fn serve(
         && mtp_catalog
             .as_ref()
             .is_some_and(|catalog| catalog.has_split());
-    let packed_masks = packed_masks_for_boot_with_width_one(
+    let mut packed_masks = packed_masks_for_boot_with_width_one(
         mask_layout,
         mask_width_one_attested,
         mtp_split_enabled || dp_mask_split,
         &tokenizer,
     )?;
+    if let (Some(pm), Some(layout)) = (packed_masks.as_mut(), mask_layout) {
+        let eos_ids = contracts.eos_ids();
+        if mask_proposals_bind_slot_mask && !eos_ids.is_empty() {
+            let engine_res = if let Some(boot) = grammar
+                .as_ref()
+                .filter(|b| b.engine.mask_words() == layout.words)
+            {
+                Ok(boot.engine.clone())
+            } else if let Some(res) = prebuilt_grammar
+                .as_mut()
+                .and_then(|p| p.take_if_matching(layout.words, &eos_ids))
+            {
+                res
+            } else {
+                let build = || {
+                    ember_core::grammar::GrammarEngine::from_tokenizer(
+                        &tokenizer,
+                        &eos_ids,
+                        layout.words,
+                    )
+                };
+                if let Some(world) = crate::rank_group::installed_ref() {
+                    world.boot_grammar_engine(layout.words, &eos_ids, build)
+                } else {
+                    build()
+                }
+            };
+            match engine_res {
+                Ok(engine) => {
+                    pm.attach_grammar_engine(engine);
+                    if rank.unwrap_or(0) == 0 {
+                        serve_out!(
+                            "[    OK    ] Grammar. speculative packed structured output active: \
+                             batch={} width={} words={}",
+                            layout.batch,
+                            layout.width,
+                            layout.words
+                        );
+                    }
+                }
+                Err(error) => {
+                    if rank.unwrap_or(0) == 0 {
+                        serve_err!(
+                            "[  warn  ] Grammar. speculative packed structured output disabled: \
+                             {error:#}"
+                        );
+                    }
+                }
+            }
+        }
+    }
     if rank.unwrap_or(0) == 0 && chat.is_dsml() {
         if let Some(layout) = mask_layout {
             if parallelism.is_dp_ep() {
@@ -3202,7 +3255,7 @@ pub(crate) fn serve(
             crate::dogfood::RequestCollectors::open(request_log, capture_dir, capture_max_bytes)?
         }
     };
-    // Owner: agent-ember-mtp (#998). Remove when planner changes no longer
+    // Owner: speculative decoding (#998). Remove when planner changes no longer
     // require exact main-boot replay or an equivalent permanent recorder lands.
     let full_ledger = std::env::var_os("EMBER_MTP_PLANNER_LEDGER");
     let fleet_ledger = std::env::var_os("EMBER_MTP_PLANNER_FLEET");
@@ -3346,6 +3399,9 @@ pub(crate) fn serve(
     };
     let sa_upload =
         mtp::split_stage::sa_pinned_upload::PinnedSaStaging::for_boot(s.staging.sa_extension);
+    let continuation_store = std::sync::Arc::new(continuations::ContinuationStore::new(
+        crate::rank_group::installed_ref().map(|w| std::sync::Arc::clone(&w.continuation_clock)),
+    ));
     let mut serving = Serving {
         s: SessionSlot::loaded(s),
         capture,
@@ -3398,6 +3454,7 @@ pub(crate) fn serve(
         model_defaults,
         cached: CachedRing::new(),
         resident_chain_index: ResidentChainIndex::new(),
+        session_owners: SessionOwnershipIndex::new(),
         peer_block_cache: crate::dual_mode::peer_block_cache::DualModePeerBlockCache::default(),
         dual_mode_digests: crate::dual_mode::digest_cache::DualModeDigestCache::default(),
         slot_lo: init_slot_lo,
@@ -3433,6 +3490,7 @@ pub(crate) fn serve(
         api_keys,
         cors_origins: cors_origins.to_vec(),
         files: std::sync::Arc::new(files::FileStore::default()),
+        continuations: std::sync::Arc::clone(&continuation_store),
         prefix_cache,
         session_cache: session_cache_enabled,
         mtp: mtp_serving,
@@ -3648,6 +3706,12 @@ pub(crate) fn serve(
                 journal,
                 engram_gather,
                 engram_gather_registry,
+                anchors_active: continuation_store.anchors_active_handle(),
+                continuations_delta_tokens_saved: continuation_store.delta_tokens_saved_handle(),
+                continuations_stored_count: continuation_store.stored_count_handle(),
+                continuations_stored_bytes: continuation_store.stored_bytes_handle(),
+                continuations_evictions: continuation_store.evictions_handle(),
+                continuations_budget_rejects: continuation_store.budget_rejects_handle(),
                 ..Metrics::default()
             }
         },
@@ -3691,6 +3755,9 @@ pub(crate) fn serve(
         #[cfg(test)]
         row_copy_probe: None,
     };
+    if serving.rank == 0 {
+        serving.continuations.register_authority();
+    }
     serving.round_journal = RoundJournal::new(serving.metrics.journal.clone(), serving.rank);
     serving.metrics.peer_block_cache = Some(serving.peer_block_cache.metrics_handle());
     serving.metrics.dual_mode = serving
@@ -4020,6 +4087,21 @@ pub(crate) fn serve(
     if let Some(vmm_metrics) = serving.vmm_tier_metrics_handle() {
         metrics_snapshot.attach_vmm_tier_metrics(vmm_metrics);
     }
+    metrics_snapshot.attach_host_tier_metrics(serving.host_tier.metrics_handle());
+    metrics_snapshot.attach_host_cache_metrics(
+        super::host_cache_metrics::HostCacheMetricsHandles::new(
+            std::sync::Arc::clone(&serving.prompt_tokens),
+            std::sync::Arc::clone(&serving.raw_body_cache),
+        ),
+    );
+    metrics_snapshot.attach_telemetry(std::sync::Arc::new(super::replies::HealthTelemetry {
+        prefix_guard_rejects: std::sync::Arc::clone(&serving.metrics.prefix_guard_rejects),
+        quarantined_unmapped_graphs: std::sync::Arc::clone(
+            &serving.metrics.quarantined_unmapped_graphs,
+        ),
+        continuations: std::sync::Arc::clone(&serving.continuations),
+        cache_started: serving.cache_epoch,
+    }));
     serving.metrics_snapshot = Some(std::sync::Arc::clone(&metrics_snapshot));
     serving.sync_shadow_metrics_from_state();
     serving.publish_metrics_snapshot();
@@ -4236,15 +4318,19 @@ pub(crate) fn serve(
                     // physical slots, so a partial width cannot overwrite another
                     // group's records.
                     let mut batch = Vec::with_capacity(jobs.len());
+                    let mut batch_reads = Vec::new();
                     for Job {
                         stream,
                         request,
                         enqueued_at,
                         wave,
                         wave_checked: _,
-                        permit: _,
+                        permit,
                     } in jobs
                     {
+                        if let Some(read) = permit.and_then(PendingPermit::into_read) {
+                            batch_reads.push(read);
+                        }
                         // A lane the front canceled before the boundary is not
                         // admitted by any rank. Dropping the stream closes the
                         // front's read; the coordinator's mask is the membership
@@ -4554,8 +4640,8 @@ pub(crate) fn serve(
             };
         // The wave leaves the admission queue here; those slots are free for new
         // readers immediately (the in-flight lanes are bounded by max_batch).
-        // `permit: _` drops each job's slot at the destructure, so the bound is
-        // released for the whole wave even if a lane below is filtered out.
+        // Only frozen reads survive the handoff, not pending capacity.
+        let mut batch_reads = Vec::new();
         let mut jobs = Vec::with_capacity(items.len());
         for Job {
             stream,
@@ -4563,9 +4649,12 @@ pub(crate) fn serve(
             enqueued_at,
             wave: _,
             wave_checked: _,
-            permit: _,
+            permit,
         } in items
         {
+            if let Some(read) = permit.and_then(PendingPermit::into_read) {
+                batch_reads.push(read);
+            }
             // `ingest_job` filters malformed jobs today, so this is defence in
             // depth on a network-fed path: skip and count rather than panic if a
             // future push site forgets the filter.
@@ -4757,225 +4846,4 @@ pub(crate) fn serve(
 }
 
 #[cfg(test)]
-mod logprob_read_forwarding_tests {
-    use super::*;
-    use crate::logprobs_live::{LogprobRead, LogprobRow};
-    use ember_core::logprobs::LogprobGeometry;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingReader {
-        frame_bytes: Vec<u8>,
-        alloc_calls: AtomicUsize,
-        reuse_calls: AtomicUsize,
-    }
-
-    impl CountingReader {
-        fn new(bytes: usize) -> Self {
-            Self {
-                frame_bytes: vec![0u8; bytes],
-                alloc_calls: AtomicUsize::new(0),
-                reuse_calls: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl LogprobRead for CountingReader {
-        fn row(
-            &self,
-            _slot: usize,
-            _frame: usize,
-            generation: i64,
-            sequence: Option<i64>,
-        ) -> Result<LogprobRow> {
-            Ok(LogprobRow {
-                tokens: vec![1],
-                status: 0,
-                generation,
-                sequence: sequence.unwrap_or(1),
-            })
-        }
-
-        fn frame(&self) -> Result<usize> {
-            Ok(0)
-        }
-
-        fn table(&self, bytes: usize) -> Result<Vec<u8>> {
-            Ok(vec![0u8; bytes])
-        }
-
-        fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
-            self.alloc_calls.fetch_add(1, Ordering::Relaxed);
-            let mut raw = Vec::new();
-            self.read_frame_table_into(geometry, frame, &mut raw)?;
-            Ok(raw)
-        }
-
-        fn read_frame_table_into(
-            &self,
-            geometry: &LogprobGeometry,
-            _frame: usize,
-            dst: &mut Vec<u8>,
-        ) -> Result<()> {
-            self.reuse_calls.fetch_add(1, Ordering::Relaxed);
-            let len = geometry.frame_bytes();
-            if dst.len() != len {
-                dst.resize(len, 0);
-            }
-            dst[..len].copy_from_slice(&self.frame_bytes[..len]);
-            Ok(())
-        }
-    }
-
-    /// Simulates the legacy `SessionSlot` wrapper that omitted `read_frame_table_into`
-    /// and therefore fell back to `LogprobRead`'s default `*dst = self.frame_table(..)`.
-    struct LegacyNonForwardingWrapper<'a>(&'a CountingReader);
-
-    impl LogprobRead for LegacyNonForwardingWrapper<'_> {
-        fn row(
-            &self,
-            slot: usize,
-            frame: usize,
-            generation: i64,
-            sequence: Option<i64>,
-        ) -> Result<LogprobRow> {
-            self.0.row(slot, frame, generation, sequence)
-        }
-
-        fn frame(&self) -> Result<usize> {
-            self.0.frame()
-        }
-
-        fn table(&self, bytes: usize) -> Result<Vec<u8>> {
-            self.0.table(bytes)
-        }
-
-        fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
-            self.0.frame_table(geometry, frame)
-        }
-    }
-
-    /// Mirrors `SessionSlot`'s fixed `LogprobRead` forwarding impl.
-    struct ForwardingWrapper<'a>(&'a CountingReader);
-
-    impl LogprobRead for ForwardingWrapper<'_> {
-        fn row(
-            &self,
-            slot: usize,
-            frame: usize,
-            generation: i64,
-            sequence: Option<i64>,
-        ) -> Result<LogprobRow> {
-            self.0.row(slot, frame, generation, sequence)
-        }
-
-        fn frame(&self) -> Result<usize> {
-            self.0.frame()
-        }
-
-        fn table(&self, bytes: usize) -> Result<Vec<u8>> {
-            self.0.table(bytes)
-        }
-
-        fn frame_table(&self, geometry: &LogprobGeometry, frame: usize) -> Result<Vec<u8>> {
-            self.0.frame_table(geometry, frame)
-        }
-
-        fn read_frame_table_into(
-            &self,
-            geometry: &LogprobGeometry,
-            frame: usize,
-            dst: &mut Vec<u8>,
-        ) -> Result<()> {
-            self.0.read_frame_table_into(geometry, frame, dst)
-        }
-    }
-
-    #[test]
-    fn forwarding_read_frame_table_into_reuses_scratch_without_realloc() {
-        let geometry = LogprobGeometry {
-            frames: 2,
-            lanes: 256,
-            positions: 6,
-            fields: 42,
-            top_k: 20,
-            selection_ids: false,
-        };
-        let frame_bytes = geometry.frame_bytes();
-        let reader = CountingReader::new(frame_bytes);
-        let fwd = ForwardingWrapper(&reader);
-        let legacy = LegacyNonForwardingWrapper(&reader);
-
-        let mut scratch = Vec::new();
-        fwd.read_frame_table_into(&geometry, 0, &mut scratch)
-            .unwrap();
-        let ptr_before = scratch.as_ptr();
-        let cap_before = scratch.capacity();
-        for _ in 0..8 {
-            fwd.read_frame_table_into(&geometry, 0, &mut scratch)
-                .unwrap();
-            assert_eq!(scratch.as_ptr(), ptr_before);
-            assert_eq!(scratch.capacity(), cap_before);
-        }
-        assert_eq!(reader.alloc_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(reader.reuse_calls.load(Ordering::Relaxed), 9);
-
-        // Contrast: omitting `read_frame_table_into` forces a fresh allocation every call.
-        legacy
-            .read_frame_table_into(&geometry, 0, &mut scratch)
-            .unwrap();
-        assert_eq!(reader.alloc_calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    #[ignore = "CPU release microbenchmark: run with --release -- --ignored --nocapture"]
-    fn bench_logprob_frame_table_scratch_reuse_vs_alloc_fallback() {
-        for (label, lanes, positions) in [
-            ("C256_d6_258KiB", 256usize, 6usize),
-            ("C512_d6_516KiB", 512, 6),
-            ("C1024_d6_1MiB", 1024, 6),
-            ("C1024_d24_4MiB", 1024, 24),
-        ] {
-            let geometry = LogprobGeometry {
-                frames: 2,
-                lanes,
-                positions,
-                fields: 42,
-                top_k: 20,
-                selection_ids: false,
-            };
-            let frame_bytes = geometry.frame_bytes();
-            let reader = CountingReader::new(frame_bytes);
-            let legacy = LegacyNonForwardingWrapper(&reader);
-            let fwd = ForwardingWrapper(&reader);
-            let iters = if frame_bytes >= 1_000_000 { 400 } else { 1500 };
-
-            let mut scratch = Vec::new();
-            // Warm up once.
-            fwd.read_frame_table_into(&geometry, 0, &mut scratch)
-                .unwrap();
-            let mut sum_legacy = 0u64;
-            let t0 = std::time::Instant::now();
-            for _ in 0..iters {
-                legacy
-                    .read_frame_table_into(&geometry, 0, &mut scratch)
-                    .unwrap();
-                sum_legacy = sum_legacy.wrapping_add(u64::from(scratch[0]));
-            }
-            let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-
-            let mut sum_fwd = 0u64;
-            let t1 = std::time::Instant::now();
-            for _ in 0..iters {
-                fwd.read_frame_table_into(&geometry, 0, &mut scratch)
-                    .unwrap();
-                sum_fwd = sum_fwd.wrapping_add(u64::from(scratch[0]));
-            }
-            let fwd_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            assert_eq!(sum_legacy, sum_fwd);
-            eprintln!(
-                "[bench_logprob_scratch] {label} ({frame_bytes} B): legacy_fallback={legacy_us:.2} us/step -> fwd_reuse={fwd_us:.2} us/step ({:.2}x)",
-                legacy_us / fwd_us.max(1e-9)
-            );
-        }
-    }
-}
+mod logprob_read_forwarding_tests;

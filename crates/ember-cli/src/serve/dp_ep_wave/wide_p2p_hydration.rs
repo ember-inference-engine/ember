@@ -411,7 +411,7 @@ impl Serving {
         dm.sync_rank_wide_parked_checkpoints_with_sources(
             self.rank,
             sig,
-            (self.cached.ring_id(), self.cached.epoch()),
+            (self.cached.ring_id(), self.cached.digest_epoch()),
             &self.cached,
             page_tokens,
             self.mtp,
@@ -439,7 +439,7 @@ impl Serving {
         dm.sync_rank_wide_parked_checkpoints_with_sources(
             self.rank,
             sig,
-            (self.cached.ring_id(), self.cached.epoch()),
+            (self.cached.ring_id(), self.cached.digest_epoch()),
             &self.cached,
             page_tokens,
             self.mtp,
@@ -796,6 +796,16 @@ impl Serving {
         pool: &ember_core::PagePool,
         protected_slot: Option<i64>,
     ) -> usize {
+        self.wide_vram_headroom_up_to(pool, protected_slot, usize::MAX)
+    }
+
+    /// CP helpers need only prove a threshold, not count every idle lease.
+    pub(super) fn wide_vram_headroom_up_to(
+        &self,
+        pool: &ember_core::PagePool,
+        protected_slot: Option<i64>,
+        needed: usize,
+    ) -> usize {
         let ts = pool.tier_stats();
         let raw = ts.vram_free;
         let cap = ts.vram_capacity;
@@ -816,61 +826,48 @@ impl Serving {
         } else {
             self.peer_block_cache.reclaimable_pages()
         };
-        if raw.saturating_add(peer_reclaimable) >= cap {
-            return cap;
+        let available = raw.saturating_add(peer_reclaimable).min(cap);
+        if available >= needed.min(cap) {
+            return available;
         }
 
-        let live_subtree = crate::serve::cache::live_subtree_presence(&self.cached);
-        let protected_lineage = self.cached_slot_ancestor_lineage(protected_slot);
-        // On Two-Tier VMM, `evict_idle_vram_prefixes_until` also treats
-        // `shared_readers > 0 || row_reuse_inflight` (and their ancestors) as
-        // un-evictable; mirror that set so headroom never over-counts.
-        let mut extra_blocked: Vec<i64> = Vec::new();
-        if has_host_tier {
-            for entry in &self.cached {
-                if !entry.in_use && (entry.shared_readers > 0 || entry.row_reuse_inflight) {
-                    for slot in self.cached_slot_ancestor_lineage(Some(entry.slot)) {
-                        if !extra_blocked.contains(&slot) {
-                            extra_blocked.push(slot);
-                        }
-                    }
-                }
-            }
-        }
+        let blocked = self.wide_reclaim_blocks(has_host_tier, protected_slot);
         let mut cached_reclaimable = 0usize;
         for entry in &self.cached {
-            if entry.in_use
-                || live_subtree
-                    .as_ref()
-                    .is_some_and(|blocked| blocked.contains(entry.slot))
-                || protected_lineage.contains(&entry.slot)
-                || extra_blocked.contains(&entry.slot)
+            if blocked
+                .as_ref()
+                .is_some_and(|slots| slots.contains(entry.slot))
             {
                 continue;
             }
             if let Some(lease) = entry.lease.as_ref() {
                 let pages = if has_host_tier {
-                    lease
-                        .pages()
-                        .iter()
-                        .filter(|&&pid| pid < vram_limit)
-                        .count()
+                    lease.pages_below(vram_limit)
                 } else {
                     lease.len()
                 };
                 cached_reclaimable = cached_reclaimable.saturating_add(pages);
-                if raw
-                    .saturating_add(peer_reclaimable)
-                    .saturating_add(cached_reclaimable)
-                    >= cap
-                {
-                    return cap;
+                if available.saturating_add(cached_reclaimable) >= needed.min(cap) {
+                    break;
                 }
             }
         }
         raw.saturating_add(peer_reclaimable)
             .saturating_add(cached_reclaimable)
             .min(cap)
+    }
+
+    fn wide_reclaim_blocks(
+        &self,
+        tiered: bool,
+        local_parent: Option<i64>,
+    ) -> Option<crate::serve::cache::SlotPresence> {
+        let pins = self
+            .continuations
+            .snapshot_pinned_anchors(self.cache_now_ms());
+        let ctx =
+            crate::serve::cache::EvictionContext::default().with_pinned_anchors(pins.as_deref());
+        crate::serve::cache::reclaim_slot_presence(&self.cached, &ctx, tiered, local_parent)
     }
 
     /// Collect `protected_slot` and all of its chain ancestors via `parent_slot()`
@@ -964,36 +961,20 @@ impl Serving {
         if peer_reclaimable >= missing {
             return false;
         }
-        let live_subtree = crate::serve::cache::live_subtree_presence(&self.cached);
-        let protected_lineage = self.cached_slot_ancestor_lineage(protected_slot);
-        let mut extra_blocked: Vec<i64> = Vec::new();
-        if has_host_tier {
-            for entry in &self.cached {
-                if !entry.in_use && (entry.shared_readers > 0 || entry.row_reuse_inflight) {
-                    for slot in self.cached_slot_ancestor_lineage(Some(entry.slot)) {
-                        if !extra_blocked.contains(&slot) {
-                            extra_blocked.push(slot);
-                        }
-                    }
-                }
-            }
-        }
+        let blocked = self.wide_reclaim_blocks(has_host_tier, protected_slot);
         self.cached.iter().any(|entry| {
             if entry.slot < ring_lo
                 || entry.slot > ring_hi
                 || non_cached_busy.contains((entry.slot - ring_lo) as usize)
-                || entry.in_use
-                || live_subtree
+                || blocked
                     .as_ref()
-                    .is_some_and(|blocked| blocked.contains(entry.slot))
-                || protected_lineage.contains(&entry.slot)
-                || extra_blocked.contains(&entry.slot)
+                    .is_some_and(|slots| slots.contains(entry.slot))
             {
                 return false;
             }
             entry.lease.as_ref().is_some_and(|lease| {
                 if has_host_tier {
-                    lease.pages().iter().any(|&pid| pid < vram_limit)
+                    lease.pages_below(vram_limit) != 0
                 } else {
                     !lease.is_empty()
                 }
@@ -1009,19 +990,24 @@ impl Serving {
     /// `retire_p2p_pinned_entries` inside idle prefix eviction keeps wait-for
     /// depth `<= 1` and strictly deadlock-free.
     ///
-    /// On Two-Tier VMM pools, both `peer_block_cache` (`evict_unpinned_vram`)
-    /// and `self.cached` (`evict_idle_vram_prefixes_until`) filter victims
-    /// strictly to physical VRAM (`pid < vram_capacity`) so older warm
-    /// Host-NUMA VMM entries are never touched.
+    /// On Two-Tier VMM pools, `peer_block_cache` (`evict_unpinned_vram`)
+    /// reclaims strictly physical VRAM (`pid < vram_capacity`) first; then,
+    /// when `allow_vmm_demote` is true (a free hot snapshot row already exists
+    /// or `--snapshot-overflow` can host the destination), `self.cached`
+    /// demotes idle VRAM pages into L2 `Host-NUMA VMM` before falling back to
+    /// [`Self::evict_idle_vram_prefixes_until`]. When `!allow_vmm_demote` (full
+    /// hot ring without `--snapshot-overflow`), eviction runs directly so a
+    /// hot snapshot row is vacated alongside its VRAM pages.
     ///
     /// Temporarily pins `protected_slot` (and its ancestor lineage) via `in_use`
-    /// so idle eviction can never evict the local parent chain backing
-    /// `cached_binds`.
+    /// so idle demotion/eviction can never disturb the local parent chain
+    /// backing `cached_binds`.
     fn reclaim_vram_for_wide_peer_hydration(
         &mut self,
         pool: &ember_core::PagePool,
         need_vram_free: usize,
         protected_slot: Option<i64>,
+        allow_vmm_demote: bool,
     ) {
         let ts = pool.tier_stats();
         let raw_free = ts.vram_free;
@@ -1057,7 +1043,11 @@ impl Serving {
         }
 
         if pool.has_host_vmm_tier() {
-            let _ = self.evict_idle_vram_prefixes_until(need_vram_free);
+            if allow_vmm_demote {
+                let _ = self.reclaim_idle_vram_prefixes_until(need_vram_free);
+            } else {
+                let _ = self.evict_idle_vram_prefixes_until(need_vram_free);
+            }
         } else {
             let _ = self.evict_idle_prefixes_until(need_vram_free);
         }
@@ -1104,11 +1094,29 @@ impl Serving {
             return None;
         }
         let transfer_row = {
-            let tier = self.overflow.as_ref()?;
-            if !tier.scratch_available() {
-                return None;
+            let avail_row = {
+                let tier = self.overflow.as_ref()?;
+                if tier.scratch_available() {
+                    Some(tier.transfer_row()?)
+                } else {
+                    None
+                }
+            };
+            match avail_row {
+                Some(row) => row,
+                None if self.pending_async_reply_holds_shared_scratch() => {
+                    // Drain an in-flight async reply burst holding `shared_scratch`
+                    // so virtual Wide P2P hydration can reuse the transfer row
+                    // instead of declining with `SnapshotRingFull` and admitting cold.
+                    self.drain_pending_async_reply_if_needed();
+                    let tier = self.overflow.as_ref()?;
+                    if !tier.scratch_available() {
+                        return None;
+                    }
+                    tier.transfer_row()?
+                }
+                None => return None,
             }
-            tier.transfer_row()?
         };
         if transfer_row < 0
             || (transfer_row as usize) >= state_pool_rows
@@ -1346,7 +1354,8 @@ impl Serving {
         // requests.
         let render = prefix_render(input.reasoning_expected, &self.render);
         let state_arm = StateArm::staged(self.mtp);
-        let masked = self.masks_native_request(input.native.as_deref());
+        let masked =
+            input.packed_grammar.is_some() || self.masks_native_request(input.native.as_deref());
         let dense_reader = self.requires_spec_checkpoint(
             cohort.max(1),
             self.prefills_dense(input.logprobs.is_some(), &input.sampling),
@@ -1507,11 +1516,18 @@ impl Serving {
         // idle VRAM pages (excluding `local_parent_slot` and its ancestors) so
         // a warm resident prefix cache does not starve peer hydration.
         let dst_free_pages = self.wide_vram_headroom_pages(&pool, local_parent_slot);
-        // When another async hydration is already in flight on `dual_mode_p2p_stream`,
-        // probe without incrementing `attempts`: cold/unmatched joins admit immediately,
-        // while a second matching join defers briefly until the async slot clears instead
-        // of falling back to a blocking `StreamSync`.
-        if allow_async && self.has_pending_async_wide_peer_hydration() {
+        // A waiting join whose own input is already in flight must not resubmit;
+        // it defers until the completion poll commits the checkpoint.
+        let input_key = (input.ids.as_ptr() as usize, input.ids.len());
+        if allow_async && self.pending_async_hydration_matches_input(input_key) {
+            *async_in_flight = true;
+            return (false, Some(cached_lookup));
+        }
+        // At the concurrent-slot cap, probe without incrementing `attempts`:
+        // cold/unmatched joins admit immediately, while another matching join
+        // defers briefly until a slot clears instead of falling back to a
+        // blocking `StreamSync`.
+        if allow_async && !self.has_async_wide_hydration_capacity() {
             let dst_cached_blocks = dst_cached_cell.get_or_init(build_dst_cached_blocks);
             if let Ok(Some(probe_pin)) = dm.reacquire_wide_peer_hydration(
                 self.rank,
@@ -1576,7 +1592,13 @@ impl Serving {
         // protecting `local_parent_slot` and its ancestors) and/or demote one
         // unpinned hot row into `--snapshot-overflow`, then re-acquire the pin
         // without double-counting `attempts`.
-        let initial_needed_pages = pinned.plan.page_copies.len();
+        // Match the planner's headroom, not just the DMA list. A partial
+        // page packed in the snapshot needs a fresh page at restore; an
+        // explicit tail is already included in the rounded-up span.
+        let initial_needed_pages = pinned
+            .hit_tokens
+            .div_ceil(page_tokens)
+            .saturating_sub(pinned.plan.cached_binds.len());
         let need_vram_reclaim = pool.tier_stats().vram_free < initial_needed_pages;
         let (free_row, non_cached_busy) =
             self.find_free_wide_hydration_snapshot_row(ring_lo, ring_hi, lives, local_parent_slot);
@@ -1697,6 +1719,7 @@ impl Serving {
                 &pool,
                 initial_needed_pages,
                 local_parent_slot,
+                free_row.is_some() || self.overflow.is_some(),
             );
             // Reclaiming idle cached prefixes may also have freed hot snapshot rows.
             let (free_row_after, non_cached_busy_after) = self
@@ -2082,6 +2105,7 @@ mod tests {
             sampling: ember_core::stage::Sampling::default(),
             logprobs: None,
             grammar: None,
+            packed_grammar: None,
             tool: false,
             native: None,
             reasoning_expected: false,
@@ -2100,6 +2124,7 @@ mod tests {
             continuous_usage_stats: false,
             test: TestControls::default(),
             cache_salt,
+            prefix_requirement: crate::serve::PrefixRequirement::default(),
             n: 1,
         }
     }
@@ -2155,6 +2180,7 @@ mod tests {
             &mut serving.cached,
             page_tokens,
             boot.capacity_pages,
+            Some(&serving.continuations),
             now_ms,
             key,
             slot,
@@ -2356,6 +2382,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wide_p2p_reclaim_leaves_room_for_packed_restore_tail() {
+        let (world, table, backend) = make_mock_world(4);
+        let mut owner = make_wide_serving(0, &world, true);
+        let mut dst = make_wide_serving(1, &world, true);
+        let mut prompt: Vec<u32> = (0..(12 * PAGE_TOKENS + 37) as u32).collect();
+        park_checkpoint_with_vram_pattern(&mut owner, &table, &backend, &prompt, 6, None, 0x21);
+
+        // 11 free + two one-page victims + 64 spare reclaimable pages.
+        // Reclaiming only one victim makes reacquisition fail at 12 < 13.
+        let pool = dst.kv_pool.as_ref().cloned().unwrap();
+        let filler = vec![99_999; 64 * PAGE_TOKENS];
+        park_checkpoint_with_vram_pattern(&mut dst, &table, &backend, &filler, 6, None, 0x31);
+        for key in [1, 2] {
+            let lease = pool.lease(1).unwrap();
+            let pid = lease.pages()[0] as u32;
+            dst.peer_block_cache.insert([key; 16], pid, Some(lease));
+        }
+        let _held = pool.lease(POOL_PAGES - 77).unwrap();
+        assert_eq!(pool.tier_stats().vram_free, 11);
+        let span = prompt.len();
+        prompt.extend(80_000..80_128);
+        assert!(dst.try_hydrate_wide_peer_prefix_for_input(&make_text_input(prompt, None), &[]));
+        let entry = dst.cached.iter().find(|e| e.key.span() == span).unwrap();
+        assert_eq!(entry.pages.len(), 12);
+        assert_eq!(pool.tier_stats().vram_free, 1);
+        assert!(dst.peer_block_cache.is_empty());
+        assert_eq!(
+            read_state_row(&table, &backend, 1, entry.slot as usize),
+            read_state_row(&table, &backend, 0, 6)
+        );
     }
 
     #[test]
@@ -3870,6 +3929,7 @@ mod tests {
             &mut s1.cached,
             s1.page_tokens,
             boot1.capacity_pages,
+            Some(&s1.continuations),
             1,
             child_key,
             7,
@@ -4868,3 +4928,9 @@ mod tests {
 
 #[cfg(test)]
 mod virtual_tests;
+
+#[cfg(test)]
+mod pinned_tests;
+
+#[cfg(test)]
+mod vmm_demote_tests;

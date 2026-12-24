@@ -505,6 +505,24 @@ pub(crate) struct Metrics {
     /// entering decode. Added to `ember_admission_queue_depth` when rendering
     /// `ember_queued_prefill_lanes`.
     pub(crate) active_prefill_lanes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Fail-fast prefix-guard `409` refusals (#2657).
+    pub(crate) prefix_guard_rejects: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Boot-catalogue graphs quarantined for unmapped reservation arguments
+    /// (#2662).
+    pub(crate) quarantined_unmapped_graphs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Active pinned continuation anchors (#2658 gauge).
+    pub(crate) anchors_active: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Prompt tokens avoided by `/v1/continuations` delta expansions (#2658).
+    pub(crate) continuations_delta_tokens_saved: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Live continuation records stored in `ContinuationStore` (gauge).
+    pub(crate) continuations_stored_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Live deduplicated CoW bytes charged in `ContinuationStore` (gauge).
+    pub(crate) continuations_stored_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Unpinned continuation records evicted by CRUD-ordered LRU (counter).
+    pub(crate) continuations_evictions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Continuation creates/appends refused with HTTP 400 due to pinned
+    /// capacity or byte-budget exhaustion (counter).
+    pub(crate) continuations_budget_rejects: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The opt-in per-request JSONL log (`--request-log`). `None` on the
     /// default boot, where [`finish_request`] only writes the counters and the
     /// `[ request ]` line.
@@ -560,6 +578,12 @@ pub(crate) struct Metrics {
     /// once per refused restore, and the refusal also logs a `[  warn  ]`
     /// Prefix line.
     pub(crate) prefix_refused_restores: u64,
+    /// `DELETE /v1/sessions/{id}` calls that reclaimed at least one checkpoint.
+    pub(crate) session_delete_released: u64,
+    /// Resident prefix checkpoints reclaimed by `DELETE /v1/sessions/{id}`.
+    pub(crate) session_delete_entries: u64,
+    /// Whole KV pages freed by `DELETE /v1/sessions/{id}`.
+    pub(crate) session_delete_pages_freed: u64,
     /// Snapshot checkpoints a refused state-transfer row suppressed. On a
     /// world every rank drops the boundary so no rank stores the entry; each
     /// rank counts the checkpoint it did not publish, and the refusal logs a
@@ -805,6 +829,16 @@ impl Metrics {
             active_requests: std::sync::Arc::clone(&self.active_requests),
             active_decode_lanes: std::sync::Arc::clone(&self.active_decode_lanes),
             active_prefill_lanes: std::sync::Arc::clone(&self.active_prefill_lanes),
+            prefix_guard_rejects: std::sync::Arc::clone(&self.prefix_guard_rejects),
+            quarantined_unmapped_graphs: std::sync::Arc::clone(&self.quarantined_unmapped_graphs),
+            anchors_active: std::sync::Arc::clone(&self.anchors_active),
+            continuations_delta_tokens_saved: std::sync::Arc::clone(
+                &self.continuations_delta_tokens_saved,
+            ),
+            continuations_stored_count: std::sync::Arc::clone(&self.continuations_stored_count),
+            continuations_stored_bytes: std::sync::Arc::clone(&self.continuations_stored_bytes),
+            continuations_evictions: std::sync::Arc::clone(&self.continuations_evictions),
+            continuations_budget_rejects: std::sync::Arc::clone(&self.continuations_budget_rejects),
             request_log: None,
             journal: None,
             offline_completions: self.offline_completions,
@@ -826,6 +860,9 @@ impl Metrics {
             session_row_reuse_invalidations: self.session_row_reuse_invalidations,
             session_shared_reads: self.session_shared_reads,
             prefix_refused_restores: self.prefix_refused_restores,
+            session_delete_released: self.session_delete_released,
+            session_delete_entries: self.session_delete_entries,
+            session_delete_pages_freed: self.session_delete_pages_freed,
             prefix_refused_snapshots: self.prefix_refused_snapshots,
             mtp_prefill_ladders: self.mtp_prefill_ladders,
             mtp_prefill_closing_rungs: self.mtp_prefill_closing_rungs,
@@ -1877,6 +1914,7 @@ fn render_metrics_body_with_readings(
         // byte-identical to a build from before that series existed; the
         // prefix series below is still absent when `prefix` is `None`, and the
         // hygiene series appears only when a mode is selected.
+        push_area02_telemetry_metrics(&mut body, m);
         if let Some(prefix) = prefix {
             push_prefix_metrics(&mut body, prefix, m);
         }
@@ -1959,6 +1997,7 @@ fn render_metrics_body_with_readings(
         push_u64_str(&mut body, reclaimable);
     }
     body.push('\n');
+    push_area02_telemetry_metrics(&mut body, m);
     if let Some(prefix) = prefix {
         push_prefix_metrics(&mut body, prefix, m);
     }
@@ -1990,6 +2029,124 @@ pub(crate) fn push_lazy_instantiation_metrics(
         protocols::push_u64_str(body, *count);
         body.push('\n');
     }
+}
+
+/// `#2656`/`#2657`/`#2658`/`#2662` keep-alive, prefix-guard, continuation and
+/// boot-quarantine telemetry. The counters are always emitted, including their
+/// zero value on a boot that has not exercised the path.
+fn push_area02_telemetry_metrics(body: &mut String, m: &Metrics) {
+    use crate::protocols::push_u64_str;
+    use std::sync::atomic::Ordering;
+    let keep_alive = crate::world_proxy::keep_alive::keep_alive_metrics_snapshot();
+    body.push_str(
+        "# HELP ember_keep_alive_reused_total Client connections requeued for another request after a clean HTTP/1.1 keep-alive reply.\n\
+         # TYPE ember_keep_alive_reused_total counter\n\
+         ember_keep_alive_reused_total ",
+    );
+    push_u64_str(body, keep_alive.reused_total);
+    body.push_str(
+        "\n# HELP ember_keep_alive_connections_closed_total Keep-alive connections closed at the public world front edge instead of being reused.\n\
+         # TYPE ember_keep_alive_connections_closed_total counter\n\
+         ember_keep_alive_connections_closed_total ",
+    );
+    push_u64_str(body, keep_alive.connections_closed_total);
+    body.push_str(
+        "\n# HELP ember_prefix_guard_rejects_total Fail-fast prefix-cache guard requests refused with HTTP 409 prefix_cache_miss.\n\
+         # TYPE ember_prefix_guard_rejects_total counter\n\
+         ember_prefix_guard_rejects_total ",
+    );
+    push_u64_str(body, m.prefix_guard_rejects.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_anchors_active Pinned continuation anchors currently active and protected from KV eviction.\n\
+         # TYPE ember_anchors_active gauge\n\
+         ember_anchors_active ",
+    );
+    push_u64_str(body, m.anchors_active.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_continuations_delta_tokens_saved_total Prompt tokens avoided by /v1/continuations delta turn expansion.\n\
+         # TYPE ember_continuations_delta_tokens_saved_total counter\n\
+         ember_continuations_delta_tokens_saved_total ",
+    );
+    push_u64_str(
+        body,
+        m.continuations_delta_tokens_saved.load(Ordering::Relaxed),
+    );
+    body.push_str(
+        "\n# HELP ember_continuations_stored_count Live /v1/continuations records currently stored.\n\
+         # TYPE ember_continuations_stored_count gauge\n\
+         ember_continuations_stored_count ",
+    );
+    push_u64_str(body, m.continuations_stored_count.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_continuations_stored_bytes Deduplicated copy-on-write bytes currently stored by /v1/continuations.\n\
+         # TYPE ember_continuations_stored_bytes gauge\n\
+         ember_continuations_stored_bytes ",
+    );
+    push_u64_str(body, m.continuations_stored_bytes.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_continuations_evictions_total Unpinned /v1/continuations records evicted by CRUD-ordered LRU.\n\
+         # TYPE ember_continuations_evictions_total counter\n\
+         ember_continuations_evictions_total ",
+    );
+    push_u64_str(body, m.continuations_evictions.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_continuations_budget_rejects_total /v1/continuations creates or appends rejected with HTTP 400 due to pinned capacity or byte-budget exhaustion.\n\
+         # TYPE ember_continuations_budget_rejects_total counter\n\
+         ember_continuations_budget_rejects_total ",
+    );
+    push_u64_str(body, m.continuations_budget_rejects.load(Ordering::Relaxed));
+    body.push_str(
+        "\n# HELP ember_quarantined_unmapped_graphs_total Boot catalogue graphs quarantined because their rank arguments carried unmapped reservation pointers.\n\
+         # TYPE ember_quarantined_unmapped_graphs_total counter\n\
+         ember_quarantined_unmapped_graphs_total ",
+    );
+    push_u64_str(body, m.quarantined_unmapped_graphs.load(Ordering::Relaxed));
+    body.push('\n');
+}
+
+/// The ten area-02 telemetry values shared by the direct and DOM JSON writers.
+fn area02_telemetry_values(m: &Metrics) -> [(&'static str, u64); 10] {
+    use std::sync::atomic::Ordering;
+    let keep_alive = crate::world_proxy::keep_alive::keep_alive_metrics_snapshot();
+    [
+        ("ember_keep_alive_reused_total", keep_alive.reused_total),
+        (
+            "ember_keep_alive_connections_closed_total",
+            keep_alive.connections_closed_total,
+        ),
+        (
+            "ember_prefix_guard_rejects_total",
+            m.prefix_guard_rejects.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_anchors_active",
+            m.anchors_active.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_continuations_delta_tokens_saved_total",
+            m.continuations_delta_tokens_saved.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_continuations_stored_count",
+            m.continuations_stored_count.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_continuations_stored_bytes",
+            m.continuations_stored_bytes.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_continuations_evictions_total",
+            m.continuations_evictions.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_continuations_budget_rejects_total",
+            m.continuations_budget_rejects.load(Ordering::Relaxed),
+        ),
+        (
+            "ember_quarantined_unmapped_graphs_total",
+            m.quarantined_unmapped_graphs.load(Ordering::Relaxed),
+        ),
+    ]
 }
 
 /// Append the two serving-latency histograms. Both are always present: a
@@ -2431,6 +2588,24 @@ pub(crate) fn push_prefix_metrics(body: &mut String, p: &PrefixMetricsView, m: &
          ember_prefix_refused_restores_total ",
     );
     push_u64_str(body, m.prefix_refused_restores);
+    body.push_str(
+        "\n# HELP ember_session_delete_released_total Explicit DELETE /v1/sessions/{id} requests that reclaimed cached KV state.\n\
+         # TYPE ember_session_delete_released_total counter\n\
+         ember_session_delete_released_total ",
+    );
+    push_u64_str(body, m.session_delete_released);
+    body.push_str(
+        "\n# HELP ember_session_delete_entries_total Resident prefix checkpoints reclaimed by DELETE /v1/sessions/{id}.\n\
+         # TYPE ember_session_delete_entries_total counter\n\
+         ember_session_delete_entries_total ",
+    );
+    push_u64_str(body, m.session_delete_entries);
+    body.push_str(
+        "\n# HELP ember_session_delete_pages_freed_total Whole KV pages freed by DELETE /v1/sessions/{id}.\n\
+         # TYPE ember_session_delete_pages_freed_total counter\n\
+         ember_session_delete_pages_freed_total ",
+    );
+    push_u64_str(body, m.session_delete_pages_freed);
     body.push_str(
         "\n# HELP ember_prefix_refused_snapshots_total Snapshot checkpoints a refused state-transfer row suppressed (one per rank that drops the boundary).\n\
          # TYPE ember_prefix_refused_snapshots_total counter\n\
@@ -3307,6 +3482,12 @@ fn write_metrics_json_fields_with_readings(
     push_json_f64_str(out, m.request_max_tokens.sum);
     out.push_str(",\"ember_unauthorized_total\":");
     push_u64_str(out, m.unauthorized);
+    for (name, value) in area02_telemetry_values(m) {
+        out.push(',');
+        push_json_str(out, name);
+        out.push(':');
+        push_u64_str(out, value);
+    }
     if let Some(counters) = readings.journal_counters {
         for (name, _, value) in counters {
             out.push(',');
@@ -3496,6 +3677,12 @@ fn write_metrics_json_fields_with_readings(
         push_u64_str(out, counters.hook_faults);
         out.push_str(",\"ember_prefix_refused_restores_total\":");
         push_u64_str(out, m.prefix_refused_restores);
+        out.push_str(",\"ember_session_delete_released_total\":");
+        push_u64_str(out, m.session_delete_released);
+        out.push_str(",\"ember_session_delete_entries_total\":");
+        push_u64_str(out, m.session_delete_entries);
+        out.push_str(",\"ember_session_delete_pages_freed_total\":");
+        push_u64_str(out, m.session_delete_pages_freed);
         out.push_str(",\"ember_prefix_refused_snapshots_total\":");
         push_u64_str(out, m.prefix_refused_snapshots);
         out.push_str(",\"ember_mtp_prefill_ladders_total\":");
@@ -3918,6 +4105,9 @@ fn render_metrics_json_with_readings(
         m.request_max_tokens.sum.into(),
     );
     put("ember_unauthorized_total", m.unauthorized.into());
+    for (name, value) in area02_telemetry_values(m) {
+        put(name, value.into());
+    }
     if let Some(counters) = readings.journal_counters {
         for (name, _, value) in counters {
             put(name, value.into());
@@ -4174,6 +4364,18 @@ fn render_metrics_json_with_readings(
         map.insert(
             "ember_prefix_refused_restores_total".to_owned(),
             m.prefix_refused_restores.into(),
+        );
+        map.insert(
+            "ember_session_delete_released_total".to_owned(),
+            m.session_delete_released.into(),
+        );
+        map.insert(
+            "ember_session_delete_entries_total".to_owned(),
+            m.session_delete_entries.into(),
+        );
+        map.insert(
+            "ember_session_delete_pages_freed_total".to_owned(),
+            m.session_delete_pages_freed.into(),
         );
         map.insert(
             "ember_prefix_refused_snapshots_total".to_owned(),
@@ -4574,6 +4776,58 @@ pub(crate) fn push_token_metrics(body: &mut String, m: &Metrics) {
     );
     protocols::push_u64_str(body, m.unauthorized);
     body.push('\n');
+}
+
+#[cfg(test)]
+mod area02_telemetry_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn area02_keep_alive_prefix_continuation_and_quarantine_metrics_render() {
+        let m = Metrics::default();
+        m.prefix_guard_rejects.fetch_add(2, Ordering::Relaxed);
+        m.anchors_active.fetch_add(4, Ordering::Relaxed);
+        m.continuations_delta_tokens_saved
+            .fetch_add(150, Ordering::Relaxed);
+        m.continuations_stored_count.store(12, Ordering::Relaxed);
+        m.continuations_stored_bytes
+            .store(65_536, Ordering::Relaxed);
+        m.continuations_evictions.fetch_add(7, Ordering::Relaxed);
+        m.continuations_budget_rejects
+            .fetch_add(1, Ordering::Relaxed);
+        m.quarantined_unmapped_graphs
+            .fetch_add(3, Ordering::Relaxed);
+
+        let prom = metrics_body(&m);
+        for needle in [
+            "\nember_keep_alive_reused_total ",
+            "\nember_keep_alive_connections_closed_total ",
+            "\nember_prefix_guard_rejects_total 2\n",
+            "\nember_anchors_active 4\n",
+            "\nember_continuations_delta_tokens_saved_total 150\n",
+            "\nember_continuations_stored_count 12\n",
+            "\nember_continuations_stored_bytes 65536\n",
+            "\nember_continuations_evictions_total 7\n",
+            "\nember_continuations_budget_rejects_total 1\n",
+            "\nember_quarantined_unmapped_graphs_total 3\n",
+        ] {
+            assert!(prom.contains(needle), "Prometheus lacks {needle:?}");
+        }
+        let json = metrics_json(&m, None);
+        assert_eq!(json["ember_prefix_guard_rejects_total"], 2);
+        assert_eq!(json["ember_anchors_active"], 4);
+        assert_eq!(json["ember_continuations_delta_tokens_saved_total"], 150);
+        assert_eq!(json["ember_continuations_stored_count"], 12);
+        assert_eq!(json["ember_continuations_stored_bytes"], 65_536);
+        assert_eq!(json["ember_continuations_evictions_total"], 7);
+        assert_eq!(json["ember_continuations_budget_rejects_total"], 1);
+        assert_eq!(json["ember_quarantined_unmapped_graphs_total"], 3);
+        assert!(json["ember_keep_alive_reused_total"].as_u64().is_some());
+        assert!(json["ember_keep_alive_connections_closed_total"]
+            .as_u64()
+            .is_some());
+    }
 }
 
 #[cfg(test)]

@@ -986,6 +986,7 @@ pub(crate) struct NativeStream {
 }
 
 impl NativeStream {
+    #[cfg(test)]
     pub(super) fn for_admission(
         config: Arc<ember_core::tool_parser::ParserConfig>,
         id_prefix: &str,

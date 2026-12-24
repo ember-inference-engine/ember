@@ -10,9 +10,14 @@ const WAIT_BUCKETS: usize = 24;
 pub(super) const WAIT_HISTORY: usize = 16;
 /// Initial tight spin catching immediate host/test publications.
 const INITIAL_SPIN: Duration = Duration::from_micros(32);
-/// Wake this far ahead of the rolling lower-quartile publication time so normal
-/// round-to-round speedup still lands inside the spin window without oversleeping.
-const SPIN_LEAD: Duration = Duration::from_micros(120);
+/// Minimum and maximum wake-ahead window before the rolling lower-quartile
+/// publication time. The lead follows half the observed min-to-max spread,
+/// clamped here: a stable publication cadence wakes close to its quartile (and
+/// spins less, cutting the C=1 `engram_delivery::worker_loop` busy-spin
+/// share) while a wide/tail-heavy bucket keeps the full 120 us lead that
+/// catches early publications without oversleeping.
+const MIN_SPIN_LEAD: Duration = Duration::from_micros(40);
+const MAX_SPIN_LEAD: Duration = Duration::from_micros(120);
 /// Minimum and maximum tight-spin window after waking ahead of the predicted
 /// publication before falling back to short slack-free sleeps.
 pub(super) const MIN_PREDICTED_SPIN: Duration = Duration::from_micros(250);
@@ -32,13 +37,7 @@ const LONG_FALLBACK_SLEEP: Duration = Duration::from_micros(50);
 /// interval after each ten nominal polls, up to the existing long-wait cap.
 /// Use time since the miss, not total job time: a long prefill may still be
 /// inside its predicted spin window long after `LONG_WAIT_THRESHOLD`.
-pub(super) fn ring_poll_sleep(
-    elapsed: Duration,
-    predicted: Option<(Duration, Duration)>,
-) -> Option<Duration> {
-    if elapsed < INITIAL_SPIN {
-        return None;
-    }
+fn ring_poll_sleep(elapsed: Duration, predicted: Option<(Duration, Duration)>) -> Option<Duration> {
     if let Some((wake_at, spin_until)) = predicted {
         if elapsed < wake_at {
             let until_wake = wake_at - elapsed;
@@ -70,6 +69,11 @@ struct WaitBucket {
 }
 
 impl WaitBucket {
+    /// With fewer samples the lower quartile is still just the minimum.
+    fn established(&self) -> bool {
+        self.len >= 4
+    }
+
     fn record(&mut self, wait_ns: u64) {
         self.samples_ns[usize::from(self.next)] = wait_ns;
         self.next = (self.next + 1) % WAIT_HISTORY as u8;
@@ -100,7 +104,12 @@ impl WaitBucket {
         let max_ns = sorted[len - 1];
         let typical = Duration::from_nanos(typical_ns);
         let spread = Duration::from_nanos(max_ns.saturating_sub(min_ns));
-        let wake_at = typical.saturating_sub(SPIN_LEAD);
+        let lead = if self.established() {
+            (spread / 2).clamp(MIN_SPIN_LEAD, MAX_SPIN_LEAD)
+        } else {
+            MAX_SPIN_LEAD
+        };
+        let wake_at = typical.saturating_sub(lead);
         let spin_len = (spread + MIN_PREDICTED_SPIN).clamp(MIN_PREDICTED_SPIN, MAX_PREDICTED_SPIN);
         Some((wake_at, wake_at.saturating_add(spin_len)))
     }
@@ -123,6 +132,23 @@ impl WaitPredictor {
 
     pub(super) fn spin_window(&self, rows: usize) -> Option<(Duration, Duration)> {
         self.buckets[Self::bucket(rows)].spin_window()
+    }
+
+    /// Snapshot one schedule per job, not per flag poll. A lone slow
+    /// observation must not suppress the next job's immediate-publication probe.
+    pub(super) fn poll_schedule(
+        &self,
+        rows: usize,
+    ) -> impl Fn(Duration) -> Option<Duration> + use<> {
+        let predicted = self.spin_window(rows);
+        let skip_initial = self.buckets[Self::bucket(rows)].established()
+            && predicted.is_some_and(|(wake, _)| wake > INITIAL_SPIN);
+        move |elapsed| {
+            if !skip_initial && elapsed < INITIAL_SPIN {
+                return None;
+            }
+            ring_poll_sleep(elapsed, predicted)
+        }
     }
 
     pub(super) fn record(&mut self, rows: usize, wait_ns: u64) {
@@ -174,6 +200,37 @@ mod tests {
     }
 
     #[test]
+    fn wait_predictor_tightens_spin_lead_for_stable_publication_cadence() {
+        let mut bucket = WaitBucket::default();
+        for _ in 0..WAIT_HISTORY {
+            bucket.record(500_000);
+        }
+        let (wake_at, spin_until) = bucket.spin_window().expect("history is populated");
+        assert_eq!(
+            wake_at,
+            Duration::from_micros(460),
+            "a stable 500 us bucket only needs the 40 us minimum lead"
+        );
+        assert_eq!(spin_until, Duration::from_micros(710));
+
+        // A wide distribution still keeps the full 120 us lead so the fast
+        // tail is not slept through.
+        let mut wide = WaitBucket::default();
+        for ns in [350_000u64, 500_000, 650_000] {
+            let count = if ns == 500_000 { 8 } else { 4 };
+            for _ in 0..count {
+                wide.record(ns);
+            }
+        }
+        let (wide_wake, _) = wide.spin_window().expect("wide history");
+        assert_eq!(
+            wide_wake,
+            Duration::from_micros(380),
+            "wide spread keeps the 120 us lead over the 500 us lower quartile"
+        );
+    }
+
+    #[test]
     fn wait_predictor_separates_wide_decode_and_prefill_row_buckets() {
         assert_eq!(WaitPredictor::bucket(0), 0);
         assert_eq!(WaitPredictor::bucket(1), 0);
@@ -203,10 +260,49 @@ mod tests {
     }
 
     #[test]
+    fn only_established_long_waits_skip_the_initial_probe() {
+        let us = Duration::from_micros;
+        let mut pred = WaitPredictor::default();
+        assert_eq!(pred.poll_schedule(24)(us(20)), None);
+        for _ in 0..3 {
+            pred.record(24, 1_440_000);
+            let poll = pred.poll_schedule(24);
+            assert_eq!(poll(us(20)), None);
+            assert_eq!(poll(INITIAL_SPIN), Some(MAX_SLEEP_CHUNK));
+        }
+        pred.record(24, 1_440_000);
+        let poll = pred.poll_schedule(24);
+        assert_eq!(poll(Duration::ZERO), Some(MAX_SLEEP_CHUNK));
+        assert_eq!(poll(us(1_320)), Some(us(80)));
+        assert_eq!(poll(us(1_385)), Some(MIN_SLEEP_THRESHOLD));
+        assert_eq!(poll(us(1_386)), None);
+        assert_eq!(poll(us(1_400)), None);
+        assert_eq!(poll(us(1_650)), Some(FALLBACK_SLEEP));
+        // At 72 us the cold lead (120 us) pins wake_at=0 so spin_until is
+        // MIN_PREDICTED_SPIN (250 us). The fourth observation tightens lead to
+        // 40 us, moving wake_at to exactly INITIAL_SPIN (32 us, so the initial
+        // probe is still kept) and extending spin_until to 282 us.
+        for _ in 0..3 {
+            pred.record(768, 72_000);
+            let short = pred.poll_schedule(768);
+            assert_eq!(short(Duration::ZERO), None);
+            assert_eq!(short(us(249)), None);
+            assert_eq!(short(us(250)), Some(FALLBACK_SLEEP));
+        }
+        pred.record(768, 72_000);
+        let short = pred.poll_schedule(768);
+        assert_eq!(short(Duration::ZERO), None);
+        assert_eq!(short(us(32)), None);
+        assert_eq!(short(us(250)), None);
+        assert_eq!(short(us(281)), None);
+        assert_eq!(short(us(282)), Some(FALLBACK_SLEEP));
+    }
+
+    #[test]
     fn missed_ring_window_backs_off_without_sleeping_through_prediction() {
         let us = Duration::from_micros;
         let window = Some((us(1_400), us(2_000)));
-        assert_eq!(ring_poll_sleep(us(20), window), None);
+        assert_eq!(ring_poll_sleep(us(20), window), Some(MAX_SLEEP_CHUNK));
         assert_eq!(ring_poll_sleep(us(100), window), Some(MAX_SLEEP_CHUNK));
         assert_eq!(ring_poll_sleep(us(1_300), window), Some(us(100)));
         assert_eq!(ring_poll_sleep(us(1_399), window), None);

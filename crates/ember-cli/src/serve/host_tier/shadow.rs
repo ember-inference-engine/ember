@@ -154,7 +154,7 @@ impl Serving {
     /// drained on the device by `LaunchGate::launch` as a peer-copy epoch,
     /// leaving zero GPU execution shadow for overlapped host-tier transfers.
     #[inline]
-    fn last_launch_peer_drained(&self) -> bool {
+    pub(in crate::serve) fn last_launch_peer_drained(&self) -> bool {
         #[cfg(test)]
         if self.host_tier.force_peer_drained_for_test {
             return true;
@@ -185,6 +185,18 @@ impl Serving {
             // urgent H2D restores to post-step `advance_host_return` at the
             // conservative synchronous `upload_quantum`.
             return false;
+        }
+        // A deferred DP-EP join can be waiting for an earlier migration.
+        // Retire completed leases and republish settled checkpoints during
+        // decode, rather than doing that work on the next admission edge.
+        // Only sample the final phase; the pre-admit poll still handles
+        // events that are not ready. Never admit or launch a join here.
+        if phase == 1
+            && self.vram_busy_gate.is_some_and(|gate| {
+                gate.in_flight_vram_pages != 0 || gate.unsettled_promoted_slots != 0
+            })
+        {
+            self.poll_vmm_retirements();
         }
         if !self.host_tier.pending.is_empty() {
             return self.enqueue_host_restore_shadow_inner(round, phase);
@@ -306,6 +318,12 @@ impl Serving {
         }
 
         if self.host_tier.active_prepark.is_none() {
+            let trimmed = self
+                .host_tier
+                .refresh_live_headroom(LIVE_HEADROOM_REFRESH_INTERVAL, None);
+            if trimmed > 0 {
+                self.host_tier.prune_orphaned_deltas(&self.cached);
+            }
             if round == u64::MAX || self.host_tier.preparked.len() >= MAX_PREPARKED_RECORDS {
                 return false;
             }
@@ -384,10 +402,13 @@ impl Serving {
             else {
                 return false;
             };
-            let Some(spare) = self
-                .host_tier
-                .ensure_prepark_room(payload, metadata_bytes(&meta))
-            else {
+            // Look up the session before admission so both the exact-fit and
+            // spare-capacity checks charge the same session metadata that
+            // `ActivePrepark::bytes` charges once the pre-park is installed.
+            let session = self.session_owners.key_for_seq(seq);
+            let meta_charge = metadata_bytes(&meta)
+                .saturating_add(super::session_purge::session_key_bytes(&session));
+            let Some(spare) = self.host_tier.ensure_prepark_room(payload, meta_charge) else {
                 return false;
             };
             let cursor = match self
@@ -407,6 +428,7 @@ impl Serving {
                 meta,
                 pages_kind,
                 backing_key,
+                session,
                 cursor,
             });
         }
@@ -674,9 +696,12 @@ impl Serving {
                     pages_kind: active.pages_kind,
                     backing_key: active.backing_key,
                     peer_sourced: false,
+                    session: active.session,
                 };
                 self.host_tier
                     .push_preparked_with_slot(active.seq, active.slot, record);
+            } else {
+                self.host_tier.sync_metrics();
             }
         }
     }
@@ -1085,6 +1110,7 @@ mod tests {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         };
         serving.host_tier.inflight_bytes = record.bytes();
         serving
@@ -1188,6 +1214,7 @@ mod tests {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         };
         serving.host_tier.inflight_bytes = record.bytes();
         serving
@@ -1359,6 +1386,7 @@ mod tests {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         };
         serving.host_tier.preparked_bytes = rec_b.bytes();
         serving.host_tier.preparked.push_back(PreparkedEntry {

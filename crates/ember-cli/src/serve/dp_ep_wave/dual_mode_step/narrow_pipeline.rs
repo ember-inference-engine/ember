@@ -24,8 +24,8 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 
 use super::{
-    burst_has_unprotected_frame_collision, parse_prefill_capacity,
-    settle_state_transfer_row_no_retry, state_transfer_refusal, Live, Serving,
+    burst_frame_overwrites, settle_state_transfer_row_no_retry, state_transfer_refusal, Live,
+    Serving,
 };
 use crate::session::readback::{Ahead, Site};
 
@@ -980,16 +980,8 @@ impl Serving {
             .iter()
             .any(|op| matches!(op, RankLocalStateOp::Init { .. }))
             .then(|| {
-                self.contracts
-                    .model
-                    .graphs
-                    .iter()
-                    .filter(|g| {
-                        g.kind == crate::contract_stage::kind::INIT
-                            && !ember_core::is_narrow_graph_name(&g.name)
-                    })
-                    .min_by_key(|g| (parse_prefill_capacity(&g.name), g.name.as_str()))
-                    .map(|g| g.name.clone())
+                self.rank_local_init_graph_name()
+                    .map(str::to_owned)
                     .context("dual-mode rank-local init burst requires a declared init* graph")
             })
             .transpose()?;
@@ -1366,17 +1358,18 @@ impl Serving {
         // payloads or submitting GPU work so an allocation failure falls back
         // before packing and no `cuMemHostAlloc` global sync fires mid-burst
         // (matching `local_rungs.rs`).
-        if self.local_state_burst.is_unsynced()
-            || burst_has_unprotected_frame_collision(prepared.iter().map(|item| {
-                (
-                    item.frame,
-                    !matches!(item.meta, PreparedOpMeta::Init { .. }),
-                    item.header_span.is_some(),
-                )
-            }))
-        {
+        if self.local_state_burst.is_unsynced() {
             return Ok(false);
         }
+        let Some(frame_overwritten) = burst_frame_overwrites(prepared.iter().map(|item| {
+            (
+                item.frame,
+                !matches!(item.meta, PreparedOpMeta::Init { .. }),
+                item.header_span.is_some(),
+            )
+        })) else {
+            return Ok(false);
+        };
         if self.local_state_burst.header_slots.len() < m {
             self.local_state_burst.header_slots.resize_with(m, || None);
         }
@@ -1514,12 +1507,6 @@ impl Serving {
         // If a later op in this same burst wrote to `item.frame`, Ignition's
         // `_complete` already zeroed `item`'s device row, so Phase 4 must not
         // recopy from device memory when `aheads[i]` was captured.
-        let frame_overwritten: Vec<bool> = (0..prepared.len())
-            .map(|i| {
-                let f = prepared[i].frame;
-                prepared[i + 1..].iter().any(|later| later.frame == f)
-            })
-            .collect();
         for (i, item) in prepared.into_iter().enumerate() {
             let mut slot_buf = self.local_state_burst.header_slots[i].take();
             let validate_res = match item.meta {
@@ -1570,9 +1557,9 @@ impl Serving {
                         Err(anyhow::anyhow!(
                             "dual-mode Phase-2a {} refused slot {slot} \
                              (src_state_slot={src_state_slot}, dst_snapshot_slot={dst_snapshot_slot}, \
-                             consumed={consumed}): device status 3, error {}",
+                             consumed={consumed}): device status 3, {}",
                             item.graph,
-                            header.error
+                            header.error_detail()
                         ))
                     } else if let Some(refusal) = state_transfer_refusal(
                         crate::contract_stage::kind::SNAPSHOT,

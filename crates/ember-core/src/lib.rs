@@ -97,9 +97,9 @@ pub use page_pool::{
 };
 pub use parallelism::{
     AttentionParallel, CpPrefillContract, CpShardedKvDecodeContract, EpCodec, EpExpertLayout,
-    EpShadowContract, EpShadowSelection, ExpertParallel, NarrowModeContract, ParallelismContract,
-    CP_GROUP_BIT_2, CP_GROUP_BIT_4, MAX_CP_SHARDED_KV_DECODE_BATCH, MAX_DP_EP_NARROW_LANES,
-    MAX_EP_CP_PREFILL_TOKENS, MAX_EP_SHADOW_EXPERTS,
+    EpShadowContract, EpShadowCsfCapacities, EpShadowSelection, ExpertParallel, NarrowModeContract,
+    ParallelismContract, CP_GROUP_BIT_2, CP_GROUP_BIT_4, MAX_CP_SHARDED_KV_DECODE_BATCH,
+    MAX_DP_EP_NARROW_LANES, MAX_EP_CP_PREFILL_TOKENS, MAX_EP_SHADOW_EXPERTS,
 };
 pub use payload::{Metadata, Package, PayloadIndex};
 pub use payload2::{
@@ -125,9 +125,9 @@ pub use suffix_draft::{
     PromptSelfSuffixAutomaton, SaHazardRegime, SharedPrefixSaCache, SuffixExtension,
     SuffixHazardEstimator, TreeBranchProposal, TreeVerifyNode, DEFAULT_MAX_QUERY_CONTEXT,
     DEFAULT_MAX_WINDOW_TOKENS, DEFAULT_MIN_MATCH_LEN, DEFAULT_SHARED_HEAD_PREFIX_TOKENS,
-    DEFAULT_SHARED_PREFIX_SA_ENTRIES, DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, HEAD_FALLBACK_MATCH_LEN,
-    MAX_INLINE_SUFFIX_EXT, SA_HAZARD_REGIMES, SA_IMMEDIATE_RECENCY_TOKENS, SA_MATCH_LEN_BUCKETS,
-    SUFFIX_AGREE_SINGLE,
+    DEFAULT_SHARED_PREFIX_SA_ENTRIES, DEFAULT_SHARED_PREFIX_SA_MAX_BYTES,
+    DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, HEAD_FALLBACK_MATCH_LEN, MAX_INLINE_SUFFIX_EXT,
+    SA_HAZARD_REGIMES, SA_IMMEDIATE_RECENCY_TOKENS, SA_MATCH_LEN_BUCKETS, SUFFIX_AGREE_SINGLE,
 };
 pub use tokenizer::{AddedToken, DeclaredControl, Tokenizer};
 pub use trust::{TrustEntry, TrustRoot, TRUST_ROOT_SCHEMA};

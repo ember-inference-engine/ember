@@ -893,6 +893,10 @@ impl Serving {
         self.round_lanes = lanes;
         self.round_spec = spec;
         self.round_prepared = None;
+        if lanes > 0 && self.round_journal_recording() {
+            let active = active_lanes(&self.metrics);
+            self.round_journal.begin_round(lanes, active);
+        }
         self.begin_planner_summary_round(lanes);
     }
 
@@ -902,6 +906,9 @@ impl Serving {
     /// rather than charging it.
     pub(crate) fn finish_dp_ep_decode_round(&mut self, ok: bool) {
         self.finish_planner_summary_round(ok);
+        if self.round_journal.enabled() {
+            self.round_journal.end_round(std::time::Instant::now());
+        }
         self.round_lanes = 0;
         self.round_spec = false;
     }

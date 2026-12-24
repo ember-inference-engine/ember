@@ -3095,7 +3095,7 @@ fn bench_overflow_c512_c1024_c2048_hotpaths() {
             let mut toks = vec![10_000 + h as u32; page];
             toks[page - 1] = h as u32;
             let mut e = mk_entry(s.slot_lo + h as i64, seq, false, &toks);
-            e.key.prefix.tokens = toks;
+            e.key.prefix.tokens = toks.into();
             s.cached.push_back(e);
             seq += 1;
         }
@@ -3105,7 +3105,7 @@ fn bench_overflow_c512_c1024_c2048_hotpaths() {
             let mut toks = vec![100_000 + o as u32; page];
             toks[page - 1] = o as u32;
             let mut e = mk_entry(ovf_first + o as i64, seq, (o % 8) == 0, &toks);
-            e.key.prefix.tokens = toks;
+            e.key.prefix.tokens = toks.into();
             if o == query_ovf_idx {
                 e.lease = Some(bench_pool.lease(1).expect("bench page lease"));
                 e.pages = vec![0];
@@ -3216,7 +3216,7 @@ fn bench_overflow_c512_c1024_c2048_hotpaths() {
             let mut toks = vec![20_000 + h as u32; page];
             toks[page - 1] = h as u32;
             let mut e = mk_entry(s_int.slot_lo + h as i64, seq_i, false, &toks);
-            e.key.prefix.tokens = toks;
+            e.key.prefix.tokens = toks.into();
             s_int.cached.push_back(e);
             seq_i += 1;
         }
@@ -3225,7 +3225,7 @@ fn bench_overflow_c512_c1024_c2048_hotpaths() {
             let mut toks = vec![200_000 + o as u32; page];
             toks[page - 1] = o as u32;
             let mut e = mk_entry(ovf_first_i + o as i64, seq_i, (o % 8) == 0, &toks);
-            e.key.prefix.tokens = toks;
+            e.key.prefix.tokens = toks.into();
             s_int.cached.push_back(e);
             seq_i += 1;
         }
@@ -3304,5 +3304,280 @@ fn bench_overflow_c512_c1024_c2048_hotpaths() {
         println!(
             "OVERFLOW_HOTPATH_BENCH {label} burst_demote_admit_us={burst_demote_us:.2} burst_reply_row_us={burst_reply_us:.3} stage_restore_us={restore_us:.3} interleaved_ovf_us={interleaved_ovf_us:.2} interleaved_total_us={interleaved_total_us:.2} checksum={checksum}:{interleave_checksum}"
         );
+    }
+}
+
+fn pin_oldest_virtual_leaf(device: i64, host: i64) -> Serving {
+    let (mut serving, _base, _model) = tiered_serving(4, device, host, true);
+    for index in 0..3u32 {
+        let start = index * 1_000_000;
+        let tokens: Vec<u32> = (start..start + PAGE as u32 * (index + 1)).collect();
+        store_chain_entry(&mut serving, &tokens, None, 16);
+    }
+    for _ in 0..device + host {
+        force_demotion(&mut serving, &prompt(PAGE));
+    }
+    assert!(serving.overflow_virtual(slot_at_span(&serving, PAGE)));
+    let reply = run_handle_request_raw(
+        &mut serving,
+        "POST",
+        "/v1/continuations",
+        serde_json::to_vec(&serde_json::json!({
+            "name": "virtual-leaf",
+            "messages": [{"role": "user", "content": "anchor"}],
+            "pinned": true,
+            "pin_token_ids": prompt(PAGE),
+        }))
+        .unwrap(),
+        "",
+    );
+    assert!(reply.starts_with("HTTP/1.1 201 Created\r\n"), "{reply}");
+    serving
+}
+
+#[test]
+fn full_overflow_skips_pinned_lru_for_the_next_eligible_leaf() {
+    for synced in [false, true] {
+        for allocation in ["reply", "virtual", "demote"] {
+            let mut serving = pin_oldest_virtual_leaf(1, 1);
+            let pinned = slot_at_span(&serving, PAGE);
+            let sibling = slot_at_span(&serving, 2 * PAGE);
+            assert!(serving.overflow_virtual(sibling));
+            if synced {
+                assert_eq!(
+                    serving.demote_for_room_in(serving.slot_lo, serving.slot_hi, |_| false),
+                    None
+                );
+            } else {
+                // DerefMut invalidates the structural epoch without changing LRU order.
+                serving.cached.make_contiguous();
+            }
+            assert_eq!(serving.overflow_sync_is_occupancy_synced(), synced);
+            let row = match allocation {
+                "reply" => serving.overflow_reply_row(None),
+                "virtual" => {
+                    serving.mtp_catalog =
+                        Some(crate::serve::sim4::SimWideSpec::rehearsal().catalogue);
+                    serving.alloc_virtual_snapshot_slot()
+                }
+                _ => {
+                    force_demotion(&mut serving, &prompt(PAGE));
+                    Some(slot_at_span(&serving, 3 * PAGE))
+                }
+            };
+            assert_eq!(row, Some(sibling), "{allocation}, synced={synced}");
+            assert_eq!(slot_at_span(&serving, PAGE), pinned);
+            assert!(!serving.cached.iter().any(|e| e.key.span() == 2 * PAGE));
+            assert_eq!(serving.overflow_gauge().unwrap().evicted_exact, 1);
+        }
+    }
+}
+
+#[test]
+fn pin_after_demotion_excludes_virtual_leaf_until_deleted() {
+    let mut serving = pin_oldest_virtual_leaf(1, 0);
+    let pinned = slot_at_span(&serving, PAGE);
+    assert_eq!(serving.overflow_reply_row(None), None);
+    assert_eq!(
+        serving.demote_for_room_in(serving.slot_lo, serving.slot_hi, |_| true),
+        None
+    );
+    assert_eq!(slot_at_span(&serving, PAGE), pinned);
+    assert_eq!(serving.overflow_gauge().unwrap().evicted_exact, 0);
+    let reply = run_handle_request_raw(
+        &mut serving,
+        "DELETE",
+        "/v1/continuations/virtual-leaf",
+        Vec::new(),
+        "",
+    );
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+    assert!(serving
+        .demote_for_room_in(serving.slot_lo, serving.slot_hi, |_| true)
+        .is_some());
+    assert_eq!(serving.overflow_gauge().unwrap().evicted_exact, 1);
+}
+
+/// A pinned Brain Anchor leaf protects its own hot snapshot row AND its full
+/// `parent_slot()` ancestor lineage from hot-VRAM -> `SnapshotOverflow`
+/// demotion, while an unrelated unpinned sibling still demotes normally.
+#[test]
+fn pinned_brain_anchor_lineage_survives_hot_to_overflow_demotion() {
+    let (mut serving, _base, model) = tier_serving(4, 8, true);
+    let (a_root, _) = store_chain_entry(&mut serving, &prompt(PAGE), None, 16);
+    let (a_leaf, _) = store_chain_entry(&mut serving, &prompt(2 * PAGE), Some(a_root), 16);
+    let b_tokens: Vec<u32> = (10_000..10_000 + PAGE as u32).collect();
+    let (b_root, _) = store_chain_entry(&mut serving, &b_tokens, None, 16);
+    for row in [a_root, a_leaf, b_root] {
+        model.fill_pool_row(row, SALT);
+    }
+
+    // Pin the leaf of chain A through the real HTTP continuation route: its
+    // pin key matches only `a_leaf`, so protecting `a_root` exercises the
+    // ancestor-lineage walk.
+    let reply = run_handle_request_raw(
+        &mut serving,
+        "POST",
+        "/v1/continuations",
+        serde_json::to_vec(&serde_json::json!({
+            "name": "pinned-leaf",
+            "messages": [{"role": "user", "content": "anchor"}],
+            "pinned": true,
+            "pin_token_ids": prompt(2 * PAGE),
+        }))
+        .unwrap(),
+        "",
+    );
+    assert!(
+        reply.starts_with("HTTP/1.1 201 Created\r\n"),
+        "got: {reply}"
+    );
+    assert_eq!(response_body(&reply)["pinned"], true);
+
+    // The full hot ring demotes only the unpinned sibling `b_root`; the pinned
+    // leaf and its ancestor root both stay on physical hot rows.
+    let granted = force_demotion(&mut serving, &(5_000_000..5_000_600).collect::<Vec<u32>>());
+    release_probe_row(&mut serving, granted);
+    assert!(
+        serving
+            .cached
+            .iter()
+            .any(|entry| entry.slot == a_leaf && !serving.overflow_virtual(entry.slot)),
+        "pinned leaf must remain in the hot ring"
+    );
+    assert!(
+        serving
+            .cached
+            .iter()
+            .any(|entry| entry.slot == a_root && !serving.overflow_virtual(entry.slot)),
+        "pinned leaf's ancestor root must remain in the hot ring"
+    );
+    assert!(serving.cached.iter().all(|entry| entry.slot != b_root));
+    assert_eq!(
+        serving
+            .cached
+            .iter()
+            .filter(|entry| serving.overflow_virtual(entry.slot))
+            .count(),
+        1,
+        "exactly the unpinned sibling demoted into the overflow tier"
+    );
+    assert_eq!(serving.overflow_gauge().expect("the tier").demotions, 1);
+}
+
+/// With every hot entry covered by one pinned anchor (the tip and all its
+/// ancestors), demotion refuses instead of moving a protected checkpoint;
+/// deleting the continuation unpins the chain and re-enables demotion.
+#[test]
+fn pinned_only_hot_ring_refuses_demotion_until_unpinned() {
+    let (mut serving, _base, _model) = tier_serving(4, 8, true);
+    let (head, root, exact) = chain_below_head(&mut serving, 400);
+    let reply = run_handle_request_raw(
+        &mut serving,
+        "POST",
+        "/v1/continuations",
+        serde_json::to_vec(&serde_json::json!({
+            "name": "pinned-tip",
+            "messages": [{"role": "user", "content": "anchor"}],
+            "pinned": true,
+            "pin_token_ids": prompt(400),
+        }))
+        .unwrap(),
+        "",
+    );
+    assert!(
+        reply.starts_with("HTTP/1.1 201 Created\r\n"),
+        "got: {reply}"
+    );
+    assert_eq!(
+        serving.demote_for_room_in(serving.slot_lo, serving.slot_hi, |_| true),
+        None,
+        "a fully pinned chain must not demote out of hot VRAM"
+    );
+    assert!(serving
+        .cached
+        .iter()
+        .all(|entry| !serving.overflow_virtual(entry.slot)));
+    assert!(
+        serving.cached.iter().any(|entry| entry.slot == head)
+            && serving.cached.iter().any(|entry| entry.slot == root)
+            && serving.cached.iter().any(|entry| entry.slot == exact),
+        "the whole pinned chain stays on its hot rows"
+    );
+
+    let del = run_handle_request_raw(
+        &mut serving,
+        "DELETE",
+        "/v1/continuations/pinned-tip",
+        Vec::new(),
+        "",
+    );
+    assert!(del.starts_with("HTTP/1.1 200 OK\r\n"), "got: {del}");
+    assert!(
+        serving
+            .demote_for_room_in(serving.slot_lo, serving.slot_hi, |_| true)
+            .is_some(),
+        "after unpinning, the LRU hot row demotes again"
+    );
+    assert_eq!(
+        serving
+            .cached
+            .iter()
+            .filter(|entry| serving.overflow_virtual(entry.slot))
+            .count(),
+        1
+    );
+}
+
+/// Regression: when a virtual overflow hit arrives with `snapshot_slot == 0`
+/// ("no snapshot row granted") or a negative sentinel, `stage_overflow_restore`
+/// must degrade fail-closed to a full prefill (`prefix_len = 0`) instead of
+/// copying into live row `0` (`RowAt::Pool(0)`) and staging `prefix_slot = 0`.
+#[test]
+fn stage_overflow_restore_rejects_zero_and_negative_destination_without_clobbering_row_zero() {
+    let (mut serving, base, model) = tier_serving(2, 4, true);
+    let (head, _) = store_chain_entry(&mut serving, &prompt(PAGE), None, 16);
+    model.fill_pool_row(head, SALT);
+    // Demote `head` into the overflow tier so it holds a virtual slot.
+    serving.demote_for_room();
+    let tier_slot = serving
+        .cached
+        .iter()
+        .find(|entry| serving.overflow_virtual(entry.slot))
+        .expect("head demoted into overflow tier")
+        .slot;
+    assert_ne!(
+        model.tier_row(tier_slot, base),
+        vec![0xA5; ROW_BYTES as usize]
+    );
+    // Sentinel pattern in live row 0 must survive completely untouched.
+    model.fill_pool_row(0, 0xA5);
+    let row0_before = model.pool_row(0);
+
+    for bad_dst in [0i64, -1i64] {
+        let mut resume = crate::contract_stage::Resume {
+            prefix_len: PAGE,
+            prefix_slot: tier_slot,
+            snapshot_slot: bad_dst,
+            generation: 1,
+            page_base: 0,
+        };
+        serving.stage_overflow_restore(&mut resume);
+        assert_eq!(
+            resume.prefix_len, 0,
+            "destination={bad_dst} must degrade virtual restore fail-closed to full prefill"
+        );
+        assert_eq!(
+            resume.prefix_slot, tier_slot,
+            "destination={bad_dst} must not rewrite prefix_slot to {bad_dst}"
+        );
+        assert_eq!(
+            model.pool_row(0),
+            row0_before,
+            "destination={bad_dst} must never clobber live RowAt::Pool(0)"
+        );
+        let gauge = serving.overflow_gauge().expect("overflow tier present");
+        assert_eq!(gauge.restores_exact, 0);
+        assert_eq!(gauge.restores_reply, 0);
     }
 }

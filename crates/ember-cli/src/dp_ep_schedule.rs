@@ -343,7 +343,8 @@ pub(crate) fn elect_dp_ep_prefill(
 ///
 /// Mirrors the homogeneous `PackedPrefill | Prefill` and `Decode` counter rules:
 /// - Ranks that executed a `Prefill` or `PackedPrefill` action (or held no
-///   local prefill) reset both counters to `0`.
+///   local prefill) reset both counters to `0`. A CP helper advances a
+///   peer's prompt, so its own waiting prefill still earns bypass credit.
 /// - Ranks that held a ready local prefill but ran `ZeroLive`, `SpecWidthOne`,
 ///   or `Decode` alongside sibling prefill(s) increment `prefill_bypassed` so
 ///   [`DP_EP_PREFILL_BYPASS_CAP`] prevents indefinite phase starvation.
@@ -362,7 +363,12 @@ pub(crate) fn update_hetero_prefill_counters(
             DpEpRankAction::Prefill(_) | DpEpRankAction::PackedPrefill(_)
         )
     };
-    if !has_local_prefill || decision.per_rank_actions.get(rank).is_some_and(is_prefill) {
+    let advanced_local = decision.per_rank_actions.get(rank).is_some_and(is_prefill)
+        && decision
+            .cp_prefill
+            .as_ref()
+            .is_none_or(|cp| cp.per_rank_owner[rank] == Some(rank));
+    if !has_local_prefill || advanced_local {
         *prefill_waited = 0;
         *prefill_bypassed = 0;
     } else if decision.per_rank_actions.iter().any(is_prefill) {
@@ -593,13 +599,13 @@ impl DpEpStepDecision {
             DpEpStepKind::HeteroMain | DpEpStepKind::HeteroSplit
                 if matches!(
                     self.per_rank_actions.get(rank),
-                    Some(DpEpRankAction::Prefill(g)) if crate::prefill_policy::is_coexec_prefill(g)
+                    Some(DpEpRankAction::Prefill(g)) if is_coexec_chunk(g)
                 ) =>
             {
                 previous.saturating_add(1)
             }
             DpEpStepKind::Prefill
-                if crate::prefill_policy::is_coexec_prefill(&self.graph)
+                if is_coexec_chunk(&self.graph)
                     && self.active_ranks.get(rank).copied().unwrap_or(false) =>
             {
                 previous.saturating_add(1)
@@ -646,6 +652,13 @@ impl DpEpStepDecision {
     }
 }
 
+// A sampling coexec terminal finishes the prompt. It resets the chunk streak
+// but still counts toward the ordinary local prefill limit.
+fn is_coexec_chunk(graph: &str) -> bool {
+    crate::prefill_policy::is_coexec_prefill(graph)
+        && !crate::prefill_policy::is_coexec_terminal_prefill(graph)
+}
+
 /// True when a homogeneous `coexec_prefill*` wave would stall active local
 /// decode/speculative lanes on a participating mixed rank after already running
 /// `1` consecutive mixed coexec step. Mirrors the heterogeneous
@@ -657,7 +670,7 @@ fn homogeneous_coexec_streak_exhausted(
     reports: &[DpEpRankStepReport],
     elected: &ElectedDpEpPrefill,
 ) -> bool {
-    crate::prefill_policy::is_coexec_prefill(elected.graph_name())
+    is_coexec_chunk(elected.graph_name())
         && elected
             .local_live_tokens()
             .iter()
@@ -756,9 +769,7 @@ pub(crate) fn should_defer_hetero_prefill(
                         return false;
                     }
                     match action {
-                        DpEpRankAction::Prefill(g)
-                            if crate::prefill_policy::is_coexec_prefill(g) =>
-                        {
+                        DpEpRankAction::Prefill(g) if is_coexec_chunk(g) => {
                             r.coexec_prefill_streak >= 1
                                 || r.local_prefill_streak >= DP_EP_MAX_PREFILL_STREAK
                         }

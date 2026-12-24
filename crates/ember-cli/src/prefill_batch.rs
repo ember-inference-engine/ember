@@ -133,6 +133,27 @@ impl BatchGraph {
         Self::from_execution_scoped(graphs, true)
     }
 
+    /// Construct a [`BatchGraph`] descriptor from a validated wide single-strip
+    /// `coexec_packed_terminal_prefill-b{B}-w{W}-p{P}[-no-mtp]` graph name
+    /// (`recipes#92`), mirroring [`Self::from_execution`]'s per-request query cap.
+    #[must_use]
+    pub(crate) fn coexec_packed_terminal_from_name(
+        name: &str,
+        speculation_enabled: Option<bool>,
+    ) -> Option<Self> {
+        let (batch, width, tokens) =
+            ember_core::payload2::parse_coexec_packed_terminal_prefill(name)?;
+        let max_query_tokens = Self::default_max_query_tokens(batch, tokens).min(width);
+        Some(Self {
+            name: name.to_owned(),
+            batch,
+            tokens,
+            max_query_tokens,
+            encoder_twin: None,
+            speculation_enabled,
+        })
+    }
+
     fn from_execution_scoped(
         graphs: &[ember_core::manifest::ExecutionGraphRow],
         narrow_only: bool,
@@ -149,6 +170,9 @@ impl BatchGraph {
             } else {
                 ember_core::is_served_graph_name(&row.name)
                     && !ember_core::is_narrow_graph_name(&row.name)
+                    // Co-execution terminals never split or preempt the ordinary packed ladder.
+                    && !crate::prefill_policy::is_coexec_terminal_prefill(&row.name)
+                    && !crate::prefill_policy::is_coexec_packed_terminal_prefill(&row.name)
             }
         };
         let has_terminal = graphs
@@ -260,7 +284,10 @@ impl BatchGraph {
         let logical = ember_core::strip_narrow_graph_prefix(&self.name)
             .or_else(|| self.name.strip_prefix(ember_core::NARROW_GRAPH_PREFIX))
             .unwrap_or(&self.name);
-        if logical.starts_with("terminal_") || logical.starts_with("packed-terminal-prefill") {
+        if logical.starts_with("terminal_")
+            || logical.starts_with("packed-terminal-prefill")
+            || crate::prefill_policy::is_coexec_packed_terminal_prefill(logical)
+        {
             return self.encoder_twin.as_deref();
         }
         Some(self.name.as_str())

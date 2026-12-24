@@ -311,6 +311,7 @@ impl NativeParser {
             Mode::DsmlOuter => {
                 !self.frame_text
                     && (self.dsml_invokes != 0
+                        || self.config.enforce_declared_tools
                         || (self.config.starts_in_tool_calls
                             && !self.frame_prefix.starts_with('<')))
             }

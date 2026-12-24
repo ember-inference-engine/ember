@@ -88,6 +88,11 @@ impl PendingAsyncReplyBurst {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shared_scratch_for_test(&mut self, scratch: i64) {
+        self.shared_scratch = Some(scratch);
+    }
+
     /// Leak every lane's KV `PageLease` on unproven DMA or stop-drop so
     /// in-flight GPU work can never race with reallocated pages (`#563`).
     pub(crate) fn leak_unproven_leases_for_stop(&mut self) {
@@ -242,6 +247,14 @@ impl Serving {
         self.wave_ahead.reply_burst().has_pending_async()
     }
 
+    #[inline]
+    pub(crate) fn pending_async_reply_holds_shared_scratch(&self) -> bool {
+        self.wave_ahead
+            .reply_burst()
+            .pending_async()
+            .is_some_and(|burst| burst.shared_scratch.is_some())
+    }
+
     /// Finished lanes whose decode-end reply snapshot is still in flight on
     /// `self.stream`. Their physical `slot` (and `live_state_slot(slot)`) must
     /// not be handed to a newly admitted lane or helper scratch slot until the
@@ -287,9 +300,51 @@ impl Serving {
         Ok(ev)
     }
 
+    /// Whether any uncommitted [`PendingAsyncReplyBurst`] item would key an
+    /// exact prefix hit for `input` once its GPU `snapshot1` settles.
+    ///
+    /// Checking the final token of `item.plan.key.prefix.tokens` first rejects
+    /// unrelated sessions in O(1) without scanning shared system prompts; when a
+    /// returning turn continues an in-flight reply leaf, draining the burst
+    /// before `resident_prefix_lookup` avoids missing the reply leaf and
+    /// re-prefilling all reply tokens.
+    pub(crate) fn pending_async_reply_matches_input(&self, input: &ChatInput) -> bool {
+        if !input.images.is_empty()
+            || input.audio.is_some()
+            || !input.media.is_empty()
+            || input.test.bypasses_cache()
+        {
+            return false;
+        }
+        let Some(burst) = self.wave_ahead.reply_burst().pending_async() else {
+            return false;
+        };
+        let ids = input.ids.as_slice();
+        burst.items.iter().any(|item| {
+            let Some(lane) = burst.lanes.get(item.lane_idx) else {
+                return false;
+            };
+            if lane.cache_salt != input.cache_salt
+                || lane.reasoning_expected != input.reasoning_expected
+            {
+                return false;
+            }
+            let fed = item.plan.key.prefix.tokens.as_slice();
+            let span = fed.len();
+            span > 0 && ids.len() >= span && ids[span - 1] == fed[span - 1] && ids[..span] == *fed
+        })
+    }
+
     /// Move participating lanes into a [`PendingAsyncReplyBurst`], pinning each
     /// item's `plan.parent` against `self.cached` eviction while the GPU
     /// snapshot is in flight.
+    ///
+    /// When `spans_already_invalidated` is `true`, Phase 2 already ran
+    /// surgical [`WaveResident::invalidate_spans`] for every H2D copy enqueued
+    /// onto `self.stream` (preserving all untouched live lanes' resident
+    /// staging tables and `AdmissionResident`), so a full `WaveResident` wipe
+    /// is unnecessary. Callers that bypassed Phase 2 (such as sessionless test
+    /// mocks) pass `false` and fail closed with a full `invalidate()`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_pending_async_reply_burst(
         &mut self,
@@ -298,14 +353,16 @@ impl Serving {
         aheads: Vec<Option<Ahead>>,
         shared_scratch: Option<i64>,
         event: u64,
+        spans_already_invalidated: bool,
         #[cfg(test)] synthetic_headers: Vec<Option<RecordHeader>>,
     ) {
-        // Invalidate `WaveResident` before returning asynchronously: the reply
-        // snapshot burst's H2D/local writes are already queued on `self.stream`
-        // while `WaveResident::committed` still holds pre-burst contents, so
-        // keeping stale committed bytes would allow later `begin_local_state_burst`
-        // / `filter_local_write` calls to skip required uploads on slot reuse.
-        self.wave_resident.invalidate();
+        if !spans_already_invalidated {
+            // Fallback for callers that did not run Phase 2's per-copy
+            // `WaveResident::invalidate_spans(copies)`: fail closed so later
+            // `begin_local_state_burst` / `filter_local_write` calls never diff
+            // against stale committed bytes.
+            self.wave_resident.invalidate();
+        }
         let first_record = prepared.first().map(|item| (item.frame_idx, item.slot));
         let mut items = Vec::with_capacity(prepared.len());
         #[cfg(test)]
@@ -666,8 +723,11 @@ impl Serving {
             self.reserved_snapshots.remove(&item.row);
             if let Err(reason) = stored {
                 self.reply_skip(lane.slot, reason);
-            } else if verified {
-                self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+            } else {
+                self.note_session_slot(lane.session.as_deref(), lane.cache_salt, item.row);
+                if verified {
+                    self.stamp_snapshot_writer(item.row, lane.slot, lane.resume.generation);
+                }
             }
         }
         for mut lane in burst.lanes {
@@ -1178,5 +1238,216 @@ mod tests {
             "poll must never commit an async reply snapshot when context_dead is true"
         );
         assert_eq!(serving.metrics.reply_rows_skipped, 1);
+    }
+
+    #[test]
+    fn async_reply_surgical_span_invalidation_preserves_untouched_live_lanes_and_admission_resident(
+    ) {
+        let (mut serving, ctrl) = make_async_reply_serving();
+
+        // Seed `WaveResident` with:
+        // - finishing lane 0's `request_state_rows` span (`va_lane0`)
+        // - untouched live lane 1's `request_state_rows` (`va_lane1`) and `page_tables` (`va_pt1`)
+        // - `AdmissionResident` (`admission_histogram` + `admission_grammar_mask`)
+        let va_lane0 = 0x1_0000_0000u64;
+        let va_lane1 = 0x1_0000_0100u64;
+        let va_pt1 = 0x1_0001_0000u64;
+        let va_adm_hist = 0x2_0000_0000u64;
+        let va_adm_mask = 0x2_0010_0000u64;
+        let row0 = ember_core::stage_contract::LocalWritePayload::Bytes(vec![0x11u8; 64]);
+        let row1 = ember_core::stage_contract::LocalWritePayload::Bytes(vec![0x22u8; 64]);
+        let pt1 = ember_core::stage_contract::LocalWritePayload::Bytes(vec![0x33u8; 64]);
+        let adm_hist = ember_core::stage_contract::LocalWritePayload::Uniform {
+            byte: 0x00,
+            len: 256,
+        };
+        let adm_mask = ember_core::stage_contract::LocalWritePayload::Uniform {
+            byte: 0xFF,
+            len: 256,
+        };
+
+        let mut seed_local = serving.wave_resident.begin_local_state_burst();
+        assert!(seed_local.filter_local_write(
+            &serving.wave_resident,
+            "request_state_rows",
+            va_lane0,
+            &row0,
+        ));
+        assert!(seed_local.filter_local_write(
+            &serving.wave_resident,
+            "request_state_rows",
+            va_lane1,
+            &row1,
+        ));
+        assert!(seed_local.filter_local_write(&serving.wave_resident, "page_tables", va_pt1, &pt1));
+        serving.wave_resident.commit_local_state_burst(seed_local);
+
+        let mut seed_adm = serving.wave_resident.begin_admission_burst();
+        assert!(seed_adm.filter_local_write("admission_histogram", va_adm_hist, &adm_hist));
+        assert!(seed_adm.filter_local_write("admission_grammar_mask", va_adm_mask, &adm_mask));
+        serving.wave_resident.commit_admission_burst(seed_adm);
+        assert_eq!(serving.wave_resident.admission_committed_len(), 2);
+
+        let epoch_before = serving.wave_resident.epoch();
+        let non_dense_before = serving.wave_resident.non_dense_epoch();
+
+        // Simulate real GPU Phase 2 (`burst.rs:1268`): surgical span invalidation
+        // for lane 0's touched H2D copy, followed by `install_pending_async_reply_burst`
+        // with `spans_already_invalidated = true`.
+        let prompt0: Vec<u32> = (6000..6000 + (2 * PAGE) as u32).collect();
+        let (_parent0, parent0_pages) = park_exact_parent(&mut serving, &prompt0);
+        let (lane0, _c0) =
+            make_finished_reply_lane(&serving, 0, prompt0, &parent0_pages, vec![55; PAGE + 16]);
+        let ev = ctrl.record_event();
+        serving.wave_ahead.reply_burst_mut().mark_unsynced();
+        serving.wave_resident.invalidate_spans(&[(va_lane0, 0, 64)]);
+        serving.install_pending_async_reply_burst(
+            vec![lane0],
+            Vec::new(),
+            Vec::new(),
+            None,
+            ev,
+            true,
+            Vec::new(),
+        );
+
+        // Epochs must still advance to invalidate pre-packed speculative windows
+        // and DenseResident.
+        assert_ne!(serving.wave_resident.epoch(), epoch_before);
+        assert_ne!(serving.wave_resident.non_dense_epoch(), non_dense_before);
+
+        // Touched lane 0 span must be invalidated, while untouched live lane 1
+        // and `AdmissionResident` remain warm (zero full-fleet re-upload spike).
+        let mut check_local = serving.wave_resident.begin_local_state_burst();
+        assert!(
+            check_local.filter_local_write(
+                &serving.wave_resident,
+                "request_state_rows",
+                va_lane0,
+                &row0,
+            ),
+            "touched lane 0 span must be invalidated by Phase-2 invalidate_spans"
+        );
+        assert!(
+            !check_local.filter_local_write(
+                &serving.wave_resident,
+                "request_state_rows",
+                va_lane1,
+                &row1,
+            ),
+            "untouched live lane 1 request_state_rows must stay resident across async reply"
+        );
+        assert!(
+            !check_local.filter_local_write(&serving.wave_resident, "page_tables", va_pt1, &pt1),
+            "untouched live lane 1 page_tables must stay resident across async reply"
+        );
+        assert_eq!(
+            serving.wave_resident.admission_committed_len(),
+            2,
+            "AdmissionResident must stay warm across unrelated async reply snapshot"
+        );
+        let mut check_adm = serving.wave_resident.begin_admission_burst();
+        assert!(!check_adm.filter_local_write("admission_histogram", va_adm_hist, &adm_hist));
+        assert!(!check_adm.filter_local_write("admission_grammar_mask", va_adm_mask, &adm_mask));
+
+        // Failure/rollback still fails closed with full `WaveResident::invalidate()`.
+        ctrl.fail_event("simulated async reply failure");
+        assert!(serving.poll_async_reply_snapshots());
+        assert_eq!(serving.wave_resident.admission_committed_len(), 0);
+        let mut after_rollback = serving.wave_resident.begin_local_state_burst();
+        assert!(after_rollback.filter_local_write(
+            &serving.wave_resident,
+            "request_state_rows",
+            va_lane1,
+            &row1,
+        ));
+    }
+
+    #[test]
+    fn pending_async_reply_matches_input_detects_continuation_and_rejects_unrelated_sessions() {
+        let (mut serving, _ctrl) = make_async_reply_serving();
+        let prompt0: Vec<u32> = (7000..7000 + (2 * PAGE) as u32).collect();
+        let reply0: Vec<u32> = (8000..8000 + (PAGE + 12) as u32).collect();
+        let (_parent0, parent0_pages) = park_exact_parent(&mut serving, &prompt0);
+        let (lane0, _c0) =
+            make_finished_reply_lane(&serving, 0, prompt0.clone(), &parent0_pages, reply0.clone());
+        let mut lives = Vec::new();
+        let mut first_error = None;
+        serving.settle_finished_lanes(vec![lane0], &mut lives, &mut first_error);
+        assert!(serving.has_pending_async_reply_snapshots());
+
+        let make_input =
+            |ids: Vec<u32>, reasoning: bool, salt: Option<crate::prefix_cache::CacheSalt>| {
+                let mut input = crate::serve::ChatInput {
+                    ids: std::sync::Arc::new(ids),
+                    budget: 16,
+                    eos: EosPolicy::default(),
+                    token_stops: Vec::new(),
+                    sampling: ember_core::stage::Sampling::default(),
+                    logprobs: None,
+                    grammar: None,
+                    packed_grammar: None,
+                    tool: false,
+                    native: None,
+                    reasoning_expected: reasoning,
+                    session_boundary: 0,
+                    own_session_boundary: 0,
+                    replay_anchor: 0,
+                    structural_shared_boundary: 0,
+                    exact_end_ok: true,
+                    shared_head: false,
+                    cache_salt: salt,
+                    prefix_requirement: crate::serve::PrefixRequirement::default(),
+                    images: Vec::new(),
+                    audio: None,
+                    media: Default::default(),
+                    streaming: false,
+                    include_usage: false,
+                    include_timings: false,
+                    continuous_usage_stats: false,
+                    test: Default::default(),
+                    n: 1,
+                };
+                input.session_boundary = input.ids.len();
+                input
+            };
+
+        // Returning turn `prompt0 + reply0 + next_user` matches.
+        let mut turn2 = prompt0.clone();
+        turn2.extend_from_slice(&reply0);
+        turn2.extend_from_slice(&[999_001, 999_002, 999_003]);
+        assert!(serving.pending_async_reply_matches_input(&make_input(turn2.clone(), false, None)));
+
+        // Exact span `prompt0 + reply0` also matches.
+        let mut exact_span = prompt0.clone();
+        exact_span.extend_from_slice(&reply0);
+        assert!(serving.pending_async_reply_matches_input(&make_input(exact_span, false, None)));
+
+        // Different reasoning flag or cache salt must NOT match.
+        assert!(!serving.pending_async_reply_matches_input(&make_input(turn2.clone(), true, None)));
+        let salt = crate::prefix_cache::CacheSalt::from_raw("tenant-other");
+        assert!(!serving.pending_async_reply_matches_input(&make_input(
+            turn2.clone(),
+            false,
+            salt
+        )));
+
+        // Requests that bypass the prefix cache must NOT trigger a synchronous drain.
+        let mut bypass = make_input(turn2, false, None);
+        bypass.test = TestControls::parse(
+            &serde_json::json!({"ember_test": {"session_cache": false}}),
+            true,
+        )
+        .expect("valid test controls");
+        assert!(bypass.test.bypasses_cache());
+        assert!(!serving.pending_async_reply_matches_input(&bypass));
+
+        // Different session sharing only `prompt0` with different reply tail must NOT match.
+        let mut fork = prompt0.clone();
+        fork.extend(vec![12345u32; reply0.len() + 4]);
+        assert!(!serving.pending_async_reply_matches_input(&make_input(fork, false, None)));
+
+        // Shorter prompt than reply span must NOT match.
+        assert!(!serving.pending_async_reply_matches_input(&make_input(prompt0, false, None)));
     }
 }

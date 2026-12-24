@@ -36,6 +36,9 @@ const DP_EP_CP_SHARDED_KV_DECODE_KEY: &str = "dp_ep_cp_sharded_kv_decode";
 const DP_EP_CP_SHARDED_KV_GROUP_SIZE_KEY: &str = "dp_ep_cp_sharded_kv_group_size";
 const DP_EP_CP_SHARDED_KV_CAPACITIES_KEY: &str = "dp_ep_cp_sharded_kv_capacities";
 const EP_SHADOW_EXPERTS_KEY: &str = "ep_shadow_experts";
+const EP_SHADOW_LAYER_EXPERTS_KEY: &str = "ep_shadow_layer_experts";
+const EP_SHADOW_CSF_W13_RECORD_CAPACITY_KEY: &str = "ep_shadow_csf_w13_record_capacity";
+const EP_SHADOW_CSF_W2_RECORD_CAPACITY_KEY: &str = "ep_shadow_csf_w2_record_capacity";
 const EP_SHADOW_SELECTION_KEY: &str = "ep_shadow_selection";
 const EP_SHADOW_PROFILE_SHA256_KEY: &str = "ep_shadow_profile_sha256";
 const EP_STREAMING_BAR1_KEY: &str = "ep_streaming_bar1";
@@ -162,6 +165,9 @@ pub fn declared_parallelism(
     let mut dp_ep_cp_sharded_kv_group_size: Option<usize> = None;
     let mut dp_ep_cp_sharded_kv_capacities: Option<Vec<usize>> = None;
     let mut ep_shadow_experts: Option<usize> = None;
+    let mut ep_shadow_layer_experts = None;
+    let mut ep_shadow_csf_w13_record_capacity: Option<[u32; 40]> = None;
+    let mut ep_shadow_csf_w2_record_capacity: Option<[u32; 40]> = None;
     let mut ep_shadow_selection: Option<crate::EpShadowSelection> = None;
     let mut ep_shadow_profile_sha256: Option<[u8; 32]> = None;
     let mut ep_streaming_bar1: Option<bool> = None;
@@ -269,6 +275,34 @@ pub fn declared_parallelism(
                     return Err(refuse("repeats the ep_shadow_experts parameter"));
                 }
                 ep_shadow_experts = Some(parse_usize_param(&parameter, EP_SHADOW_EXPERTS_KEY)?);
+            }
+            EP_SHADOW_LAYER_EXPERTS_KEY => {
+                if ep_shadow_layer_experts.is_some() {
+                    return Err(refuse("repeats the ep_shadow_layer_experts parameter"));
+                }
+                ep_shadow_layer_experts = Some(parse_shadow_layers(&parameter)?);
+            }
+            EP_SHADOW_CSF_W13_RECORD_CAPACITY_KEY => {
+                if ep_shadow_csf_w13_record_capacity.is_some() {
+                    return Err(refuse(
+                        "repeats the ep_shadow_csf_w13_record_capacity parameter",
+                    ));
+                }
+                ep_shadow_csf_w13_record_capacity = Some(parse_shadow_csf_capacities(
+                    &parameter,
+                    EP_SHADOW_CSF_W13_RECORD_CAPACITY_KEY,
+                )?);
+            }
+            EP_SHADOW_CSF_W2_RECORD_CAPACITY_KEY => {
+                if ep_shadow_csf_w2_record_capacity.is_some() {
+                    return Err(refuse(
+                        "repeats the ep_shadow_csf_w2_record_capacity parameter",
+                    ));
+                }
+                ep_shadow_csf_w2_record_capacity = Some(parse_shadow_csf_capacities(
+                    &parameter,
+                    EP_SHADOW_CSF_W2_RECORD_CAPACITY_KEY,
+                )?);
             }
             EP_SHADOW_SELECTION_KEY => {
                 if ep_shadow_selection.is_some() {
@@ -440,6 +474,17 @@ pub fn declared_parallelism(
                 "declares dp_ep_cp_sharded_kv_capacities without dp_ep=true",
             ));
         }
+        if ep_shadow_layer_experts.is_some() {
+            return Err(refuse(
+                "declares ep_shadow_layer_experts without dp_ep=true",
+            ));
+        }
+        if ep_shadow_csf_w13_record_capacity.is_some() || ep_shadow_csf_w2_record_capacity.is_some()
+        {
+            return Err(refuse(
+                "declares ep_shadow_csf record capacities without dp_ep=true",
+            ));
+        }
         if ep_shadow_experts.unwrap_or(0) > 0 {
             return Err(refuse("declares ep_shadow_experts>0 without dp_ep=true"));
         }
@@ -583,6 +628,18 @@ pub fn declared_parallelism(
     };
     let resolved_shadow = match ep_shadow_experts.unwrap_or(0) {
         0 => {
+            if ep_shadow_layer_experts.is_some() {
+                return Err(refuse(
+                    "declares ep_shadow_layer_experts without ep_shadow_experts > 0",
+                ));
+            }
+            if ep_shadow_csf_w13_record_capacity.is_some()
+                || ep_shadow_csf_w2_record_capacity.is_some()
+            {
+                return Err(refuse(
+                    "declares ep_shadow_csf record capacities without ep_shadow_experts > 0",
+                ));
+            }
             if ep_shadow_selection.is_some() {
                 return Err(refuse(
                     "declares ep_shadow_selection without ep_shadow_experts > 0",
@@ -596,13 +653,36 @@ pub fn declared_parallelism(
             None
         }
         k => {
+            if ep_shadow_selection.is_none()
+                && (ep_shadow_profile_sha256.is_some() || ep_shadow_layer_experts.is_some())
+            {
+                return Err(refuse(
+                    "declares ep_shadow_profile_sha256 or ep_shadow_layer_experts without explicit ep_shadow_selection",
+                ));
+            }
             let selection =
                 ep_shadow_selection.unwrap_or(crate::EpShadowSelection::RouterCorrectionBias);
-            Some(crate::EpShadowContract::new(
+            let mut shadow = crate::EpShadowContract::new_with_layer_experts(
                 k,
                 selection,
                 ep_shadow_profile_sha256,
-            )?)
+                ep_shadow_layer_experts,
+            )?;
+            match (
+                ep_shadow_csf_w13_record_capacity,
+                ep_shadow_csf_w2_record_capacity,
+            ) {
+                (None, None) => {}
+                (Some(w13), Some(w2)) => {
+                    shadow = shadow.with_csf_record_capacities(w13, w2)?;
+                }
+                _ => {
+                    return Err(refuse(
+                        "must declare ep_shadow_csf_w13_record_capacity and ep_shadow_csf_w2_record_capacity together",
+                    ));
+                }
+            }
+            Some(shadow)
         }
     };
     let resolved_cp_sharded_kv_decode = match (
@@ -711,6 +791,97 @@ fn parse_usize_param(parameter: &Msg<'_>, key: &str) -> Result<usize> {
         .msg(3)?
         .ok_or_else(|| refuse(format!("declares {key} with no value")))?;
     parse_usize_value(&value, key)
+}
+
+// Decode directly into the fixed main-layer table. Filtering out malformed
+// repeated fields would silently shift subsequent counts to the wrong layer.
+fn parse_shadow_layers(parameter: &Msg<'_>) -> Result<[u8; 40]> {
+    use crate::pb::{iter_fields, Val};
+
+    let malformed = || refuse("requires ep_shadow_layer_experts to be a list of 40 integers");
+    let mut value = None;
+    for field in iter_fields(parameter.0) {
+        let field = field?;
+        if field.num == 3 {
+            if value.is_some() {
+                return Err(malformed());
+            }
+            value = Some(field.as_bytes().ok_or_else(malformed)?);
+        }
+    }
+    let mut fields = iter_fields(value.ok_or_else(malformed)?);
+    let list = fields.next().transpose()?.ok_or_else(malformed)?;
+    if list.num != 6 || fields.next().is_some() {
+        return Err(malformed());
+    }
+    let mut items = iter_fields(list.as_bytes().ok_or_else(malformed)?);
+    let mut layers = [0u8; 40];
+    for (layer, slots) in layers.iter_mut().enumerate() {
+        let item = items.next().transpose()?.ok_or_else(malformed)?;
+        if item.num != 1 {
+            return Err(malformed());
+        }
+        let mut fields = iter_fields(item.as_bytes().ok_or_else(malformed)?);
+        let integer = fields.next().transpose()?.ok_or_else(malformed)?;
+        let (2 | 3, Val::Varint(raw)) = (integer.num, integer.value) else {
+            return Err(malformed());
+        };
+        if fields.next().is_some() {
+            return Err(malformed());
+        }
+        *slots = u8::try_from(raw).map_err(|_| {
+            refuse(format!(
+                "declares out-of-range ep_shadow_layer_experts[{layer}]={raw}"
+            ))
+        })?;
+    }
+    if items.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(layers)
+}
+
+fn parse_shadow_csf_capacities(parameter: &Msg<'_>, key: &str) -> Result<[u32; 40]> {
+    use crate::pb::{iter_fields, Val};
+
+    let malformed = || refuse(format!("requires {key} to be a list of 40 integers"));
+    let mut value = None;
+    for field in iter_fields(parameter.0) {
+        let field = field?;
+        if field.num == 3 {
+            if value.is_some() {
+                return Err(malformed());
+            }
+            value = Some(field.as_bytes().ok_or_else(malformed)?);
+        }
+    }
+    let mut fields = iter_fields(value.ok_or_else(malformed)?);
+    let list = fields.next().transpose()?.ok_or_else(malformed)?;
+    if list.num != 6 || fields.next().is_some() {
+        return Err(malformed());
+    }
+    let mut items = iter_fields(list.as_bytes().ok_or_else(malformed)?);
+    let mut caps = [0u32; 40];
+    for (layer, cap) in caps.iter_mut().enumerate() {
+        let item = items.next().transpose()?.ok_or_else(malformed)?;
+        if item.num != 1 {
+            return Err(malformed());
+        }
+        let mut fields = iter_fields(item.as_bytes().ok_or_else(malformed)?);
+        let integer = fields.next().transpose()?.ok_or_else(malformed)?;
+        let (2 | 3, Val::Varint(raw)) = (integer.num, integer.value) else {
+            return Err(malformed());
+        };
+        if fields.next().is_some() {
+            return Err(malformed());
+        }
+        *cap = u32::try_from(raw)
+            .map_err(|_| refuse(format!("declares out-of-range {key}[{layer}]={raw}")))?;
+    }
+    if items.next().is_some() {
+        return Err(malformed());
+    }
+    Ok(caps)
 }
 
 fn parse_usize_list_param(parameter: &Msg<'_>, key: &str) -> Result<Vec<usize>> {
@@ -1249,6 +1420,89 @@ mod tests {
     }
 
     #[test]
+    fn declared_parallelism_preserves_signed_ep_shadow_layer_experts() {
+        let base = [
+            parameter("dp_ep", 1, 1),
+            parameter("ep_shadow_experts", 3, 4),
+            str_parameter("ep_shadow_selection", "profile"),
+            str_parameter("ep_shadow_profile_sha256", &"ab".repeat(32)),
+        ];
+        let parse =
+            |params: &[Vec<u8>]| declared_parallelism(Some(Msg::new(&preparation(params))), 4);
+        let legacy = parse(&base).unwrap().ep_shadow.unwrap();
+        assert_eq!(legacy.layer_experts, None);
+        assert_eq!(legacy.slots_for_layer(40), 4);
+        assert_eq!(legacy.total_slots_per_rank(40), 160);
+        assert_eq!(legacy.total_slots_per_rank(usize::MAX), usize::MAX);
+
+        let mut layers = [0; 40];
+        layers[0] = 1;
+        layers[39] = 4;
+        let mut params = base.to_vec();
+        params.push(list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers));
+        let shadow = parse(&params).unwrap().ep_shadow.unwrap();
+        assert_eq!(shadow.profile_sha256, Some([0xab; 32]));
+        assert_eq!(shadow.slots_for_layer(0), 1);
+        assert_eq!(shadow.slots_for_layer(1), 0);
+        assert_eq!(shadow.slots_for_layer(39), 4);
+        assert_eq!(shadow.slots_for_layer(40), 0);
+        assert_eq!(shadow.total_slots_per_rank(41), 5);
+
+        params[4] = list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &[0; 40]);
+        assert_eq!(
+            parse(&params).unwrap().ep_shadow.unwrap().layer_experts,
+            Some([0; 40])
+        );
+        for missing in 0..4 {
+            let mut bad = params.clone();
+            bad.remove(missing);
+            assert!(parse(&bad).is_err());
+        }
+        let mut duplicate = params.clone();
+        duplicate.push(params[4].clone());
+        assert!(parse(&duplicate).is_err());
+        for invalid in [
+            parameter(EP_SHADOW_LAYER_EXPERTS_KEY, 3, 4),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &[1; 39]),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &[1; 41]),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &[5; 40]),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &[257; 40]),
+        ] {
+            params[4] = invalid;
+            assert!(parse(&params).is_err());
+        }
+        params[4] = list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers);
+        params[1] = parameter("ep_shadow_experts", 3, 17);
+        assert!(parse(&params).is_err());
+        assert_eq!(parse(&params[..4]).unwrap().ep_shadow_experts(), 17);
+
+        // Signed CSF per-layer record capacities (paired w13 + w2, 0 on K_l == 0, >=16 & %16 on K_l > 0).
+        let mut w13 = [0u64; 40];
+        let mut w2 = [0u64; 40];
+        w13[0] = 256;
+        w2[0] = 192;
+        w13[39] = 320;
+        w2[39] = 256;
+        let mut csf_params = base.to_vec();
+        csf_params.push(list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers));
+        csf_params.push(list_parameter(EP_SHADOW_CSF_W13_RECORD_CAPACITY_KEY, &w13));
+        csf_params.push(list_parameter(EP_SHADOW_CSF_W2_RECORD_CAPACITY_KEY, &w2));
+        let parsed = parse(&csf_params).unwrap().ep_shadow.unwrap();
+        assert_eq!(parsed.csf_w13_record_capacity(0), Some(256));
+        assert_eq!(parsed.csf_w2_record_capacity(0), Some(192));
+        assert_eq!(parsed.csf_w13_record_capacity(1), Some(0));
+        assert_eq!(parsed.csf_w13_record_capacity(39), Some(320));
+        // Half-present fails closed.
+        assert!(parse(&csf_params[..csf_params.len() - 1]).is_err());
+        // Unaligned / nonzero on cold layer fails closed.
+        let mut bad_w13 = w13;
+        bad_w13[0] = 20;
+        let mut bad_params = csf_params.clone();
+        bad_params[5] = list_parameter(EP_SHADOW_CSF_W13_RECORD_CAPACITY_KEY, &bad_w13);
+        assert!(parse(&bad_params).is_err());
+    }
+
+    #[test]
     fn declared_parallelism_parses_ep_shadow_and_streaming_bar1_fail_closed() {
         let sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1337,6 +1591,68 @@ mod tests {
                 parameter("dp_ep", 1, 1),
                 parameter("ep_streaming_bar1", 1, 1),
                 parameter("ep_streaming_bar1", 1, 1),
+            ]),
+        ] {
+            assert!(declared_parallelism(Some(Msg::new(&bad)), 4).is_err());
+        }
+    }
+
+    #[test]
+    fn declared_parallelism_accepts_paired_router_correction_bias_named_preset() {
+        let sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut layers = [0u64; 40];
+        layers[0] = 8;
+        layers[19] = 4;
+        layers[39] = 2;
+
+        // Signed PreparationManifest carrying the exact 5-field named elastic preset tuple.
+        let paired = preparation(&[
+            parameter("dp_ep", 1, 1),
+            parameter("ep_shadow_experts", 3, 8),
+            str_parameter("ep_shadow_selection", "router_correction_bias"),
+            str_parameter("ep_shadow_profile_sha256", sha_hex),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers),
+        ]);
+        let parsed = declared_parallelism(Some(Msg::new(&paired)), 4).unwrap();
+        let sh = parsed.ep_shadow.expect("named preset ep_shadow parsed");
+        assert_eq!(sh.experts_per_rank, 8);
+        assert_eq!(sh.selection, crate::EpShadowSelection::RouterCorrectionBias);
+        assert_eq!(sh.profile_sha256_hex().as_deref(), Some(sha_hex));
+        let mut expected = [0u8; 40];
+        expected[0] = 8;
+        expected[19] = 4;
+        expected[39] = 2;
+        assert_eq!(sh.layer_experts, Some(expected));
+
+        // Omitting ep_shadow_selection when digest and layers are declared fails closed.
+        let omitted_selection = preparation(&[
+            parameter("dp_ep", 1, 1),
+            parameter("ep_shadow_experts", 3, 8),
+            str_parameter("ep_shadow_profile_sha256", sha_hex),
+            list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers),
+        ]);
+        assert!(declared_parallelism(Some(Msg::new(&omitted_selection)), 4).is_err());
+
+        // Fail-closed: unpaired layers, unpaired digest, and first_k with paired fields are rejected.
+        for bad in [
+            preparation(&[
+                parameter("dp_ep", 1, 1),
+                parameter("ep_shadow_experts", 3, 8),
+                str_parameter("ep_shadow_selection", "router_correction_bias"),
+                list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers),
+            ]),
+            preparation(&[
+                parameter("dp_ep", 1, 1),
+                parameter("ep_shadow_experts", 3, 8),
+                str_parameter("ep_shadow_selection", "router_correction_bias"),
+                str_parameter("ep_shadow_profile_sha256", sha_hex),
+            ]),
+            preparation(&[
+                parameter("dp_ep", 1, 1),
+                parameter("ep_shadow_experts", 3, 8),
+                str_parameter("ep_shadow_selection", "first_k"),
+                str_parameter("ep_shadow_profile_sha256", sha_hex),
+                list_parameter(EP_SHADOW_LAYER_EXPERTS_KEY, &layers),
             ]),
         ] {
             assert!(declared_parallelism(Some(Msg::new(&bad)), 4).is_err());

@@ -1751,13 +1751,17 @@ pub(super) fn any_matching_in_live_subtree_fast(
     (true, false)
 }
 
-/// Zero-`Vec<i64>` O(1)-lookup membership set of every slot whose subtree has a
-/// live reader. Returns `None` when no entry in `cached` is `in_use`.
-pub(super) fn live_subtree_presence_fast(cached: &VecDeque<CachedPrefix>) -> Option<SlotPresence> {
+// A unique dense ring needs no allocated parent graph. Whole-slot eviction
+// must fall back on duplicate slots to follow every alias edge.
+fn dense_ancestor_presence(
+    cached: &VecDeque<CachedPrefix>,
+    protected: impl Fn(&CachedPrefix) -> bool,
+    whole_slot: bool,
+) -> Option<Option<SlotPresence>> {
     if cached.is_empty() {
-        return None;
+        return Some(None);
     }
-    if let Some(Some(result)) = with_dense_scratch(|scratch| {
+    with_dense_scratch(|scratch| {
         let g = scratch.next_gen();
         scratch.pinned_slots.clear();
         let (s0, s1) = cached.as_slices();
@@ -1781,8 +1785,10 @@ pub(super) fn live_subtree_presence_fast(cached: &VecDeque<CachedPrefix>) -> Opt
             if scratch.parent_gen[idx] != g {
                 scratch.parent_gen[idx] = g;
                 scratch.parent_val[idx] = encoded;
+            } else if whole_slot {
+                return None;
             }
-            if entry.in_use {
+            if protected(entry) {
                 scratch.pinned_slots.push(entry.slot);
             }
         }
@@ -1827,7 +1833,32 @@ pub(super) fn live_subtree_presence_fast(cached: &VecDeque<CachedPrefix>) -> Opt
             return Some(Some(SlotPresence::Sparse(set)));
         }
         Some(Some(SlotPresence::Dense(bits)))
-    }) {
+    })?
+}
+
+pub(crate) fn reclaim_slot_presence(
+    cached: &VecDeque<CachedPrefix>,
+    ctx: &super::EvictionContext<'_>,
+    tiered: bool,
+    local_parent: Option<i64>,
+) -> Option<SlotPresence> {
+    let protected = |entry: &CachedPrefix| {
+        entry.in_use
+            || Some(entry.slot) == local_parent
+            || (tiered && (entry.shared_readers > 0 || entry.row_reuse_inflight))
+            || ctx.is_pinned(entry)
+    };
+    if let Some(result) = dense_ancestor_presence(cached, protected, true) {
+        return result;
+    }
+    let slots = super::protected_reclaim_slots(cached, protected);
+    (!slots.is_empty()).then_some(SlotPresence::Sparse(slots))
+}
+
+/// Zero-`Vec<i64>` O(1)-lookup membership set of every slot whose subtree has a
+/// live reader. Returns `None` when no entry in `cached` is `in_use`.
+pub(super) fn live_subtree_presence_fast(cached: &VecDeque<CachedPrefix>) -> Option<SlotPresence> {
+    if let Some(result) = dense_ancestor_presence(cached, |entry| entry.in_use, false) {
         return result;
     }
     if !cached.iter().any(|entry| entry.in_use) {
@@ -1850,9 +1881,8 @@ pub(super) fn live_subtree_presence_fast(cached: &VecDeque<CachedPrefix>) -> Opt
 /// Single-pass, zero-`HashMap` fast path for `Serving::idle_cached_reclaimable_pages`.
 ///
 /// Computes the exact sum of `entry.lease.len()` over all entries not protected
-/// by `entry.in_use` or any `in_use` descendant via first-wins `parent_slot`
-/// links, falling back to exact `SlotMap<usize>` index semantics on duplicate,
-/// negative, out-of-range, or re-entrant rings.
+/// by `entry.in_use` or any live descendant. Sparse and duplicate-slot
+/// fallbacks protect whole slots, matching the removal unit.
 pub(super) fn idle_cached_reclaimable_pages_fast(cached: &VecDeque<CachedPrefix>) -> usize {
     let len = cached.len();
     if len == 0 {
@@ -1940,52 +1970,7 @@ pub(super) fn idle_cached_reclaimable_pages_fast(cached: &VecDeque<CachedPrefix>
     }) {
         return reclaimable;
     }
-    let mut total_pages = 0usize;
-    let mut live_pages = 0usize;
-    let mut any_live_has_parent = false;
-    for entry in s0.iter().chain(s1.iter()) {
-        let lease_pages = entry.lease.as_ref().map_or(0, ember_core::PageLease::len);
-        total_pages += lease_pages;
-        if entry.in_use {
-            live_pages += lease_pages;
-            if entry.parent_slot().is_some() {
-                any_live_has_parent = true;
-            }
-        }
-    }
-    if !any_live_has_parent {
-        return total_pages - live_pages;
-    }
-    let mut slot_to_idx: SlotMap<usize> =
-        SlotMap::with_capacity_and_hasher(len, SlotBuildHasher::default());
-    for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
-        slot_to_idx.entry(entry.slot).or_insert(idx);
-    }
-    let mut protected = vec![false; len];
-    for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
-        if !entry.in_use {
-            continue;
-        }
-        let mut cur = idx;
-        let mut hops = 0usize;
-        while !protected[cur] && hops <= len {
-            protected[cur] = true;
-            hops += 1;
-            let Some(parent_slot) = entry_at(s0, s1, cur).parent_slot() else {
-                break;
-            };
-            let Some(&pidx) = slot_to_idx.get(&parent_slot) else {
-                break;
-            };
-            cur = pidx;
-        }
-    }
-    s0.iter()
-        .chain(s1.iter())
-        .enumerate()
-        .filter(|&(idx, _)| !protected[idx])
-        .map(|(_, entry)| entry.lease.as_ref().map_or(0, ember_core::PageLease::len))
-        .sum()
+    super::eviction::idle_pages_by_slot(cached, &super::EvictionContext::default())
 }
 
 #[inline(always)]
@@ -2676,11 +2661,11 @@ mod tests {
         let mut q_cold_shared = shared_head.clone();
         q_cold_shared.extend(999_000..999_096);
         let q_cold_zero: Vec<u32> = (500_000..500_224).collect();
-        let mut q_hit = cached[15].key.prefix.tokens.clone();
+        let mut q_hit = cached[15].key.prefix.tokens.to_vec();
         q_hit.extend(888_000..888_032);
-        let mut q_pinned = cached[7].key.prefix.tokens.clone();
+        let mut q_pinned = cached[7].key.prefix.tokens.to_vec();
         q_pinned.extend(777_000..777_032);
-        let mut q_dense_arm = cached[11].key.prefix.tokens.clone();
+        let mut q_dense_arm = cached[11].key.prefix.tokens.to_vec();
         q_dense_arm.extend(666_000..666_032);
 
         let wrong_boot = test_boot(0x44, page as u32);
@@ -2794,9 +2779,9 @@ mod tests {
         }
 
         // Query continuing entry 4 (speculative) and entry 5 (pinned dense) and cold fork.
-        let mut q_spec = cached[4].key.prefix.tokens.clone();
+        let mut q_spec = cached[4].key.prefix.tokens.to_vec();
         q_spec.extend(90_000..90_048);
-        let mut q_pinned = cached[5].key.prefix.tokens.clone();
+        let mut q_pinned = cached[5].key.prefix.tokens.to_vec();
         q_pinned.extend(91_000..91_048);
         let mut q_cold = shared.clone();
         q_cold.extend(92_000..92_048);
@@ -3751,44 +3736,27 @@ mod tests {
 
     #[test]
     fn live_subtree_and_idle_reclaimable_fast_paths_match_oracles_across_edge_cases() {
-        use std::collections::HashMap;
-
         use crate::serve::cache::take_with_descendants;
         use ember_core::page_pool::PagePool;
 
-        fn legacy_idle_reclaimable(cached: &VecDeque<CachedPrefix>) -> usize {
-            let len = cached.len();
-            if len == 0 {
-                return 0;
-            }
-            let mut slot_to_idx: HashMap<i64, usize> = HashMap::with_capacity(len);
-            for (idx, entry) in cached.iter().enumerate() {
-                slot_to_idx.entry(entry.slot).or_insert(idx);
-            }
-            let mut protected = vec![false; len];
-            for (idx, entry) in cached.iter().enumerate() {
-                if !entry.in_use {
-                    continue;
+        fn reclaimable_by_slot(cached: &VecDeque<CachedPrefix>) -> usize {
+            let mut protected: HashSet<_> =
+                cached.iter().filter(|e| e.in_use).map(|e| e.slot).collect();
+            loop {
+                let before = protected.len();
+                for entry in cached {
+                    if protected.contains(&entry.slot) {
+                        protected.extend(entry.parent_slot());
+                    }
                 }
-                let mut cur = idx;
-                let mut hops = 0usize;
-                while !protected[cur] && hops <= len {
-                    protected[cur] = true;
-                    hops += 1;
-                    let Some(parent_slot) = cached[cur].parent_slot() else {
-                        break;
-                    };
-                    let Some(&pidx) = slot_to_idx.get(&parent_slot) else {
-                        break;
-                    };
-                    cur = pidx;
+                if before == protected.len() {
+                    break;
                 }
             }
             cached
                 .iter()
-                .enumerate()
-                .filter(|&(idx, _)| !protected[idx])
-                .map(|(_, entry)| entry.lease.as_ref().map_or(0, ember_core::PageLease::len))
+                .filter(|e| !protected.contains(&e.slot))
+                .map(|e| e.lease.as_ref().map_or(0, ember_core::PageLease::len))
                 .sum()
         }
 
@@ -3830,7 +3798,7 @@ mod tests {
 
         let verify_ring = |label: &str, ring: &VecDeque<CachedPrefix>, probes: &[i64]| {
             let ref_blocked = legacy_slots_with_live_subtree(ring);
-            let ref_reclaim = legacy_idle_reclaimable(ring);
+            let ref_reclaim = reclaimable_by_slot(ring);
             assert_eq!(
                 super::idle_cached_reclaimable_pages_fast(ring),
                 ref_reclaim,
@@ -3918,7 +3886,7 @@ mod tests {
             ],
         );
 
-        // 4. Duplicate slots (first-wins parent link + distinct index `in_use` semantics)
+        // 4. A live alias blocks the entire slot and its actual parent.
         let mut dup = VecDeque::new();
         dup.push_back(make(5, None, false, 9)); // idx 0: first-wins parent=None, idle
         dup.push_back(make(5, Some(8), true, 4)); // idx 1: duplicate slot 5, in_use=true, parent=8

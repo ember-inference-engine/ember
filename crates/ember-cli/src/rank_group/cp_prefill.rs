@@ -21,14 +21,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    dp_ep_step_fingerprint, DpEpPrefillCandidate, DpEpRankStepReport, DpEpStepDecision,
-    DpEpStepKind,
+    dp_ep_step_fingerprint, DpEpPrefillCandidate, DpEpRankAction, DpEpRankStepReport,
+    DpEpStepDecision, DpEpStepKind,
 };
 
 /// Measured unidirectional PCIe Gen4 x16 P2P bandwidth on 4× RTX PRO 6000
 /// Blackwell (`docs/runbooks/super-hardware.md`: `28.0–28.2 GB/s` across all
 /// 12 ordered pairs).
 pub(crate) const SUPER_PCIE_GEN4_PEER_GB_S: f64 = 28.1;
+
+/// Out-of-line full-main CP2 (`coexec_cp2_prefill*`) offers and helper graph
+/// catalog carried on [`DpEpRankStepReport`] so the report stays under 1 KiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DpEpCoexecCp2Report {
+    /// Full-main CP2 prefixes, never eligible for homogeneous encoder election.
+    pub(crate) candidates: Vec<DpEpPrefillCandidate>,
+    pub(crate) warm_needed_pages: Vec<usize>,
+    /// Non-refused signed graphs available even when this rank is only a helper.
+    pub(crate) graphs: Vec<String>,
+}
 
 /// Execution topology elected for one context-parallel prefill wave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +68,8 @@ pub(crate) struct CpWavePlan {
     pub(crate) per_rank_cp_rank: Vec<usize>,
     /// Full chunk token count processed by rank `r`'s CP group (`0` if idle).
     pub(crate) per_rank_chunk_tokens: Vec<usize>,
-    /// Rank-local EP token count dispatched by rank `r`
-    /// (`chunk_tokens.div_ceil(cp_group_size)` capped at `capacity / cp_group_size`).
+    /// Rank-local EP token count dispatched by rank `r`.
+    /// Mixed pairs run exact-fit prefixes, so each participant charges `T/2`.
     pub(crate) per_rank_local_tokens: Vec<usize>,
 }
 
@@ -541,31 +552,55 @@ impl CpWorldRelay {
         cp_group_size: usize,
         current_world_step: Option<u64>,
     ) -> bool {
-        let req_mask = cp_group_ranks_mask(owner_rank, cp_group_size, self.world_size);
-        if req_mask == 0 {
-            return false;
-        }
+        self.can_run_cp_groups_at_step(
+            owner_rank,
+            lane_uid,
+            owner_generation,
+            prompt_start,
+            [cp_group_size],
+            current_world_step,
+        )[0]
+    }
+
+    /// Check all offered group sizes against one committed prefix. The launch
+    /// path still rechecks the selected group after the agreement barrier.
+    #[must_use]
+    pub(crate) fn can_run_cp_groups_at_step<const N: usize>(
+        &self,
+        owner_rank: usize,
+        lane_uid: u64,
+        owner_generation: i64,
+        prompt_start: usize,
+        groups: [usize; N],
+        current_world_step: Option<u64>,
+    ) -> [bool; N] {
+        let required = groups.map(|group| cp_group_ranks_mask(owner_rank, group, self.world_size));
         if prompt_start == 0 {
-            return true;
+            return required.map(|mask| mask != 0);
+        }
+        if required.iter().all(|&mask| mask == 0) {
+            return [false; N];
         }
         let Ok(g) = self.inner.lock() else {
-            return false;
+            return [false; N];
         };
-        if g.aborted {
-            return false;
-        }
         let key = CpHelperLeaseKey {
             owner_rank,
             lane_uid,
         };
-        g.mirrors.get(&key).is_some_and(|m| {
-            m.owner_generation == owner_generation
-                && m.committed_tokens == prompt_start
-                && (m.mirrored_ranks_mask & req_mask) == req_mask
-                && current_world_step.is_none_or(|now_step| {
-                    now_step.saturating_sub(m.last_world_step) <= CP_HELPER_IDLE_TTL_STEPS
-                })
-        })
+        let Some(m) = g.mirrors.get(&key) else {
+            return [false; N];
+        };
+        if g.aborted
+            || m.owner_generation != owner_generation
+            || m.committed_tokens != prompt_start
+            || current_world_step.is_some_and(|step| {
+                step.saturating_sub(m.last_world_step) > CP_HELPER_IDLE_TTL_STEPS
+            })
+        {
+            return [false; N];
+        }
+        required.map(|mask| mask != 0 && (m.mirrored_ranks_mask & mask) == mask)
     }
 
     /// Record that all ranks in `(owner_rank, cp_group_size)` successfully
@@ -958,7 +993,7 @@ fn best_cp4_candidate(
         .enumerate()
         .filter(|&(idx, c)| {
             let warm_need = warm_needed_pages.get(idx).copied().unwrap_or(0);
-            crate::prefill_policy::cp_prefill_spec(&c.graph) == Some((4, c.capacity))
+            crate::prefill_policy::cp_encoder_prefill_spec(&c.graph) == Some((4, c.capacity))
                 && c.capacity <= max_tokens
                 && c.tokens > 0
                 && c.tokens <= c.capacity
@@ -972,6 +1007,215 @@ fn best_cp4_candidate(
         .max_by(|a, b| {
             (a.tokens, a.capacity, a.graph.as_str()).cmp(&(b.tokens, b.capacity, b.graph.as_str()))
         })
+}
+
+/// Replace a lone encoder owner with one fixed CP2 pair. The other pair
+/// participates only in the full-main EP exchange, never in the CP relay.
+pub(super) fn try_decide_coexec_cp2(
+    reports: &[DpEpRankStepReport],
+    elected: &crate::dp_ep_schedule::ElectedDpEpPrefill,
+    baseline: Option<&DpEpStepDecision>,
+    generation: u64,
+    world_step: u64,
+    budget: usize,
+    strips: super::dp_ep_prefill::EpStripPolicy,
+) -> Option<DpEpStepDecision> {
+    let crate::dp_ep_schedule::ElectedDpEpPrefill::Single {
+        complete: false,
+        local_live_tokens: native,
+        ..
+    } = elected
+    else {
+        return None;
+    };
+    if reports.len() != 4 || strips.ep_coexec_prefill_max_tokens == 0 {
+        return None;
+    }
+    let mut owners = native.iter().enumerate().filter(|(_, n)| **n > 0);
+    let (owner, _) = owners.next()?;
+    let source = &reports[owner];
+    let helper = &reports[owner ^ 1];
+    let source_coexec = source.coexec_cp2.as_deref()?;
+    let helper_coexec = helper.coexec_cp2.as_deref()?;
+    if source_coexec.candidates.is_empty()
+        || owners.next().is_some()
+        || helper.cp_helper_blocked
+        || [source, helper]
+            .iter()
+            .any(|r| r.decode_lanes > 0 || r.spec_lanes > 0)
+        || reports.iter().any(|r| {
+            !r.cp_prefill_enabled
+                || r.cp_group_sizes_mask & ember_core::CP_GROUP_BIT_2 == 0
+                || r.cp_prefill_zigzag != source.cp_prefill_zigzag
+        })
+        || baseline.is_some_and(|b| {
+            b.per_rank_actions.iter().enumerate().any(|(rank, a)| {
+                rank != owner
+                    && matches!(
+                        a,
+                        DpEpRankAction::Prefill(_)
+                            | DpEpRankAction::PackedPrefill(_)
+                            | DpEpRankAction::SplitVerify { .. }
+                    )
+            })
+        })
+    {
+        return None;
+    }
+
+    let mut remaining = budget;
+    let mut local = vec![0; 4];
+    let mut actions = Vec::with_capacity(4);
+    for (rank, r) in reports.iter().enumerate() {
+        if rank / 2 == owner / 2 {
+            continue;
+        }
+        let (action, tokens) = if r.decode_lanes > 0 {
+            (
+                DpEpRankAction::Decode(r.decode_graph.as_deref()?.to_owned()),
+                r.decode_tokens.max(r.decode_lanes),
+            )
+        } else if r.spec_lanes > 0 {
+            if r.native_masked_spec && !r.width_one_masked_ok {
+                return None;
+            }
+            (
+                DpEpRankAction::SpecWidthOne(r.spec_width_one_graph.as_deref()?.to_owned()),
+                r.spec_lanes,
+            )
+        } else {
+            (
+                DpEpRankAction::ZeroLive(r.zero_live_full_main_graph.as_deref()?.to_owned()),
+                0,
+            )
+        };
+        if tokens > 0 && !strips.is_single_strip_non_prefill(tokens) {
+            return None;
+        }
+        remaining = remaining.checked_sub(tokens)?;
+        local[rank] = tokens;
+        actions.push(action);
+    }
+    if remaining == budget {
+        return None;
+    }
+    let max_cp = reports.iter().map(|r| r.cp_prefill_max_tokens).min()?;
+    let cand = source_coexec
+        .candidates
+        .iter()
+        .zip(&source_coexec.warm_needed_pages)
+        .filter(|(c, pages)| {
+            c.complete
+                && c.tokens == c.capacity
+                && c.tokens <= remaining
+                && c.capacity <= max_cp
+                && c.capacity / 2 <= WIDE_ACTIVE_DECODE_CP_MAX_LOCAL_TOKENS
+                && c.capacity / 2 <= strips.ep_coexec_prefill_max_tokens
+                && crate::prefill_policy::is_coexec_cp2_prefill(&c.graph)
+                && crate::prefill_policy::cp_prefill_spec(&c.graph) == Some((2, c.capacity))
+                && helper_coexec.graphs.contains(&c.graph)
+                && helper_fits(helper, c.tokens, **pages)
+        })
+        .map(|(c, _)| c)
+        .max_by_key(|c| c.tokens)?;
+    let mut plan = CpWavePlan {
+        topology: CpPrefillTopology::Dp2Cp2Pairs,
+        graph: cand.graph.clone(),
+        cp_group_size: 2,
+        capacity: cand.capacity,
+        zigzag: source.cp_prefill_zigzag,
+        per_rank_owner: vec![None; 4],
+        per_rank_cp_rank: vec![0, 1, 0, 1],
+        per_rank_chunk_tokens: vec![0; 4],
+        per_rank_local_tokens: vec![0; 4],
+    };
+    for rank in [owner & !1, owner | 1] {
+        let tokens = cand.capacity / 2;
+        local[rank] = tokens;
+        plan.per_rank_owner[rank] = Some(owner);
+        plan.per_rank_chunk_tokens[rank] = cand.tokens;
+        plan.per_rank_local_tokens[rank] = tokens;
+        actions.insert(rank, DpEpRankAction::Prefill(cand.graph.clone()));
+    }
+    let graph = format!(
+        "hetero:{}",
+        actions
+            .iter()
+            .map(DpEpRankAction::graph)
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    Some(DpEpStepDecision {
+        kind: DpEpStepKind::HeteroMain,
+        generation,
+        world_step,
+        fingerprint: dp_ep_step_fingerprint(5, world_step, &graph, &local),
+        graph,
+        per_rank_actions: actions,
+        active_ranks: local.iter().map(|&t| t > 0).collect(),
+        local_live_tokens: local,
+        split_midpoint_verify: None,
+        hetero_parked_decode: 0,
+        fleet_live_lanes: 0,
+        hetero_split: None,
+        cp_prefill: Some(Box::new(plan)),
+    })
+}
+
+/// Owners are in rank order, with at most one per pair. A compact common
+/// graph wins over every larger graph when decode is parked, even if it
+/// appears later in the catalog.
+fn best_common_cp2<'a>(
+    reports: &'a [DpEpRankStepReport],
+    owners: &[usize],
+    cap_limit: usize,
+    parked: bool,
+) -> Option<&'a DpEpPrefillCandidate> {
+    let first = owners[0];
+    let mut best = None;
+    for (idx, cand) in reports[first].cp2_prefill_candidates.iter().enumerate() {
+        let compact = parked && cand.capacity <= 2 * WIDE_ACTIVE_DECODE_CP_MAX_LOCAL_TOKENS;
+        if cand.capacity > cap_limit
+            || cand.tokens == 0
+            || cand.tokens > cand.capacity
+            || crate::prefill_policy::cp2_prefill_capacity(&cand.graph) != Some(cand.capacity)
+        {
+            continue;
+        }
+        let fits = |owner: usize, idx: usize, tokens: usize| {
+            let warm = reports[owner]
+                .cp2_warm_needed_pages
+                .get(idx)
+                .copied()
+                .unwrap_or(0);
+            helper_fits(&reports[owner ^ 1], tokens, warm)
+        };
+        if !fits(first, idx, cand.tokens) {
+            continue;
+        }
+        let mut total = cand.tokens;
+        if let Some(&other) = owners.get(1) {
+            let Some((_, peer)) = reports[other]
+                .cp2_prefill_candidates
+                .iter()
+                .enumerate()
+                .find(|(i, c)| {
+                    c.graph == cand.graph
+                        && c.tokens > 0
+                        && c.tokens <= c.capacity
+                        && fits(other, *i, c.tokens)
+                })
+            else {
+                continue;
+            };
+            total = total.saturating_add(peer.tokens);
+        }
+        let score = (compact, total, cand.graph.as_str());
+        if best.is_none_or(|(previous, _)| score > previous) {
+            best = Some((score, cand));
+        }
+    }
+    best.map(|(_, cand)| cand)
 }
 
 /// Elect a lockstep `CP4-EP4` or `DP2-CP2-EP4` wave when the baseline
@@ -1023,13 +1267,19 @@ pub(crate) fn try_decide_cp_prefill(
     }
     let zigzag = reports.iter().all(|r| r.cp_prefill_zigzag);
 
-    let active_owners: Vec<usize> = (0..world)
-        .filter(|&r| enc_live.get(r).copied().unwrap_or(0) > 0)
-        .collect();
-    if active_owners.is_empty() || active_owners.len() > 2 {
-        // C >= 3 already saturates 75-100% of GPUs natively in Wide DP4-EP4.
+    // Three active owners already occupy at least 75% of the fleet.
+    let mut owners = [0usize; 2];
+    let mut count = 0;
+    for (rank, &tokens) in enc_live.iter().take(world).enumerate() {
+        if tokens > 0 {
+            *owners.get_mut(count)? = rank;
+            count += 1;
+        }
+    }
+    if count == 0 {
         return None;
     }
+    let active_owners = &owners[..count];
     let parked_decode: usize = reports
         .iter()
         .map(|r| r.decode_lanes.saturating_add(r.spec_lanes))
@@ -1095,11 +1345,8 @@ pub(crate) fn try_decide_cp_prefill(
     let mut same_pair_collision = false;
     let mut cp2_blocked = false;
     if supports_cp2 {
-        let num_pairs = world / 2;
-        let mut pair_owners: Vec<Option<usize>> = vec![None; num_pairs];
-        for &owner in &active_owners {
-            let pair_idx = owner / 2;
-            if pair_owners[pair_idx].is_some() {
+        for (idx, &owner) in active_owners.iter().enumerate() {
+            if idx > 0 && owner / 2 == active_owners[0] / 2 {
                 // Two owners inside the same pair `{0,1}` or `{2,3}` cannot run
                 // simultaneously in one CP2 group.
                 same_pair_collision = true;
@@ -1111,145 +1358,64 @@ pub(crate) fn try_decide_cp_prefill(
                 cp2_blocked = true;
                 break;
             }
-            pair_owners[pair_idx] = Some(owner);
         }
 
         if !cp2_blocked {
-            // Choose one lockstep `cp2_prefill{T}` graph shared across all ranks
-            // that covers every active pair owner with matching `-no-mtp` flavor
-            // and fits each assigned pair helper's warm-prefix VRAM budget.
-            let active_pair_list: Vec<(usize, usize)> = pair_owners
-                .iter()
-                .enumerate()
-                .filter_map(|(p, o)| o.map(|owner| (p, owner)))
-                .collect();
-            let pick_common_cp2 = |cap_limit: usize| -> Option<(usize, String)> {
-                let mut best: Option<(usize, String)> = None;
-                let first_owner = active_pair_list.first()?.1;
-                let first_helper = &reports[first_owner ^ 1];
-                for (cand_idx, cand) in reports[first_owner]
-                    .cp2_prefill_candidates
-                    .iter()
-                    .enumerate()
-                {
-                    let first_warm_need = reports[first_owner]
-                        .cp2_warm_needed_pages
-                        .get(cand_idx)
-                        .copied()
-                        .unwrap_or(0);
-                    if crate::prefill_policy::cp_prefill_spec(&cand.graph)
-                        != Some((2, cand.capacity))
-                        || cand.capacity > cap_limit
-                        || cand.tokens == 0
-                        || cand.tokens > cand.capacity
-                        || !helper_fits(first_helper, cand.tokens, first_warm_need)
-                    {
-                        continue;
-                    }
-                    let mut total_tokens = cand.tokens;
-                    let mut all_match = true;
-                    for &(_, other_owner) in &active_pair_list[1..] {
-                        let other_helper = &reports[other_owner ^ 1];
-                        if let Some(other_cand) = reports[other_owner]
-                            .cp2_prefill_candidates
-                            .iter()
-                            .enumerate()
-                            .find_map(|(oi, c)| {
-                                let warm_need = reports[other_owner]
-                                    .cp2_warm_needed_pages
-                                    .get(oi)
-                                    .copied()
-                                    .unwrap_or(0);
-                                (c.graph == cand.graph
-                                    && c.tokens > 0
-                                    && c.tokens <= c.capacity
-                                    && helper_fits(other_helper, c.tokens, warm_need))
-                                .then_some(c)
-                            })
-                        {
-                            total_tokens = total_tokens.saturating_add(other_cand.tokens);
-                        } else {
-                            all_match = false;
-                            break;
-                        }
-                    }
-                    if all_match
-                        && best.as_ref().is_none_or(|(bt, bg)| {
-                            (total_tokens, cand.graph.as_str()) > (*bt, bg.as_str())
-                        })
-                    {
-                        best = Some((total_tokens, cand.graph.clone()));
+            if let Some(cand) =
+                best_common_cp2(reports, active_owners, cp4_max_tokens, any_rank_has_decode)
+            {
+                let mut per_rank_owner = vec![None; world];
+                let mut per_rank_chunk_tokens = vec![0usize; world];
+                let mut local_live_tokens = vec![0usize; world];
+                let mut all_found = true;
+                for &owner in active_owners {
+                    // Preserve the first matching row for each owner at replay.
+                    let Some(row) = reports[owner]
+                        .cp2_prefill_candidates
+                        .iter()
+                        .find(|c| c.graph == cand.graph)
+                    else {
+                        all_found = false;
+                        break;
+                    };
+                    let chunk = row.tokens.max(1);
+                    let local = chunk.div_ceil(2).min(cand.capacity / 2).max(1);
+                    for rank in [owner, owner ^ 1] {
+                        per_rank_owner[rank] = Some(owner);
+                        per_rank_chunk_tokens[rank] = chunk;
+                        local_live_tokens[rank] = local;
                     }
                 }
-                best
-            };
-            let common_graph = if any_rank_has_decode {
-                pick_common_cp2(max_tokens.min(2 * WIDE_ACTIVE_DECODE_CP_MAX_LOCAL_TOKENS))
-                    .or_else(|| pick_common_cp2(cp4_max_tokens))
-            } else {
-                pick_common_cp2(max_tokens)
-            };
-            if let Some((_, graph)) = common_graph {
-                if let Some(cap) = crate::prefill_policy::cp2_prefill_capacity(&graph) {
-                    let mut per_rank_owner = vec![None; world];
-                    let mut per_rank_cp_rank = Vec::with_capacity(world);
-                    let mut per_rank_chunk_tokens = vec![0usize; world];
-                    let mut local_live_tokens = vec![0usize; world];
-                    for r in 0..world {
-                        per_rank_cp_rank.push(r % 2);
-                    }
-                    let mut all_found = true;
-                    for (pair_idx, owner_opt) in pair_owners.iter().enumerate() {
-                        if let Some(owner) = *owner_opt {
-                            let Some(c) = reports[owner]
-                                .cp2_prefill_candidates
-                                .iter()
-                                .find(|c| c.graph == graph)
-                            else {
-                                all_found = false;
-                                break;
-                            };
-                            let chunk_toks = c.tokens.max(1);
-                            let local_toks = chunk_toks.div_ceil(2).min(cap / 2).max(1);
-                            for slot in 0..2 {
-                                let r = pair_idx * 2 + slot;
-                                per_rank_owner[r] = Some(owner);
-                                per_rank_chunk_tokens[r] = chunk_toks;
-                                local_live_tokens[r] = local_toks;
-                            }
-                        }
-                    }
-                    if all_found {
-                        let active_ranks = local_live_tokens.iter().map(|&t| t > 0).collect();
-                        let plan = CpWavePlan {
-                            topology: CpPrefillTopology::Dp2Cp2Pairs,
-                            graph: graph.clone(),
-                            cp_group_size: 2,
-                            capacity: cap,
-                            zigzag,
-                            per_rank_owner,
-                            per_rank_cp_rank,
-                            per_rank_chunk_tokens,
-                            per_rank_local_tokens: local_live_tokens.clone(),
-                        };
-                        let fingerprint =
-                            dp_ep_step_fingerprint(6, world_step, &graph, &local_live_tokens);
-                        return Some(DpEpStepDecision {
-                            kind: DpEpStepKind::Prefill,
-                            generation,
-                            world_step,
-                            graph,
-                            per_rank_actions: Vec::new(),
-                            local_live_tokens,
-                            active_ranks,
-                            fingerprint,
-                            split_midpoint_verify: None,
-                            hetero_parked_decode: parked_decode,
-                            fleet_live_lanes: 0,
-                            hetero_split: None,
-                            cp_prefill: Some(Box::new(plan)),
-                        });
-                    }
+                if all_found {
+                    let active_ranks = local_live_tokens.iter().map(|&t| t > 0).collect();
+                    let plan = CpWavePlan {
+                        topology: CpPrefillTopology::Dp2Cp2Pairs,
+                        graph: cand.graph.clone(),
+                        cp_group_size: 2,
+                        capacity: cand.capacity,
+                        zigzag,
+                        per_rank_owner,
+                        per_rank_cp_rank: (0..world).map(|r| r % 2).collect(),
+                        per_rank_chunk_tokens,
+                        per_rank_local_tokens: local_live_tokens.clone(),
+                    };
+                    let fingerprint =
+                        dp_ep_step_fingerprint(6, world_step, &cand.graph, &local_live_tokens);
+                    return Some(DpEpStepDecision {
+                        kind: DpEpStepKind::Prefill,
+                        generation,
+                        world_step,
+                        graph: cand.graph.clone(),
+                        per_rank_actions: Vec::new(),
+                        local_live_tokens,
+                        active_ranks,
+                        fingerprint,
+                        split_midpoint_verify: None,
+                        hetero_parked_decode: parked_decode,
+                        fleet_live_lanes: 0,
+                        hetero_split: None,
+                        cp_prefill: Some(Box::new(plan)),
+                    });
                 }
             }
         }
@@ -1332,6 +1498,138 @@ mod tests {
         };
         r.continuous = true;
         r
+    }
+
+    fn mixed_reports(owner: usize) -> Vec<DpEpRankStepReport> {
+        let mut reports: Vec<_> = (0..4).map(base_cp_report).collect();
+        let graph = "coexec_cp2_prefill4096-no-mtp";
+        for r in &mut reports {
+            r.ep_hetero_recv_tokens = 4104;
+            r.ep_coexec_prefill_max_tokens = 2048;
+            r.ep_prefill_tbo_min_tokens = 1024;
+            r.ep_max_local_tokens = 1023;
+            r.zero_live_encoder_graph = Some(Arc::from("prefill128"));
+            r.zero_live_full_main_graph = Some(Arc::from("decode1"));
+            r.coexec_cp2
+                .get_or_insert_with(Default::default)
+                .graphs
+                .push(graph.into());
+        }
+        reports[owner]
+            .prefill_candidates
+            .push(DpEpPrefillCandidate {
+                graph: "prefill4096-no-mtp".into(),
+                capacity: 4096,
+                tokens: 4096,
+                native: true,
+                complete: false,
+            });
+        let owner_coexec = reports[owner]
+            .coexec_cp2
+            .get_or_insert_with(Default::default);
+        owner_coexec.candidates.push(DpEpPrefillCandidate {
+            graph: graph.into(),
+            capacity: 4096,
+            tokens: 4096,
+            native: false,
+            complete: true,
+        });
+        owner_coexec.warm_needed_pages.push(0);
+        reports[owner ^ 2].decode_graph = Some("decode8".into());
+        reports[owner ^ 2].decode_lanes = 8;
+        reports
+    }
+
+    #[test]
+    fn coexec_cp2_elects_fixed_pair_and_preserves_sibling_decode() {
+        for owner in 0..4 {
+            let reports = mixed_reports(owner);
+            let d = super::super::decide_dp_ep_step(&reports);
+            assert_eq!(d.kind, DpEpStepKind::HeteroMain);
+            assert_eq!(d.hetero_prefill_tokens(), (4096, 4096));
+            let (mut waited, mut bypassed) = (2, 1);
+            crate::dp_ep_schedule::update_hetero_prefill_counters(
+                &d,
+                owner ^ 1,
+                true,
+                &mut waited,
+                &mut bypassed,
+            );
+            assert_eq!((waited, bypassed), (2, 2));
+            let cp = d.cp_prefill.unwrap();
+            assert_eq!(cp.active_prompt_groups(), 1);
+            for rank in [owner, owner ^ 1] {
+                assert_eq!(cp.per_rank_owner[rank], Some(owner));
+                assert_eq!(cp.per_rank_cp_rank[rank], rank % 2);
+                assert_eq!(d.local_live_tokens[rank], 2048);
+                assert_eq!(
+                    d.per_rank_actions[rank],
+                    DpEpRankAction::Prefill(cp.graph.clone())
+                );
+            }
+            assert_eq!(d.local_live_tokens.iter().sum::<usize>(), 4104);
+            assert_eq!(
+                d.per_rank_actions[owner ^ 2],
+                DpEpRankAction::Decode("decode8".into())
+            );
+            assert_eq!(
+                d.per_rank_actions[owner ^ 3],
+                DpEpRankAction::ZeroLive("decode1".into())
+            );
+        }
+    }
+
+    #[test]
+    fn coexec_cp2_checks_live_shards_warm_headroom_and_signed_limits() {
+        let elect = |reports: &[DpEpRankStepReport]| {
+            let elected = crate::dp_ep_schedule::ElectedDpEpPrefill::Single {
+                graph: "prefill4096-no-mtp".into(),
+                capacity: 4096,
+                complete: false,
+                local_live_tokens: vec![4096, 0, 0, 0],
+            };
+            try_decide_coexec_cp2(
+                reports,
+                &elected,
+                None,
+                7,
+                11,
+                4104,
+                super::super::dp_ep_prefill::EpStripPolicy::from_reports(reports),
+            )
+        };
+        let mut r = mixed_reports(0);
+        r[0].coexec_cp2.as_deref_mut().unwrap().candidates[0].tokens = 3072;
+        assert!(elect(&r).is_none());
+        r[0].coexec_cp2.as_deref_mut().unwrap().candidates[0].tokens = 4096;
+        assert_eq!(elect(&r).unwrap().local_live_tokens, [2048, 2048, 8, 0]);
+        r[0].coexec_cp2.as_deref_mut().unwrap().warm_needed_pages[0] = 10;
+        r[1].cp_warm_helper_vram_pages = 9;
+        assert!(elect(&r).is_none());
+        r[1].cp_warm_helper_vram_pages = 10;
+        assert!(elect(&r).is_some());
+        r[3].spec_lanes = 1;
+        r[3].spec_width_one_graph = Some("speculative1x1".into());
+        assert!(elect(&r).is_none());
+        r[2].decode_lanes -= 1;
+        assert!(matches!(
+            elect(&r).unwrap().per_rank_actions[3],
+            DpEpRankAction::SpecWidthOne(_)
+        ));
+        r[3].native_masked_spec = true;
+        r[3].width_one_masked_ok = false;
+        assert!(elect(&r).is_none());
+        r[3].native_masked_spec = false;
+        r[1].cp_helper_blocked = true;
+        assert!(elect(&r).is_none());
+        r[1].cp_helper_blocked = false;
+        r[2].ep_coexec_prefill_max_tokens = 2047;
+        assert!(elect(&r).is_none());
+        r[2].ep_coexec_prefill_max_tokens = 2048;
+        r[1].coexec_cp2.as_deref_mut().unwrap().graphs.clear();
+        assert!(elect(&r).is_none());
+        r[0].coexec_cp2.as_deref_mut().unwrap().candidates.clear();
+        assert!(elect(&r).is_none());
     }
 
     #[test]
@@ -1516,6 +1814,15 @@ mod tests {
         assert_eq!(dec_compact.graph, "cp2_prefill4096");
         assert_eq!(dec_compact.local_live_tokens, vec![2048, 2048, 2048, 2048]);
         assert_eq!(dec_compact.hetero_parked_decode, 4);
+        // An offered compact graph does not preempt a larger common graph
+        // when only its warm-prefix budget fails on the second helper.
+        r_cp2_mixed[3].cp2_warm_needed_pages = vec![0, 12];
+        r_cp2_mixed[2].cp_warm_helper_vram_pages = 11;
+        let wide = try_decide_cp_prefill(&r_cp2_mixed, &[4096, 0, 0, 4096], 1, 25).unwrap();
+        assert_eq!(wide.graph, "cp2_prefill8192");
+        r_cp2_mixed[2].cp_warm_helper_vram_pages = 12;
+        let compact = try_decide_cp_prefill(&r_cp2_mixed, &[4096, 0, 0, 4096], 1, 25).unwrap();
+        assert_eq!(compact.graph, "cp2_prefill4096");
         r_cp2_mixed[1].cp_prefill_enabled = false;
         assert!(try_decide_cp_prefill(&r_cp2_mixed, &[4096, 0, 0, 4096], 1, 26).is_none());
         r_cp2_mixed[1].cp_prefill_enabled = true;
@@ -1845,6 +2152,31 @@ mod tests {
         assert!(relay.has_owner_mirror(2));
         assert!(relay.has_any_helper_mirror(3));
         assert!(relay.is_rank_mirrored(3, key2));
+    }
+
+    #[test]
+    fn joint_cp_offers_distinguish_pair_coverage_from_fleet_coverage() {
+        let relay = CpWorldRelay::new(4, Duration::from_secs(2));
+        let offers = |generation, start, step| {
+            relay.can_run_cp_groups_at_step(2, 77, generation, start, [4, 2, 3], Some(step))
+        };
+        assert_eq!(offers(1, 0, 10), [true, true, false]);
+        relay.record_committed_group_at_step(2, 77, 1, 8192, 4, 10);
+        assert_eq!(offers(1, 8192, 10), [true, true, false]);
+        relay.clear_rank_mirror(
+            0,
+            CpHelperLeaseKey {
+                owner_rank: 2,
+                lane_uid: 77,
+            },
+        );
+        assert_eq!(
+            offers(1, 8192, 10 + CP_HELPER_IDLE_TTL_STEPS),
+            [false, true, false]
+        );
+        assert_eq!(offers(1, 8192, 11 + CP_HELPER_IDLE_TTL_STEPS), [false; 3]);
+        assert_eq!(offers(2, 8192, 10), [false; 3]);
+        assert_eq!(offers(1, 4096, 10), [false; 3]);
     }
 
     #[test]

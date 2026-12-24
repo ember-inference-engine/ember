@@ -26,7 +26,7 @@
 //! read that blocks cannot outlive the stop bound.
 
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -386,9 +386,24 @@ impl SlotWatch {
     }
 }
 
+/// Process-wide monotonic origin for lock-free [`RankWatchSlot::deadline_ns`].
+/// `0` is strictly reserved for disarmed / already-reported slots; every armed
+/// deadline maps to `>= 1` nanosecond (`u64::MAX` ns = 584 years).
+static WATCH_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+#[inline]
+fn watch_monotonic_ns(instant: Instant) -> u64 {
+    let ns = instant.saturating_duration_since(*WATCH_EPOCH).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX).max(1)
+}
+
 #[repr(align(64))]
 struct RankWatchSlot {
     armed: AtomicBool,
+    /// Monotonic deadline in nanoseconds since [`WATCH_EPOCH`], or `0` when
+    /// disarmed / already reported. Lets [`watch_loop`] skip healthy armed
+    /// slots without acquiring `inner`'s mutex.
+    deadline_ns: AtomicU64,
     inner: Mutex<SlotWatch>,
 }
 
@@ -396,6 +411,7 @@ impl RankWatchSlot {
     const fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            deadline_ns: AtomicU64::new(0),
             inner: Mutex::new(SlotWatch::new()),
         }
     }
@@ -410,8 +426,8 @@ static WATCH_SLOTS: [RankWatchSlot; MAX_WATCH_RANKS] =
 static WATCHES: LazyLock<Mutex<Vec<Arc<Watch>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static WATCH_WAKE: Condvar = Condvar::new();
 
-/// Handle for one armed wait. Disarming an inline slot is a single release
-/// store with no mutex acquisition and no heap deallocation.
+/// Handle for one armed wait. Disarming an inline slot uses release stores
+/// with no mutex acquisition and no heap deallocation.
 enum WatchGuard {
     Slot(&'static RankWatchSlot),
     Overflow(Arc<Watch>),
@@ -421,7 +437,10 @@ impl WatchGuard {
     #[inline]
     fn disarm(self) {
         match self {
-            Self::Slot(slot) => slot.armed.store(false, Ordering::Release),
+            Self::Slot(slot) => {
+                slot.deadline_ns.store(0, Ordering::Release);
+                slot.armed.store(false, Ordering::Release);
+            }
             Self::Overflow(watch) => watch.done.store(true, Ordering::Release),
         }
     }
@@ -430,7 +449,10 @@ impl WatchGuard {
     fn finish_injected_wait(self) {
         match self {
             Self::Overflow(watch) => watch.finish_injected_wait(),
-            Self::Slot(slot) => slot.armed.store(false, Ordering::Release),
+            Self::Slot(slot) => {
+                slot.deadline_ns.store(0, Ordering::Release);
+                slot.armed.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -451,31 +473,54 @@ fn ensure_watcher() {
     LazyLock::force(&WATCHER);
 }
 
+/// Inspect one inline [`RankWatchSlot`] without touching its mutex on idle,
+/// already-reported, or healthy non-expired ticks (`!stopped && now_ns < deadline_ns`).
+#[inline]
+fn scan_rank_watch_slot(
+    slot: &RankWatchSlot,
+    now: Instant,
+    now_ns: u64,
+    stopped: bool,
+    wait_for: &mut Duration,
+) -> Option<Watch> {
+    let deadline_ns = slot.deadline_ns.load(Ordering::Acquire);
+    if deadline_ns == 0 {
+        return None;
+    }
+    if !stopped && now_ns < deadline_ns {
+        *wait_for = (*wait_for).min(Duration::from_nanos(deadline_ns - now_ns));
+        return None;
+    }
+    let mut inner = slot.inner.lock().unwrap_or_else(|p| p.into_inner());
+    if !slot.armed.load(Ordering::Acquire) || inner.reported {
+        return None;
+    }
+    if let Some(deadline) = inner.deadline {
+        if stopped || now >= deadline {
+            inner.reported = true;
+            slot.deadline_ns.store(0, Ordering::Release);
+            return Some(inner.snapshot());
+        }
+        *wait_for = (*wait_for).min(deadline.saturating_duration_since(now));
+    }
+    None
+}
+
 /// Report an armed wait whose deadline passed, or — once — every wait still
 /// parked when a stop was requested, so a peer rank's dump names the round it
 /// was in.
 fn watch_loop() {
+    LazyLock::force(&WATCH_EPOCH);
     loop {
         let mut expired: Vec<Watch> = Vec::new();
         let mut expired_overflow: Vec<Arc<Watch>> = Vec::new();
         let now = Instant::now();
+        let now_ns = watch_monotonic_ns(now);
         let stopped = super::shutdown::requested();
         let mut wait_for = WATCH_TICK;
         for slot in &WATCH_SLOTS {
-            if !slot.armed.load(Ordering::Acquire) {
-                continue;
-            }
-            let mut inner = slot.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !slot.armed.load(Ordering::Acquire) || inner.reported {
-                continue;
-            }
-            if let Some(deadline) = inner.deadline {
-                if stopped || now >= deadline {
-                    inner.reported = true;
-                    expired.push(inner.snapshot());
-                } else {
-                    wait_for = wait_for.min(deadline.saturating_duration_since(now));
-                }
+            if let Some(watch) = scan_rank_watch_slot(slot, now, now_ns, stopped, &mut wait_for) {
+                expired.push(watch);
             }
         }
         let mut list = WATCHES.lock().unwrap_or_else(|p| p.into_inner());
@@ -747,26 +792,32 @@ fn arm_watch(
     next_gate: u64,
     gate: Option<&Arc<ember_cuda::LaunchGate>>,
 ) -> WatchGuard {
+    LazyLock::force(&WATCH_EPOCH);
     let armed = Instant::now();
     ensure_watcher();
     if let Some(slot) = WATCH_SLOTS.get(rank) {
-        let mut inner = slot.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !slot.armed.load(Ordering::Acquire) {
-            inner.site = site;
-            inner.rank = rank;
-            inner.shape = shape;
-            inner.next_gate = next_gate;
-            match (&inner.gate, gate) {
-                (Some(existing), Some(wanted)) if Arc::ptr_eq(existing, wanted) => {}
-                (None, None) => {}
-                _ => inner.gate = gate.cloned(),
+            let mut inner = slot.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !slot.armed.load(Ordering::Acquire) {
+                let deadline = armed + bound;
+                inner.site = site;
+                inner.rank = rank;
+                inner.shape = shape;
+                inner.next_gate = next_gate;
+                match (&inner.gate, gate) {
+                    (Some(existing), Some(wanted)) if Arc::ptr_eq(existing, wanted) => {}
+                    (None, None) => {}
+                    _ => inner.gate = gate.cloned(),
+                }
+                inner.bound = bound;
+                inner.armed = Some(armed);
+                inner.deadline = Some(deadline);
+                inner.reported = false;
+                slot.armed.store(true, Ordering::Release);
+                slot.deadline_ns
+                    .store(watch_monotonic_ns(deadline), Ordering::Release);
+                return WatchGuard::Slot(slot);
             }
-            inner.bound = bound;
-            inner.armed = Some(armed);
-            inner.deadline = Some(armed + bound);
-            inner.reported = false;
-            slot.armed.store(true, Ordering::Release);
-            return WatchGuard::Slot(slot);
         }
     }
     arm_watch_overflow(rank, site, bound, shape, next_gate, gate.cloned())
@@ -1026,6 +1077,100 @@ mod tests {
         );
         assert!(matches!(reused, WatchGuard::Slot(_)));
         reused.disarm();
+    }
+
+    #[test]
+    fn watchdog_scan_skips_healthy_and_reported_slots_without_locking_inner() {
+        LazyLock::force(&WATCH_EPOCH);
+        let slot = RankWatchSlot::new();
+        let armed = Instant::now();
+        let bound = Duration::from_secs(30);
+        let deadline = armed + bound;
+        {
+            let mut inner = slot.inner.lock().unwrap();
+            inner.site = "spec sync";
+            inner.rank = 0;
+            inner.bound = bound;
+            inner.armed = Some(armed);
+            inner.deadline = Some(deadline);
+            inner.reported = false;
+            slot.armed.store(true, Ordering::Release);
+            slot.deadline_ns
+                .store(watch_monotonic_ns(deadline), Ordering::Release);
+            // Holding `slot.inner`'s mutex on this very thread proves a healthy
+            // scan never tries to acquire `slot.inner.lock()` (which would deadlock).
+            let mut wait_for = WATCH_TICK;
+            let now = armed + Duration::from_millis(1);
+            assert!(scan_rank_watch_slot(
+                &slot,
+                now,
+                watch_monotonic_ns(now),
+                false,
+                &mut wait_for,
+            )
+            .is_none());
+            assert_eq!(wait_for, WATCH_TICK);
+
+            let near = deadline - Duration::from_millis(5);
+            assert!(scan_rank_watch_slot(
+                &slot,
+                near,
+                watch_monotonic_ns(near),
+                false,
+                &mut wait_for,
+            )
+            .is_none());
+            assert_eq!(wait_for, Duration::from_millis(5));
+        }
+
+        // Expired deadline must lock, report exactly once, clear `deadline_ns`
+        // while keeping `armed == true`, and skip locking on subsequent ticks.
+        let past = deadline + Duration::from_millis(5);
+        let mut wait_for = WATCH_TICK;
+        let reported =
+            scan_rank_watch_slot(&slot, past, watch_monotonic_ns(past), false, &mut wait_for)
+                .expect("expired watch must report");
+        assert_eq!(reported.site, "spec sync");
+        assert!(slot.armed.load(Ordering::Acquire));
+        assert_eq!(slot.deadline_ns.load(Ordering::Acquire), 0);
+        {
+            let _held = slot.inner.lock().unwrap();
+            assert!(scan_rank_watch_slot(
+                &slot,
+                past + Duration::from_millis(20),
+                watch_monotonic_ns(past + Duration::from_millis(20)),
+                true,
+                &mut wait_for,
+            )
+            .is_none());
+        }
+
+        // Stop requested before deadline must still snapshot and report once.
+        let slot2 = RankWatchSlot::new();
+        {
+            let mut inner = slot2.inner.lock().unwrap();
+            inner.site = "stop sync";
+            inner.rank = 3;
+            inner.bound = bound;
+            inner.armed = Some(armed);
+            inner.deadline = Some(deadline);
+            inner.reported = false;
+            slot2.armed.store(true, Ordering::Release);
+            slot2
+                .deadline_ns
+                .store(watch_monotonic_ns(deadline), Ordering::Release);
+        }
+        let early = armed + Duration::from_millis(2);
+        let stop_report = scan_rank_watch_slot(
+            &slot2,
+            early,
+            watch_monotonic_ns(early),
+            true,
+            &mut wait_for,
+        )
+        .expect("stop-requested watch must report before deadline");
+        assert_eq!(stop_report.site, "stop sync");
+        assert_eq!(slot2.deadline_ns.load(Ordering::Acquire), 0);
     }
 }
 

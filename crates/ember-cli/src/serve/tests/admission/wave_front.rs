@@ -700,6 +700,7 @@ fn a_mid_wave_arrival_from_the_reader_channel_keeps_its_wave_tag() {
         &mut queue,
         &work,
         &std::collections::BTreeSet::new(),
+        None,
     );
     assert_eq!(held.len(), 2, "both channel jobs are held");
     assert_eq!(

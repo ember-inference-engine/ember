@@ -5,8 +5,84 @@
 //! the repository line-count guard while isolating the epoch/coordinate sync
 //! invariants in one focused module.
 
-use crate::serve::cache::CachedRing;
-use std::collections::BTreeSet;
+use crate::serve::cache::{extra_reclaim_blocks, CachedRing, EvictionContext, SlotSet};
+use crate::serve::continuations::AnchorPinKey;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+/// A pin can arrive after a hot row has moved to overflow. Keep one view
+/// across selection and mutation; a new pin set or ring invalidates it.
+#[derive(Clone, Default)]
+pub(super) struct AnchorRows(Option<Arc<SlotSet>>);
+
+impl AnchorRows {
+    pub(super) fn contains(&self, slot: i64) -> bool {
+        self.0.as_ref().is_some_and(|rows| rows.contains(&slot))
+    }
+
+    /// Leaf selection already rejects parent bits, including on a rescan.
+    /// Only touch the transaction-local exclusion bitmap, never occupancy.
+    pub(super) fn exclude(&self, parents: &mut [u64], first: i64, rows: u64) {
+        if let Some(slots) = &self.0 {
+            for &slot in slots.iter() {
+                let rel = slot.wrapping_sub(first) as u64;
+                if rel < rows {
+                    bit_set(parents, rel as usize);
+                }
+            }
+        }
+    }
+}
+
+struct AnchorSnapshot {
+    ring: (u64, u64),
+    pins: Arc<HashSet<AnchorPinKey>>,
+    rows: AnchorRows,
+}
+
+impl crate::serve::Serving {
+    pub(in crate::serve) fn pinned_anchor_protected_slots(&self) -> Option<Arc<SlotSet>> {
+        self.snapshot_anchor_rows().0
+    }
+
+    pub(super) fn snapshot_anchor_rows(&self) -> AnchorRows {
+        let Some(pins) = self
+            .continuations
+            .snapshot_pinned_anchors(self.cache_now_ms())
+        else {
+            return AnchorRows::default();
+        };
+        // Read-only CP and rebalance estimates share the allocator's snapshot.
+        // No inventory lock is held here. With no pins, skip the memo entirely;
+        // its one retained Arc cannot match a newly allocated inventory.
+        let memo = self.overflow.as_ref().map(|tier| {
+            tier.sync_cache
+                .anchor_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let ring = (self.cached.ring_id(), self.cached.epoch());
+        if let Some(Some(old)) = memo.as_deref() {
+            if old.ring == ring && Arc::ptr_eq(&old.pins, &pins) {
+                return old.rows.clone();
+            }
+        }
+        let ctx = EvictionContext::default().with_pinned_anchors(Some(&pins));
+        let rows = AnchorRows(Some(Arc::new(extra_reclaim_blocks(
+            &self.cached,
+            &ctx,
+            false,
+        ))));
+        if let Some(mut memo) = memo {
+            *memo = Some(AnchorSnapshot {
+                ring,
+                pins,
+                rows: rows.clone(),
+            });
+        }
+        rows
+    }
+}
 
 /// Inline word capacity for the virtual overflow bitset: 256 × 64 = 16,384 bits
 /// (2 KiB on the stack), covering C512 (`2,816` rows) and C1024 (`10,256` rows)
@@ -73,14 +149,14 @@ pub(super) fn count_first_words(words: &[u64], rows: usize) -> usize {
 #[inline]
 pub(super) fn count_first_including_reserved(
     words: &[u64],
-    device_rows: usize,
+    rows: usize,
     first: i64,
     reserved: &BTreeSet<i64>,
 ) -> usize {
-    let mut total = count_first_words(words, device_rows);
-    if !reserved.is_empty() && device_rows > 0 {
-        let dev_end = first.saturating_add(device_rows as i64);
-        for &slot in reserved.range(first..dev_end) {
+    let mut total = count_first_words(words, rows);
+    if !reserved.is_empty() && rows > 0 {
+        let end = first.saturating_add(rows as i64);
+        for &slot in reserved.range(first..end) {
             let rel = (slot - first) as usize;
             if !bit_contains(words, rel) {
                 total += 1;
@@ -88,6 +164,118 @@ pub(super) fn count_first_including_reserved(
         }
     }
     total
+}
+
+/// Local lane count (active + deferred joins on one rank) above which deferred
+/// host-row pinning enters [`HostPinPressure::Paced`] once distinct resident
+/// snapshot rows cross a quarter of total hot + live-overflow capacity
+/// (`device_used * 4 >= device_capacity`). Keeping Turn-1 wide bursts under
+/// 25% live fill (e.g. ~225 / 1,274 rows on 4×225 aider) in `Idle` prevents
+/// `4 × 11.61 GiB` background `MADV_COLLAPSE` + `cuMemHostRegister_v2` calls
+/// from colliding with active Turn-1 prefill/decode waves while still leaving
+/// `75%` (~955 rows/rank) of snapshot headroom ahead of deferred host overflow.
+pub(super) const HOST_PIN_PACED_LOCAL_LANES: usize = 16;
+
+/// Three-tier urgency state for deferred background host-overflow pinning.
+///
+/// Escalates monotonically (`Idle < Paced < Critical`) as live snapshot
+/// occupancy grows:
+/// - [`Self::Idle`]: `< 25%` fill (or `< 50%` at `<= 16` local lanes).
+///   Strictly paused while any rank is actively serving (`active_ranks > 0`) or
+///   within the idle grace window; single-slab serialized when idle.
+/// - [`Self::Paced`]: `25%..75%` under wide concurrency (`> 16` local lanes) or
+///   `50%..75%` under any concurrency. Makes forward progress while serving is
+///   active, but keeps world-wide single-slab serialization (`slab_in_flight`)
+///   and paced cooldown between slabs to prevent a 4-rank
+///   `MADV_COLLAPSE` / `cuMemHostRegister_v2` stampede on top of live waves.
+/// - [`Self::Critical`]: `>= 75%` fill, zero live capacity, or after an exact
+///   overflow eviction. Bypasses single-slab serialization and cooldown so host
+///   overflow lands at full throughput before live rows exhaust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(super) enum HostPinPressure {
+    Idle = 0,
+    Paced = 1,
+    Critical = 2,
+}
+
+#[inline]
+pub(super) fn host_pin_pressure(
+    local_lanes: usize,
+    device_used: usize,
+    device_capacity: usize,
+) -> HostPinPressure {
+    if device_capacity == 0 || device_used.saturating_mul(4) >= device_capacity.saturating_mul(3) {
+        HostPinPressure::Critical
+    } else if device_used.saturating_mul(2) >= device_capacity
+        || (local_lanes > HOST_PIN_PACED_LOCAL_LANES
+            && device_used.saturating_mul(4) >= device_capacity)
+    {
+        HostPinPressure::Paced
+    } else {
+        HostPinPressure::Idle
+    }
+}
+
+/// Demotion pressure against total live overflow capacity (`ovf_rows`: device
+/// and boot-seed host rows) instead of `device_rows` alone (`2` on host-backed
+/// boots, which previously latched `Paced`/`Critical` on demotions #1/#2).
+#[inline]
+pub(super) fn demotion_host_pin_pressure(
+    ovf_occupied: &[u64],
+    ovf_rows: usize,
+    ovf_first: i64,
+    reserved: &BTreeSet<i64>,
+) -> HostPinPressure {
+    let live_ovf_used = count_first_including_reserved(ovf_occupied, ovf_rows, ovf_first, reserved);
+    host_pin_pressure(0, live_ovf_used.saturating_add(1), ovf_rows)
+}
+
+#[cfg(test)]
+pub(crate) fn demotion_host_pin_pressure_for_test(
+    ovf_occupied: &[u64],
+    ovf_rows: usize,
+    ovf_first: i64,
+    reserved: &BTreeSet<i64>,
+) -> u8 {
+    demotion_host_pin_pressure(ovf_occupied, ovf_rows, ovf_first, reserved) as u8
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_PIN_PRESSURE_LOG: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_host_pin_pressures<R>(f: impl FnOnce() -> R) -> (R, Vec<u8>) {
+    TEST_HOST_PIN_PRESSURE_LOG.with(|cell| {
+        *cell.borrow_mut() = Some(Vec::new());
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOST_PIN_PRESSURE_LOG.with(|cell| {
+                cell.borrow_mut().take();
+            });
+        }
+    }
+    let _reset = Reset;
+    let out = f();
+    let log = TEST_HOST_PIN_PRESSURE_LOG.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+    (out, log)
+}
+
+#[cfg(test)]
+pub(super) fn intercept_host_pin_pressure_for_test(level: u8) -> bool {
+    TEST_HOST_PIN_PRESSURE_LOG.with(|cell| {
+        if let Some(log) = cell.borrow_mut().as_mut() {
+            log.push(level);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[inline]
@@ -253,6 +441,7 @@ impl OverflowScratch {
 ///   failing closed to a full reverse rebuild.
 #[derive(Default)]
 pub(super) struct OverflowSyncCache {
+    anchor_snapshot: std::sync::Mutex<Option<AnchorSnapshot>>,
     pub(super) synced_ring_id: u64,
     pub(super) synced_structural_epoch: u64,
     pub(super) synced_promote_seq: u64,

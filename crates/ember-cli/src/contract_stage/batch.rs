@@ -1008,6 +1008,34 @@ pub fn resume_batch(
     ))
 }
 
+fn single_prefill_start(
+    contract: &ember_core::GraphContract,
+    lane: &PrefillBatchLaneRef<'_>,
+    prompt_len: usize,
+) -> Result<usize> {
+    let graph = &contract.name;
+    anyhow::ensure!(
+        kind::is_prefill(contract.kind),
+        "{graph}: expected a prefill graph contract, got kind {}",
+        contract.kind
+    );
+    if lane.tokens.is_empty() {
+        anyhow::bail!(
+            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
+            lane.slot
+        );
+    }
+    let start = usize::try_from(lane.consumed).unwrap_or(0);
+    terminal::check_coexec_terminal_window(
+        graph,
+        start,
+        lane.tokens.len(),
+        prompt_len,
+        lane.sample,
+    )?;
+    Ok(start)
+}
+
 /// Stage one single-lane prefill rung for an alternate compatible `graph`
 /// (e.g. DP4-EP4 prefill rung up-casting from `prefill128` into a sibling
 /// rank's elected `terminal_prefill1024`), matching [`super::plan`] single-lane
@@ -1031,18 +1059,7 @@ pub fn prefill_single_rung(
         .iter()
         .find(|c| c.name == graph)
         .with_context(|| format!("the package declares no graph named {graph}"))?;
-    anyhow::ensure!(
-        kind::is_prefill(contract.kind),
-        "{graph}: expected a prefill graph contract, got kind {}",
-        contract.kind
-    );
-    if lane.tokens.is_empty() {
-        anyhow::bail!(
-            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
-            lane.slot
-        );
-    }
-    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let positions_start = single_prefill_start(contract, lane, prompt.len())?;
     let ctx = StageCtx {
         lanes: &[],
         compact_request_rows: false,
@@ -1537,18 +1554,7 @@ pub(crate) fn prefill_single_rung_compiled(
     let contract = &model.graphs[entry.contract_idx];
     let consumes_pending = entry.consumes_pending;
     let frame_idx = entry.compiled.completion_frame(seq);
-    anyhow::ensure!(
-        kind::is_prefill(contract.kind),
-        "{graph}: expected a prefill graph contract, got kind {}",
-        contract.kind
-    );
-    if lane.tokens.is_empty() {
-        anyhow::bail!(
-            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
-            lane.slot
-        );
-    }
-    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let positions_start = single_prefill_start(contract, lane, prompt.len())?;
     let ctx = StageCtx {
         lanes: &[],
         compact_request_rows: false,
@@ -1664,18 +1670,7 @@ pub(crate) fn stage_single_prefill_rung_compiled_deferred(
         cache.get_or_compile_named_with_meta(pkg, plan, graph)?;
     let contract = &model.graphs[entry.contract_idx];
     let consumes_pending = entry.consumes_pending;
-    anyhow::ensure!(
-        kind::is_prefill(contract.kind),
-        "{graph}: expected a prefill graph contract, got kind {}",
-        contract.kind
-    );
-    if lane.tokens.is_empty() {
-        anyhow::bail!(
-            "{graph}: single-lane prefill rung at slot {} carries zero tokens",
-            lane.slot
-        );
-    }
-    let positions_start = usize::try_from(lane.consumed).unwrap_or(0);
+    let positions_start = single_prefill_start(contract, lane, prompt.len())?;
     let ctx = StageCtx {
         lanes: &[],
         compact_request_rows: false,

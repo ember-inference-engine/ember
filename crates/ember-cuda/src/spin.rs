@@ -23,7 +23,7 @@ pub const DEFAULT_ADMIT_US: u64 = 200;
 /// own deadline cuts a spin shorter; the cap keeps `Instant + total` finite.
 pub const MAX_SPIN_US: u64 = 60_000_000;
 
-/// How often the tight phase reads the clock.
+/// Poll readiness every time; sample the clock and cooperate once per stride.
 const SPIN_CHECK_STRIDE: u32 = 32;
 
 /// One wait's spin shape: tight up to `tight`, then yield up to `total`.
@@ -70,38 +70,52 @@ impl SpinBudget {
         self.total.is_zero()
     }
 
-    /// Spin from `start` until `done` holds, the budget runs out or
-    /// `deadline` passes, whichever is first. Returns whether `done` held.
-    pub fn spin(&self, start: Instant, deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+    /// One wait's backoff. Call after each unsuccessful poll; `false`
+    /// transfers control to the caller's existing slow path. Keep polling
+    /// the release and abort flags even between clock checks.
+    #[inline]
+    pub fn backoff(self, start: Instant, deadline: Instant) -> impl FnMut() -> bool {
+        self.backoff_with(start, deadline, Instant::now, std::thread::yield_now)
+    }
+
+    #[inline]
+    fn backoff_with(
+        self,
+        start: Instant,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut cooperate: impl FnMut(),
+    ) -> impl FnMut() -> bool {
         let tight_until = (start + self.tight).min(deadline);
         let spin_until = (start + self.total).min(deadline);
         let mut iter = 0u32;
-        let mut yielding = false;
-        loop {
-            if done() {
-                return true;
-            }
-            if yielding {
-                if Instant::now() >= spin_until {
+        move || {
+            iter = iter.wrapping_add(1);
+            if iter & (SPIN_CHECK_STRIDE - 1) == 0 {
+                let t = now();
+                if t >= spin_until {
                     return false;
                 }
-                std::thread::yield_now();
-            } else {
-                iter = iter.wrapping_add(1);
-                if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                    let now = Instant::now();
-                    if now >= spin_until {
-                        return false;
-                    }
-                    if now >= tight_until {
-                        yielding = true;
-                        std::thread::yield_now();
-                        continue;
-                    }
+                if t >= tight_until {
+                    cooperate();
+                    return true;
                 }
-                std::hint::spin_loop();
+            }
+            std::hint::spin_loop();
+            true
+        }
+    }
+
+    /// Spin from `start` until `done` holds, the budget runs out or
+    /// `deadline` passes, whichever is first. Returns whether `done` held.
+    pub fn spin(&self, start: Instant, deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+        let mut backoff = self.backoff(start, deadline);
+        while !done() {
+            if !backoff() {
+                return false;
             }
         }
+        true
     }
 }
 
@@ -144,6 +158,33 @@ mod tests {
         let huge = SpinBudget::from_us(u64::MAX, u64::MAX);
         assert_eq!(huge.total, Duration::from_micros(MAX_SPIN_US));
         assert_eq!(huge.tight, huge.total);
+    }
+
+    #[test]
+    fn cooperative_backoff_samples_once_per_stride_and_stops_before_yielding() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        for (total, deadline) in [(40, 100), (100, 40)] {
+            let us = |n| start + Duration::from_micros(n);
+            let mut times = [us(9), us(10), us(39), us(40)].into_iter();
+            let yields = Cell::new(0);
+            let mut backoff = SpinBudget::from_us(10, total).backoff_with(
+                start,
+                us(deadline),
+                || times.next().expect("extra clock read"),
+                || yields.set(yields.get() + 1),
+            );
+            for (before, after, keep_waiting) in
+                [(0, 0, true), (0, 1, true), (1, 2, true), (2, 2, false)]
+            {
+                for _ in 1..SPIN_CHECK_STRIDE {
+                    assert!(backoff());
+                    assert_eq!(yields.get(), before);
+                }
+                assert_eq!(backoff(), keep_waiting);
+                assert_eq!(yields.get(), after);
+            }
+        }
     }
 
     #[test]

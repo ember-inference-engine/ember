@@ -604,21 +604,26 @@ fn fail_lane_before_relay(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn finalize_relayed_lane(
     mut job: LaneJob,
+    world: &RankWorld,
     journal_offload: &JournalOffload,
     client_alive: bool,
     client_write_failed: bool,
     dropped_upstream_bytes: bool,
     read_error: bool,
     reply_complete: bool,
+    encoder: Option<super::keep_alive::KeepAliveRelayEncoder>,
 ) {
-    // Release the DP router lease BEFORE sending TCP FIN (`shutdown_write`) so
-    // an immediate follow-up turn from the client observes the prior turn's
-    // slot and active-prefix lease already released. Record clean, framing-
-    // complete HTTP 2xx turn completion in the warm-session tracker before FIN
-    // as well so immediate Turn-2 arrivals are recognized as warm while 4xx/5xx
-    // error replies and clean-EOF truncated 2xx replies never mark a session warm.
+    // Release the DP router lease BEFORE sending TCP FIN (`shutdown_write`) or
+    // the chunked keep-alive terminator (`0\r\n\r\n`) so an immediate follow-up
+    // turn from the client observes the prior turn's slot and active-prefix
+    // lease already released. Record clean, framing-complete HTTP 2xx turn
+    // completion in the warm-session tracker before completion signaling as
+    // well so immediate Turn-2 arrivals are recognized as warm while 4xx/5xx
+    // error replies and clean-EOF truncated 2xx replies never mark a session
+    // warm.
     drop(job.lease.take());
     if !read_error
         && reply_complete
@@ -628,7 +633,34 @@ fn finalize_relayed_lane(
             mark.record();
         }
     }
-    job.incoming.stream.shutdown_write();
+
+    let needs_terminator = encoder
+        .as_ref()
+        .is_some_and(super::keep_alive::KeepAliveRelayEncoder::needs_chunk_terminator);
+    let mut can_recycle = client_alive
+        && !client_write_failed
+        && !dropped_upstream_bytes
+        && !read_error
+        && !crate::serve::shutdown::requested()
+        && world.abort_reason().is_none()
+        && encoder
+            .as_ref()
+            .is_some_and(super::keep_alive::KeepAliveRelayEncoder::can_finish_cleanly)
+        && (!needs_terminator || reply_complete);
+    if can_recycle
+        && needs_terminator
+        && job
+            .incoming
+            .stream
+            .write_all_wire_only(b"0\r\n\r\n")
+            .is_err()
+    {
+        can_recycle = false;
+    }
+
+    if !can_recycle {
+        job.incoming.stream.shutdown_write();
+    }
     if let Some(mut capture) = job.incoming.capture.take() {
         let captured = job.incoming.stream.take_captured();
         if !client_alive {
@@ -650,11 +682,21 @@ fn finalize_relayed_lane(
         }
         offload_capture(journal_offload, &mut job.incoming, capture, captured);
     }
-    // Explicit drop order: incoming (_lane) -> join_guard -> inflight_guard -> completion.
+    let keep_alive_wanted = job.incoming.stream.wants_keep_alive();
+    let recycled = can_recycle
+        .then(|| job.incoming.stream.take_keep_alive_recycle())
+        .flatten();
+    // Explicit drop order: incoming (_lane) -> join_guard -> inflight_guard -> completion
+    // BEFORE re-submitting the persistent client socket to `world-accept-io`.
     drop(job.incoming);
     drop(job.join_guard);
     drop(job.inflight_guard);
     drop(job.completion);
+    if let Some((stream, recycler)) = recycled {
+        let _ = recycler.recycle(stream);
+    } else if keep_alive_wanted {
+        super::keep_alive::note_keep_alive_connection_closed();
+    }
 }
 
 // ===========================================================================
@@ -992,6 +1034,7 @@ enum LanePhase {
         read_error: bool,
         watch_client: bool,
         reply_tracker: Option<super::dp_ep_queue::ReplyCompletenessTracker>,
+        encoder: Option<super::keep_alive::KeepAliveRelayEncoder>,
         pending_client: Vec<u8>,
         pending_offset: usize,
         client_stalled_since: Option<Instant>,
@@ -1088,6 +1131,7 @@ fn run_epoll_shard(
     let mut barriers: RelaySlab<ActiveBarrier> = RelaySlab::new();
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; EPOLL_BATCH];
     let mut scratch = vec![0u8; RELAY_BUF_BYTES];
+    let mut wire_buf: Vec<u8> = Vec::with_capacity(RELAY_BUF_BYTES + 64);
     let mut head_pool: Vec<Vec<u8>> = Vec::new();
     let mut sweep = SweepScratch::default();
     let mut pending_tasks: VecDeque<RelayTask> = VecDeque::new();
@@ -1125,6 +1169,7 @@ fn run_epoll_shard(
                                 &journal_offload,
                                 &mut lanes,
                                 &mut scratch,
+                                &mut wire_buf,
                                 &mut head_pool,
                             );
                         }
@@ -1192,6 +1237,7 @@ fn run_epoll_shard(
                         &journal_offload,
                         &mut lanes,
                         &mut scratch,
+                        &mut wire_buf,
                         &mut head_pool,
                     );
                 }
@@ -1206,6 +1252,7 @@ fn run_epoll_shard(
                         &journal_offload,
                         &mut lanes,
                         &mut scratch,
+                        &mut wire_buf,
                     );
                 }
                 KIND_BARRIER => {
@@ -1371,15 +1418,20 @@ fn enter_relaying(lane: &mut ActiveLane, now: Instant, head_pool: &mut Vec<Vec<u
         client_alive = false;
         let _ = lane.upstream.shutdown(Shutdown::Write);
     }
+    let encoder = lane.job.incoming.stream.wants_keep_alive().then(|| {
+        super::keep_alive::KeepAliveRelayEncoder::new(lane.job.incoming.request.method == "HEAD")
+    });
+    let track_reply = lane.job.warm_mark.is_some() || encoder.is_some();
     lane.phase = LanePhase::Relaying {
         client_alive,
         client_write_failed: false,
         dropped_upstream_bytes: false,
         read_error: false,
         watch_client: true,
-        reply_tracker: lane.job.warm_mark.is_some().then(|| {
+        reply_tracker: track_reply.then(|| {
             super::dp_ep_queue::ReplyCompletenessTracker::new(&lane.job.incoming.request.path)
         }),
+        encoder,
         pending_client: Vec::new(),
         pending_offset: 0,
         client_stalled_since: None,
@@ -1461,6 +1513,7 @@ fn admit_lane(
     journal_offload: &JournalOffload,
     lanes: &mut RelaySlab<ActiveLane>,
     scratch: &mut [u8],
+    wire_buf: &mut Vec<u8>,
     head_pool: &mut Vec<Vec<u8>>,
 ) {
     let (upstream, connected) = match connect_rank_nonblocking(job.owner_port) {
@@ -1504,8 +1557,8 @@ fn admit_lane(
         match try_write_lane_request(&mut lane, now) {
             Ok(true) => {
                 enter_relaying(&mut lane, now, head_pool);
-                if pump_upstream_reads(&mut lane, scratch, now) {
-                    finish_active_lane(epfd, lane, journal_offload);
+                if pump_upstream_reads(&mut lane, scratch, wire_buf, now) {
+                    finish_active_lane(epfd, lane, world, journal_offload);
                     return;
                 }
             }
@@ -1541,45 +1594,61 @@ fn admit_lane(
 fn finish_active_lane(
     epfd: std::os::fd::RawFd,
     mut lane: ActiveLane,
+    world: &RankWorld,
     journal_offload: &JournalOffload,
 ) {
     unregister_lane(epfd, &mut lane);
-    let (client_alive, client_write_failed, dropped_upstream_bytes, read_error, reply_complete) =
-        match lane.phase {
-            LanePhase::Relaying {
-                client_alive,
-                client_write_failed,
-                dropped_upstream_bytes,
-                read_error,
-                reply_tracker,
-                ..
-            } => (
-                client_alive,
-                client_write_failed,
-                dropped_upstream_bytes,
-                read_error,
-                reply_tracker
-                    .as_ref()
-                    .is_some_and(super::dp_ep_queue::ReplyCompletenessTracker::is_complete),
-            ),
-            _ => (true, false, false, true, false),
-        };
+    let (
+        client_alive,
+        client_write_failed,
+        dropped_upstream_bytes,
+        read_error,
+        reply_complete,
+        encoder,
+    ) = match lane.phase {
+        LanePhase::Relaying {
+            client_alive,
+            client_write_failed,
+            dropped_upstream_bytes,
+            read_error,
+            reply_tracker,
+            encoder,
+            ..
+        } => (
+            client_alive,
+            client_write_failed,
+            dropped_upstream_bytes,
+            read_error,
+            reply_tracker
+                .as_ref()
+                .is_some_and(super::dp_ep_queue::ReplyCompletenessTracker::is_complete),
+            encoder,
+        ),
+        _ => (true, false, false, true, false, None),
+    };
     drop(lane.upstream);
     finalize_relayed_lane(
         lane.job,
+        world,
         journal_offload,
         client_alive,
         client_write_failed,
         dropped_upstream_bytes,
         read_error,
         reply_complete,
+        encoder,
     );
 }
 
 /// Drain up to 8 chunks from `upstream`, forwarding immediately to `client`.
 /// Returns `true` when the lane is finished and ready to be removed.
 #[cfg(target_os = "linux")]
-fn pump_upstream_reads(lane: &mut ActiveLane, scratch: &mut [u8], now: Instant) -> bool {
+fn pump_upstream_reads(
+    lane: &mut ActiveLane,
+    scratch: &mut [u8],
+    wire_buf: &mut Vec<u8>,
+    now: Instant,
+) -> bool {
     for _ in 0..8 {
         let LanePhase::Relaying {
             pending_client,
@@ -1602,6 +1671,7 @@ fn pump_upstream_reads(lane: &mut ActiveLane, scratch: &mut [u8], now: Instant) 
                     client_write_failed,
                     dropped_upstream_bytes,
                     reply_tracker,
+                    encoder,
                     pending_client,
                     pending_offset,
                     client_stalled_since,
@@ -1614,9 +1684,32 @@ fn pump_upstream_reads(lane: &mut ActiveLane, scratch: &mut [u8], now: Instant) 
                         tracker.feed(&scratch[..n]);
                     }
                     if *client_alive {
+                        let (wire_slice, wire_only) = if let Some(enc) = encoder.as_mut() {
+                            lane.job.incoming.stream.record_capture(&scratch[..n]);
+                            match enc.encode(&scratch[..n], wire_buf) {
+                                super::keep_alive::EncodedWire::NeedMore => (&[][..], true),
+                                super::keep_alive::EncodedWire::Direct(slice) => (slice, true),
+                                super::keep_alive::EncodedWire::Buffered => {
+                                    (wire_buf.as_slice(), true)
+                                }
+                            }
+                        } else {
+                            (&scratch[..n], false)
+                        };
                         let mut off = 0usize;
-                        while off < n {
-                            match lane.job.incoming.stream.write_nonblocking(&scratch[off..n]) {
+                        while off < wire_slice.len() {
+                            let res = if wire_only {
+                                lane.job
+                                    .incoming
+                                    .stream
+                                    .write_nonblocking_wire_only(&wire_slice[off..])
+                            } else {
+                                lane.job
+                                    .incoming
+                                    .stream
+                                    .write_nonblocking(&wire_slice[off..])
+                            };
+                            match res {
                                 Ok(0) => {
                                     *client_write_failed = true;
                                     lane.job.incoming.stream.mark_capture_failed();
@@ -1629,7 +1722,7 @@ fn pump_upstream_reads(lane: &mut ActiveLane, scratch: &mut [u8], now: Instant) 
                                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                                     pending_client.clear();
-                                    pending_client.extend_from_slice(&scratch[off..n]);
+                                    pending_client.extend_from_slice(&wire_slice[off..]);
                                     *pending_offset = 0;
                                     *client_stalled_since = Some(now);
                                     stalled = true;
@@ -1689,6 +1782,7 @@ fn drive_lane_upstream(
     journal_offload: &JournalOffload,
     lanes: &mut RelaySlab<ActiveLane>,
     scratch: &mut [u8],
+    wire_buf: &mut Vec<u8>,
     head_pool: &mut Vec<Vec<u8>>,
 ) {
     enum Action {
@@ -1728,7 +1822,7 @@ fn drive_lane_upstream(
                     match try_write_lane_request(lane, now) {
                         Ok(true) => {
                             enter_relaying(lane, now, head_pool);
-                            if pump_upstream_reads(lane, scratch, now) {
+                            if pump_upstream_reads(lane, scratch, wire_buf, now) {
                                 Action::Finish
                             } else {
                                 sync_lane_interest(epfd, lane);
@@ -1753,7 +1847,7 @@ fn drive_lane_upstream(
             LanePhase::WritingRequest { .. } => match try_write_lane_request(lane, now) {
                 Ok(true) => {
                     enter_relaying(lane, now, head_pool);
-                    if pump_upstream_reads(lane, scratch, now) {
+                    if pump_upstream_reads(lane, scratch, wire_buf, now) {
                         Action::Finish
                     } else {
                         sync_lane_interest(epfd, lane);
@@ -1775,7 +1869,7 @@ fn drive_lane_upstream(
             },
             LanePhase::Relaying { .. } => {
                 let _ = ev_mask;
-                if pump_upstream_reads(lane, scratch, now) {
+                if pump_upstream_reads(lane, scratch, wire_buf, now) {
                     Action::Finish
                 } else {
                     sync_lane_interest(epfd, lane);
@@ -1789,7 +1883,7 @@ fn drive_lane_upstream(
         Action::Keep => {}
         Action::Finish => {
             if let Some(lane) = lanes.remove(slot, gen) {
-                finish_active_lane(epfd, lane, journal_offload);
+                finish_active_lane(epfd, lane, world, journal_offload);
             }
         }
         Action::FailBeforeRelay {
@@ -1821,10 +1915,11 @@ fn drive_lane_client(
     gen: u32,
     ev_mask: u32,
     now: Instant,
-    _world: &RankWorld,
+    world: &RankWorld,
     journal_offload: &JournalOffload,
     lanes: &mut RelaySlab<ActiveLane>,
     scratch: &mut [u8],
+    wire_buf: &mut Vec<u8>,
 ) {
     const GONE_MASK: u32 = (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
 
@@ -1838,23 +1933,31 @@ fn drive_lane_client(
             client_alive,
             client_write_failed,
             watch_client,
+            encoder,
             pending_client,
             pending_offset,
             client_stalled_since,
             ..
         } = &mut lane.phase
         {
+            let wire_only = encoder.is_some();
             if *client_alive
                 && (ev_mask & libc::EPOLLOUT as u32) != 0
                 && *pending_offset < pending_client.len()
             {
                 while *pending_offset < pending_client.len() {
-                    match lane
-                        .job
-                        .incoming
-                        .stream
-                        .write_nonblocking(&pending_client[*pending_offset..])
-                    {
+                    let res = if wire_only {
+                        lane.job
+                            .incoming
+                            .stream
+                            .write_nonblocking_wire_only(&pending_client[*pending_offset..])
+                    } else {
+                        lane.job
+                            .incoming
+                            .stream
+                            .write_nonblocking(&pending_client[*pending_offset..])
+                    };
+                    match res {
                         Ok(0) => {
                             *client_write_failed = true;
                             lane.job.incoming.stream.mark_capture_failed();
@@ -1893,7 +1996,7 @@ fn drive_lane_client(
         if went_dead {
             signal_lane_client_gone(lane);
         }
-        if (drained_pending || went_dead) && pump_upstream_reads(lane, scratch, now) {
+        if (drained_pending || went_dead) && pump_upstream_reads(lane, scratch, wire_buf, now) {
             true
         } else {
             sync_lane_interest(epfd, lane);
@@ -1902,7 +2005,7 @@ fn drive_lane_client(
     };
     if finished {
         if let Some(lane) = lanes.remove(slot, gen) {
-            finish_active_lane(epfd, lane, journal_offload);
+            finish_active_lane(epfd, lane, world, journal_offload);
         }
     }
 }
@@ -2280,7 +2383,7 @@ fn sweep_timeouts(
                         );
                     }
                 }
-                finish_active_lane(epfd, lane, journal_offload);
+                finish_active_lane(epfd, lane, world, journal_offload);
             }
         }
     }
@@ -3188,6 +3291,8 @@ mod tests {
                         heads: None,
                         guard: None,
                         connections: Arc::clone(&connections),
+                        reused: false,
+                        initial_bytes: Vec::new(),
                         initial_cohort: None,
                     })
                     .is_ok());

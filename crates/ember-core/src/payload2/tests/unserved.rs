@@ -746,6 +746,241 @@ fn wide_coexec_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved()
 }
 
 #[test]
+fn cp4_terminal_prefill_requires_matching_signed_global_geometry() {
+    let op = crate::contract::TERMINAL_PREFILL;
+    for (name, tokens) in [
+        ("cp4_terminal_prefill2048", 2048),
+        ("cp4_terminal_prefill2048-no-mtp", 2048),
+        ("cp4_terminal_prefill4096", 4096),
+        ("cp4_terminal_prefill4096-no-mtp", 4096),
+    ] {
+        assert_eq!(cp4_terminal_prefill_capacity(name), Some(tokens as usize));
+        assert!(!is_cp_decode_graph_name(name));
+        let row = scheduler_graph(name, "terminal_prefill", 1, tokens, 0);
+        let dir = directory(vec![row], Vec::new());
+        let mut c = contract(&[(name, op)]);
+        validate_execution_shape(&dir, &c, 8).unwrap();
+        assert!(unserved_graphs(&dir, &c).is_empty());
+        assert!(validate_execution_shape(&dir, &contract(&[]), 8).is_err());
+        assert!(validate_execution_shape(&directory(vec![], vec![]), &c, 8).is_err());
+        c.graphs[0].kind = 4;
+        assert!(validate_execution_shape(&dir, &c, 8).is_err());
+    }
+
+    for name in [
+        "cp4_terminal_prefill",
+        "cp4_terminal_prefill02048",
+        "cp4_terminal_prefill+2048",
+        "cp4_terminal_prefill1024",
+        "cp4_terminal_prefill8192",
+        "cp4_terminal_prefill4096-no-mtp-no-mtp",
+        "cp4_terminal_prefill2048x1",
+    ] {
+        assert_eq!(cp4_terminal_prefill_capacity(name), None);
+        let row = scheduler_graph(name, "terminal_prefill", 1, 2048, 0);
+        let dir = directory(vec![row], Vec::new());
+        assert!(
+            validate_execution_shape(&dir, &contract(&[(name, op)]), 8).is_err(),
+            "{name}"
+        );
+    }
+
+    let name = "cp4_terminal_prefill2048";
+    for (kind, batch, tokens, packed) in [
+        ("prefill", 1, 2048, 0),
+        ("terminal_prefill", 2, 2048, 0),
+        ("terminal_prefill", 1, 512, 0),
+        ("terminal_prefill", 1, 4096, 0),
+        ("terminal_prefill", 1, 2048, 2048),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, tokens, 0);
+        row.packed_token_capacity = packed;
+        let dir = directory(vec![row], Vec::new());
+        assert!(validate_execution_shape(&dir, &contract(&[(name, op)]), 8).is_err());
+    }
+}
+
+#[test]
+fn cp4_terminal_prefill_does_not_claim_other_ladders_or_nested_names() {
+    for name in [
+        "terminal_prefill2048",
+        "narrow-terminal_prefill2048",
+        "cp4_prefill2048",
+    ] {
+        assert_eq!(cp4_terminal_prefill_capacity(name), None);
+        assert!(is_served_graph_name(name));
+    }
+    for name in [
+        "narrow-cp4_terminal_prefill2048",
+        "cp2_terminal_prefill4096",
+        "cp4_narrow-terminal_prefill2048",
+        "cp4_cp4_terminal_prefill4096",
+    ] {
+        assert_eq!(cp4_terminal_prefill_capacity(name), None);
+        assert!(!is_served_graph_name(name));
+        assert!(!is_narrow_graph_name(name));
+    }
+}
+
+#[test]
+fn coexec_terminal_prefill_requires_wide_matching_terminal_descriptors() {
+    use crate::contract::TERMINAL_PREFILL;
+
+    for width in [256, 512, 1024] {
+        for suffix in ["", "-no-mtp"] {
+            let name = format!("coexec_terminal_prefill{width}{suffix}");
+            let mut c = contract(&[(&name, TERMINAL_PREFILL)]);
+            c.graphs[0].pending_token = Some("request_pending_token".to_string());
+            let dir = directory(
+                vec![scheduler_graph(&name, "terminal_prefill", 1, width, 0)],
+                Vec::new(),
+            );
+            validate_execution_shape(&dir, &c, 8).unwrap();
+            assert!(unserved_graphs(&dir, &c).is_empty());
+            c.graphs[0].kind = 4;
+            assert!(validate_execution_shape(&dir, &c, 8).is_err());
+        }
+    }
+    let narrow = "narrow-coexec_terminal_prefill512";
+    assert!(!is_served_graph_name(narrow));
+    assert_eq!(crate::strip_narrow_graph_prefix(narrow), None);
+
+    for (name, kind, batch, tokens, packed) in [
+        ("coexec_terminal_prefill", "terminal_prefill", 1, 256, 0),
+        ("coexec_terminal_prefill0256", "terminal_prefill", 1, 256, 0),
+        (
+            "coexec_terminal_prefill512-pipe",
+            "terminal_prefill",
+            1,
+            512,
+            0,
+        ),
+        ("coexec_terminal_prefill512", "prefill", 1, 512, 0),
+        ("coexec_terminal_prefill512", "terminal_prefill", 2, 512, 0),
+        ("coexec_terminal_prefill512", "terminal_prefill", 1, 256, 0),
+        (
+            "coexec_terminal_prefill512",
+            "terminal_prefill",
+            1,
+            512,
+            512,
+        ),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, tokens, 0);
+        row.packed_token_capacity = packed;
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, TERMINAL_PREFILL)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, t={tokens}, p={packed})"
+        );
+    }
+}
+
+#[test]
+fn coexec_packed_terminal_prefill_requires_wide_matching_terminal_descriptors() {
+    use crate::contract::TERMINAL_PREFILL;
+
+    for (batch, width, packed) in [(2, 2048, 4096), (4, 1024, 4096), (4, 512, 2048)] {
+        for suffix in ["", "-no-mtp"] {
+            let name = format!("coexec_packed_terminal_prefill-b{batch}-w{width}-p{packed}{suffix}");
+            assert_eq!(
+                parse_coexec_packed_terminal_prefill(&name),
+                Some((batch, width, packed))
+            );
+            assert!(is_served_graph_name(&name));
+            let mut c = contract(&[(&name, TERMINAL_PREFILL)]);
+            c.graphs[0].pending_token = Some("request_pending_token".to_string());
+            let mut row = scheduler_graph(&name, "terminal_prefill", batch, width, 0);
+            row.packed_token_capacity = packed;
+            let dir = directory(vec![row], Vec::new());
+            validate_execution_shape(&dir, &c, 8).unwrap();
+            assert!(unserved_graphs(&dir, &c).is_empty());
+            // Contract-only or execution-only must fail closed.
+            assert!(validate_execution_shape(&dir, &contract(&[]), 8).is_err());
+            assert!(validate_execution_shape(&directory(vec![], vec![]), &c, 8).is_err());
+            c.graphs[0].kind = 4;
+            assert!(validate_execution_shape(&dir, &c, 8).is_err());
+        }
+    }
+    let narrow = "narrow-coexec_packed_terminal_prefill-b2-w2048-p4096";
+    assert!(!is_served_graph_name(narrow));
+    assert_eq!(crate::strip_narrow_graph_prefix(narrow), None);
+    assert_eq!(parse_coexec_packed_terminal_prefill(narrow), None);
+
+    for (name, kind, batch, tokens, packed) in [
+        (
+            "coexec_packed_terminal_prefill-b2-w2048-p4096",
+            "prefill",
+            2,
+            2048,
+            4096,
+        ),
+        (
+            "coexec_packed_terminal_prefill-b2-w2048-p4096",
+            "terminal_prefill",
+            2,
+            2048,
+            2048,
+        ),
+        (
+            "coexec_packed_terminal_prefill-b1-w2048-p2048",
+            "terminal_prefill",
+            1,
+            2048,
+            2048,
+        ),
+        (
+            "coexec_packed_terminal_prefill-b2-w2048-p1024",
+            "terminal_prefill",
+            2,
+            2048,
+            1024,
+        ),
+        (
+            "coexec_packed_terminal_prefill-b2-w2048-p8192",
+            "terminal_prefill",
+            2,
+            2048,
+            8192,
+        ),
+        (
+            "coexec_packed_terminal_prefill-b02-w2048-p4096",
+            "terminal_prefill",
+            2,
+            2048,
+            4096,
+        ),
+        (
+            "coexec_packed_terminal_prefill-malformed",
+            "terminal_prefill",
+            2,
+            2048,
+            4096,
+        ),
+    ] {
+        let mut row = scheduler_graph(name, kind, batch, tokens, 0);
+        row.packed_token_capacity = packed;
+        let dir = directory(vec![row], Vec::new());
+        let c = contract(&[(name, TERMINAL_PREFILL)]);
+        assert!(
+            validate_execution_shape(&dir, &c, 8).is_err(),
+            "expected refusal for ({name}, {kind}, b={batch}, t={tokens}, p={packed})"
+        );
+    }
+}
+
+#[test]
+fn paired_cp_requires_both_signed_rows_for_the_same_variant() {
+    let name = "coexec_cp2_prefill2048";
+    let dir = directory(vec![scheduler_graph(name, "prefill", 1, 2048, 0)], vec![]);
+    let c = contract(&[(name, 4)]);
+    let wrong_twin = contract(&[("coexec_cp2_prefill2048-no-mtp", 4)]);
+    assert!(validate_execution_shape(&dir, &wrong_twin, 8).is_err());
+    assert!(validate_execution_shape(&directory(vec![], vec![]), &c, 8).is_err());
+}
+
+#[test]
 fn wide_cp_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
     for (name, tokens) in [
         ("cp4_prefill4096", 4096),
@@ -755,6 +990,8 @@ fn wide_cp_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
         ("cp2_prefill4096", 4096),
         ("cp2_prefill8192", 8192),
         ("cp2_prefill8192-no-mtp", 8192),
+        ("coexec_cp2_prefill2048", 2048),
+        ("coexec_cp2_prefill1024-no-mtp", 1024),
     ] {
         assert!(is_served_graph_name(name), "{name} must be served");
         let dir = directory(
@@ -767,9 +1004,14 @@ fn wide_cp_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
         assert!(unserved_graphs(&dir, &c).is_empty());
     }
 
-    // Wide-only: `narrow-cp4_prefill*` and `narrow-cp2_prefill*` remain unserved.
-    for narrow in ["narrow-cp4_prefill16384", "narrow-cp2_prefill8192"] {
+    for narrow in [
+        "narrow-cp4_prefill16384",
+        "narrow-cp2_prefill8192",
+        "narrow-coexec_cp2_prefill8192",
+        "narrow-coexec_cp2_prefill8192-no-mtp",
+    ] {
         assert!(!is_served_graph_name(narrow));
+        assert_eq!(crate::strip_narrow_graph_prefix(narrow), None);
         let dir_narrow = directory(
             vec![scheduler_graph(narrow, "prefill", 1, 8192, 0)],
             Vec::new(),
@@ -790,6 +1032,15 @@ fn wide_cp_prefill_graphs_validate_strictly_and_narrow_twins_stay_unserved() {
         ("cp4_prefill8192", "prefill", 2, 8192, 0, 4),
         ("cp4_prefill8192", "prefill", 1, 4096, 0, 4),
         ("cp2_prefill8192", "prefill", 1, 8192, 8192, 4),
+        ("coexec_cp2_prefill", "prefill", 1, 2048, 0, 4),
+        ("coexec_cp2_prefill02048", "prefill", 1, 2048, 0, 4),
+        ("coexec_cp2_prefill2046", "prefill", 1, 2046, 0, 4),
+        ("coexec_cp2_prefill2048-pipe", "prefill", 1, 2048, 0, 4),
+        ("coexec_cp2_prefill2048", "terminal_prefill", 1, 2048, 0, 14),
+        ("coexec_cp2_prefill2048", "prefill", 1, 2048, 0, 14),
+        ("coexec_cp2_prefill2048", "prefill", 2, 2048, 0, 4),
+        ("coexec_cp2_prefill2048", "prefill", 1, 1024, 0, 4),
+        ("coexec_cp2_prefill2048", "prefill", 1, 2048, 2048, 4),
     ] {
         let mut row = scheduler_graph(name, kind, batch, tokens, 0);
         row.packed_token_capacity = packed;

@@ -57,7 +57,7 @@ pub(super) fn a_two_rank_world_serves_the_fronts_reads_between_waves() {
             world.abort_reason()
         );
         // The reads the front writes to the rank ports between cohorts.
-        for path in ["/v1/models", "/", "/metrics", "/v1/ember/digest"] {
+        for path in ["/v1/models", "/metrics", "/v1/ember/digest"] {
             let response = drive_on(&world, &ports, "GET", path, "");
             let text = String::from_utf8_lossy(&response).to_string();
             assert!(
@@ -74,6 +74,18 @@ pub(super) fn a_two_rank_world_serves_the_fronts_reads_between_waves() {
                 world.abort_reason()
             );
         }
+        // Removed webui root `/` is answered 404 at the front door with zero rank traffic.
+        let root_resp = drive_on(&world, &ports, "GET", "/", "");
+        let root_text = String::from_utf8_lossy(&root_resp);
+        assert!(
+            root_text.starts_with("HTTP/1.1 404 Not Found"),
+            "/ after wave {wave}: {root_text}"
+        );
+        assert!(
+            world.abort_reason().is_none(),
+            "/ after wave {wave}: {:?}",
+            world.abort_reason()
+        );
     }
     for (rank, counts) in [counts0, counts1].iter().enumerate() {
         assert_eq!(

@@ -378,7 +378,8 @@ fn prepare_batch_lane_local(
     stamp: RequestStamp,
     session: Option<String>,
     keep_payload: bool,
-) -> Option<BatchLane> {
+) -> Option<(BatchLane, u64)> {
+    let mut delta_tokens_saved = 0u64;
     let (input, req, reply): (ChatInput, std::sync::Arc<serde_json::Value>, LaneReply) = match shape
     {
         BatchShape::Chat => {
@@ -414,20 +415,42 @@ fn prepare_batch_lane_local(
                     return None;
                 }
                 super::raw_body_cache::RawAdmitShared::Fallback => {
-                    let req = parse_decoded_batch_request(
+                    let mut req = parse_decoded_batch_request(
                         conn,
                         &mut serving.metrics,
                         headers,
                         &decoded,
                         protocol,
                     )?;
+                    let saved_cont = match serving.continuations.expand_chat_request_measured(
+                        &mut req,
+                        &files::scope(headers),
+                        headers,
+                        serving.continuation_now_ms(headers),
+                    ) {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            reply_generation_error(
+                                conn,
+                                &mut serving.metrics,
+                                protocol,
+                                error.status,
+                                &error.message,
+                                "invalid_request_error",
+                                error.code.unwrap_or("invalid_request"),
+                            );
+                            return None;
+                        }
+                    };
+                    let expanded_cont = saved_cont.is_some();
+                    delta_tokens_saved = saved_cont.unwrap_or(0);
                     let (input, hint) = match chat_input_with_raw(
                         serving,
                         &serving.tokenizer,
                         &req,
                         path,
                         None,
-                        !keep_payload,
+                        !keep_payload && !expanded_cont,
                     ) {
                         Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
                             (input, hint)
@@ -441,26 +464,32 @@ fn prepare_batch_lane_local(
                             return None;
                         }
                     };
-                    if let Err(refusal) =
-                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                            &req, &decoded,
-                        )
-                    {
-                        let error = anyhow::Error::new(
-                            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
-                        );
-                        crate::serve_log::log_request_rejected(format_args!("{error:#}"));
-                        reject_generation_input(conn, &mut serving.metrics, protocol, &error);
-                        return None;
+                    if !expanded_cont {
+                        if let Err(refusal) =
+                            ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                &req, &decoded,
+                            )
+                        {
+                            let error = anyhow::Error::new(
+                                crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                            );
+                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                            return None;
+                        }
                     }
-                    let shared_req = super::raw_body_cache::record_chat_raw_body_and_compact(
-                        &serving.raw_body_cache,
-                        &decoded,
-                        req,
-                        hint.as_ref(),
-                        &input,
-                        keep_payload,
-                    );
+                    let shared_req = if expanded_cont {
+                        compact_shared_req(req, keep_payload || input.grammar.is_some())
+                    } else {
+                        super::raw_body_cache::record_chat_raw_body_and_compact(
+                            &serving.raw_body_cache,
+                            &decoded,
+                            req,
+                            hint.as_ref(),
+                            &input,
+                            keep_payload,
+                        )
+                    };
                     (input, shared_req, LaneReply::Chat)
                 }
             }
@@ -675,15 +704,30 @@ fn prepare_batch_lane_local(
     let mut input = input;
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
-    Some(BatchLane {
-        req,
-        input,
-        session,
-        reply,
-        stamp,
-        precomputed_local_chain: None,
-        precomputed_dm_chain: None,
-    })
+    if let Err(msg) = apply_header_prefix_requirement(&mut input, headers) {
+        reply_generation_error(
+            conn,
+            &mut serving.metrics,
+            protocol,
+            400,
+            &msg,
+            "invalid_request_error",
+            "invalid_request",
+        );
+        return None;
+    }
+    Some((
+        BatchLane {
+            req,
+            input,
+            session,
+            reply,
+            stamp,
+            precomputed_local_chain: None,
+            precomputed_dm_chain: None,
+        },
+        delta_tokens_saved,
+    ))
 }
 
 /// Project a prepared batch request body for multi-rank sharing after prompt
@@ -761,6 +805,63 @@ pub(crate) fn lpt_worksteal_order(
     order
 }
 
+/// A raw-cache miss must render the same complete chat on a TP shard and
+/// on a DP-EP worker. The wire bytes of a delta never describe the expanded
+/// prompt, so they cannot supply schema spans or seed the raw prefix cache.
+pub(super) fn pre_prepare_chat_fallback(
+    context: &impl super::dp_ep_prep::ChatInputContext,
+    tokenizer: &ember_core::Tokenizer,
+    path: &str,
+    headers: &str,
+    decoded: &[u8],
+    keep_payload: bool,
+    delta_tokens_saved: &mut u64,
+    expand: impl FnOnce(&mut serde_json::Value) -> Result<Option<u64>, crate::protocols::ProtocolError>,
+) -> Option<(
+    std::sync::Arc<serde_json::Value>,
+    ChatInput,
+    crate::rank_group::SharedLaneReply,
+)> {
+    let mut req = parse_batch_json(decoded).ok()?;
+    if requests_stream_resume(headers, &req) {
+        return None;
+    }
+    // Keep clock and scope resolution off ordinary chat requests.
+    let saved_cont = if req.get(continuations::CONTINUATION_ID_FIELD).is_some() {
+        expand(&mut req).ok()?
+    } else {
+        None
+    };
+    let expanded = saved_cont.is_some();
+    *delta_tokens_saved = saved_cont.unwrap_or(0);
+    let super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint) = chat_input_with_raw(
+        context,
+        tokenizer,
+        &req,
+        path,
+        None,
+        !keep_payload && !expanded,
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    let shared_req = if expanded {
+        compact_shared_req(req, keep_payload || input.grammar.is_some())
+    } else {
+        ember_core::grammar_schema::validate_raw_request_schema_bounds(&req, decoded).ok()?;
+        super::raw_body_cache::record_chat_raw_body_and_compact(
+            context.raw_body_cache(),
+            decoded,
+            req,
+            hint.as_ref(),
+            &input,
+            keep_payload,
+        )
+    };
+    Some((shared_req, input, crate::rank_group::SharedLaneReply::Chat))
+}
+
 /// Side-effect-free parallel shard pre-preparation for a multi-rank cohort.
 ///
 /// Called by each TP rank in [`lpt_worksteal_order`] before the deterministic
@@ -815,6 +916,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
         return;
     };
     let keep_payload = serving.keep_batch_payload();
+    let mut delta_tokens_saved = 0u64;
     let prepared: Option<(
         std::sync::Arc<serde_json::Value>,
         ChatInput,
@@ -837,42 +939,23 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
             }
             super::raw_body_cache::RawAdmitShared::StreamResume
             | super::raw_body_cache::RawAdmitShared::Rejected(_) => return,
-            super::raw_body_cache::RawAdmitShared::Fallback => {
-                let Ok(req) = parse_batch_json(&decoded) else {
-                    return;
-                };
-                if requests_stream_resume(headers, &req) {
-                    return;
-                }
-                match chat_input_with_raw(
-                    serving,
-                    &serving.tokenizer,
-                    &req,
-                    path,
-                    None,
-                    !keep_payload,
-                ) {
-                    Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
-                        if ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                            &req, &decoded,
-                        )
-                        .is_err()
-                        {
-                            return;
-                        }
-                        let shared_req = super::raw_body_cache::record_chat_raw_body_and_compact(
-                            &serving.raw_body_cache,
-                            &decoded,
-                            req,
-                            hint.as_ref(),
-                            &input,
-                            keep_payload,
-                        );
-                        Some((shared_req, input, crate::rank_group::SharedLaneReply::Chat))
-                    }
-                    _ => None,
-                }
-            }
+            super::raw_body_cache::RawAdmitShared::Fallback => pre_prepare_chat_fallback(
+                serving,
+                &serving.tokenizer,
+                path,
+                headers,
+                &decoded,
+                keep_payload,
+                &mut delta_tokens_saved,
+                |req| {
+                    serving.continuations.expand_chat_request_measured(
+                        req,
+                        &files::scope(headers),
+                        headers,
+                        serving.continuation_now_ms(headers),
+                    )
+                },
+            ),
         },
         BatchShape::Messages => {
             let deepseek_surface = path.starts_with("/anthropic/");
@@ -1022,6 +1105,9 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
     };
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
+    if apply_header_prefix_requirement(&mut input, headers).is_err() {
+        return;
+    }
     guard.publish(
         std::sync::Arc::new(crate::rank_group::SharedBatchPrep {
             req: shared_req,
@@ -1029,6 +1115,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
             reply,
             local_chain: None,
             dm_chain: None,
+            delta_tokens_saved,
         }),
         world.degree(),
     );
@@ -1044,11 +1131,13 @@ pub(in crate::serve) enum PrepareBatchLaneOutcome {
 }
 
 fn batch_lane_from_shared(
+    continuations: &super::continuations::ContinuationStore,
     shared: std::sync::Arc<crate::rank_group::SharedBatchPrep>,
     session: Option<String>,
     stamp: RequestStamp,
 ) -> BatchLane {
     let local = shared.into_local();
+    continuations.record_delta_tokens_saved(local.delta_tokens_saved);
     let reply = match local.reply {
         crate::rank_group::SharedLaneReply::Chat => LaneReply::Chat,
         crate::rank_group::SharedLaneReply::Messages(plan) => {
@@ -1124,7 +1213,10 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
                     ) {
                         crate::rank_group::TryConsumePrepared::Ready(shared) => {
                             return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
-                                shared, session, stamp,
+                                &serving.continuations,
+                                shared,
+                                session,
+                                stamp,
                             ));
                         }
                         crate::rank_group::TryConsumePrepared::InFlight => {
@@ -1137,7 +1229,10 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
                     .consume_prepared((stamp_key, path.to_string()), serving.dp_ep_pre_prep_active)
                 {
                     return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
-                        shared, session, stamp,
+                        &serving.continuations,
+                        shared,
+                        session,
+                        stamp,
                     ));
                 }
                 let keep_payload = serving.keep_batch_payload();
@@ -1153,19 +1248,25 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
                     session,
                     keep_payload,
                 ) {
-                    Some(lane) => PrepareBatchLaneOutcome::Ready(lane),
+                    Some((lane, saved)) => {
+                        serving.continuations.record_delta_tokens_saved(saved);
+                        PrepareBatchLaneOutcome::Ready(lane)
+                    }
                     None => PrepareBatchLaneOutcome::Refused,
                 };
             } else {
                 match world.batch_prep().acquire((stamp_key, path.to_string())) {
                     crate::rank_group::BatchPrepTicket::Hit(shared) => {
                         return PrepareBatchLaneOutcome::Ready(batch_lane_from_shared(
-                            shared, session, stamp,
+                            &serving.continuations,
+                            shared,
+                            session,
+                            stamp,
                         ));
                     }
                     crate::rank_group::BatchPrepTicket::Leader(guard) => {
                         let keep_payload = serving.keep_batch_payload();
-                        let Some(lane) = prepare_batch_lane_local(
+                        let Some((lane, saved)) = prepare_batch_lane_local(
                             serving,
                             conn,
                             headers,
@@ -1179,6 +1280,7 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
                         ) else {
                             return PrepareBatchLaneOutcome::Refused;
                         };
+                        serving.continuations.record_delta_tokens_saved(saved);
                         let input = crate::rank_group::SharedBatchPrep::clone_input(&lane.input);
                         let reply = match &lane.reply {
                             LaneReply::Chat => crate::rank_group::SharedLaneReply::Chat,
@@ -1196,6 +1298,7 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
                                 reply,
                                 local_chain: None,
                                 dm_chain: None,
+                                delta_tokens_saved: saved,
                             }),
                             world.degree().saturating_sub(1),
                         );
@@ -1210,7 +1313,10 @@ pub(in crate::serve) fn prepare_batch_lane_with_defer(
     match prepare_batch_lane_local(
         serving, conn, headers, body, path, shape, protocol, stamp, session, true,
     ) {
-        Some(lane) => PrepareBatchLaneOutcome::Ready(lane),
+        Some((lane, saved)) => {
+            serving.continuations.record_delta_tokens_saved(saved);
+            PrepareBatchLaneOutcome::Ready(lane)
+        }
         None => PrepareBatchLaneOutcome::Refused,
     }
 }
@@ -2028,17 +2134,7 @@ impl Serving {
         let scripted_decode = false;
         let packable_candidates = lives
             .iter()
-            .filter(|lane| {
-                lane.grammar.is_none()
-                    && lane.logprobs.is_none()
-                    && !lane
-                        .native
-                        .as_ref()
-                        .and_then(|native| native.mask.as_deref())
-                        .is_some_and(
-                            crate::serve::mtp::packed_mask::MaskLane::needs_prefill_overlay,
-                        )
-            })
+            .filter(|lane| lane.grammar.is_none() && lane.logprobs.is_none())
             .count();
         if !scripted_decode
             && !self.deterministic
@@ -2067,6 +2163,7 @@ impl Serving {
         if self.is_dp_ep_world() {
             return self.handle_dp_ep_wave(jobs, work, queue);
         }
+        let _host_pin_pause = self.enter_host_pin_serve_pause_if_pending();
         let batch_start = std::time::Instant::now();
         let prefill_before = self.prefill_launches;
         // Deterministic mode: a wave's slot assignment must not depend on which
@@ -2588,6 +2685,8 @@ impl Serving {
         // Rows continuous admission parked for want of a page window, retried at
         // each decode boundary after a lane releases pages.
         let mut page_wait: std::collections::VecDeque<WaveRow> = std::collections::VecDeque::new();
+        // Only the head can wait: the first Wait always breaks admission.
+        let mut waiting_read = None;
         // Continuous admission: lanes whose prefill ladder has not finished.
         // While a lane decodes, the boundary prefills every joining lane in
         // sequence up to the measured stall budget; once no lane decodes the
@@ -2692,7 +2791,19 @@ impl Serving {
             let initial_waves = ctx
                 .map(|ctx| ctx.admission.initial_waves())
                 .unwrap_or_default();
-            pull_held_jobs(&mut held, queue, work, &initial_waves);
+            let mut controls = Vec::new();
+            pull_held_jobs(
+                &mut held,
+                queue,
+                work,
+                &initial_waves,
+                ctx.map(|_| &mut controls),
+            );
+            // Dispatch only after the nonblocking channel drain. Replying inside
+            // the pull loop could let serial CRUD arrivals extend it indefinitely.
+            for job in controls {
+                self.dispatch_control_job(job);
+            }
             // A proposal the world never names is returned to the held queue
             // after a bounded age; its slot/page lease must not pin a lane the
             // board keeps refusing.
@@ -2825,7 +2936,9 @@ impl Serving {
                     // A parked row is retried before a newer queue job: it has been
                     // waiting for pages longer and its arrival order precedes them.
                     let mut queued_at: Option<std::time::Instant> = None;
+                    let continuation;
                     let row = if let Some(row) = page_wait.pop_front() {
+                        continuation = waiting_read.take();
                         row
                     } else if let Some(job) = held.pop_front() {
                         // Consuming the job hands its pending slot back now.
@@ -2839,7 +2952,7 @@ impl Serving {
                             wave_checked: _,
                             permit,
                         } = job;
-                        drop(permit);
+                        continuation = permit.and_then(PendingPermit::into_read);
                         let Some((method, path, body, headers)) = request else {
                             // The reader already answered the malformed request;
                             // this dispatch slot only accounts for it once.
@@ -2974,8 +3087,12 @@ impl Serving {
                             }
                             self.settle_mid_wave_lane(lane, &mut lives, &mut first_error);
                         }
-                        Ok(Some(BatchAdmission::Deferred(job))) => deferred.push(job),
+                        Ok(Some(BatchAdmission::Deferred(job))) => {
+                            deferred.reads.extend(continuation);
+                            deferred.push(job);
+                        }
                         Ok(Some(BatchAdmission::Wait(row))) => {
+                            waiting_read = continuation;
                             // No contiguous window beside the live lanes. Keep it at
                             // the front of the retry queue and let the current wave
                             // decode; a finishing lane returns its pages.
@@ -3592,6 +3709,62 @@ mod tests {
             prepare_batch_lane(&mut leader, &mut conn_bad, bad_headers, body, path).is_none(),
             "unauthorized request must still be rejected by check_batch_access"
         );
+    }
+
+    #[test]
+    fn tp_shard_expands_continuation_before_publishing_to_all_ranks() {
+        use crate::serve::tests::{pair, replay_serving, run_handle_request_raw};
+        use serde_json::json;
+        let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).unwrap();
+        let path = "/v1/chat/completions";
+        let mut shard = replay_serving(false, &[1], true);
+        shard.cache_now_override = Some(100);
+        let system = json!({"role":"system","content":"shared institutional repo map"});
+        let user = json!({"role":"user","content":"inspect cache eviction"});
+        let created = run_handle_request_raw(
+            &mut shard,
+            "POST",
+            "/v1/continuations",
+            serde_json::to_vec(&json!({
+                "name":"repo", "messages":[system], "cache_salt":"team-a", "ttl_secs":1
+            }))
+            .unwrap(),
+            "",
+        );
+        assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+        let full = json!({"messages":[system,user], "cache_salt":"team-a", "max_tokens":1});
+        let expected = chat_input(&shard, &shard.tokenizer, &full, path).unwrap();
+        shard.world = true;
+        shard.rank = 1;
+        shard.test_world = Some(std::sync::Arc::clone(&world));
+        let delta = serde_json::to_vec(&json!({
+            "continuation_id":"repo", "messages":[user], "max_tokens":1
+        }))
+        .unwrap();
+        // The preparing rank is already past expiry, but the request was
+        // stamped on the last live millisecond by the world front.
+        shard.cache_now_override = Some(1200);
+        let headers = "X-Ember-Request-Stamp: 1.c001\r\nX-Ember-Continuation-Clock-Ms: 1099\r\n";
+        pre_prepare_batch_lane_for_cache(&shard, "POST", path, &delta, headers);
+        for rank in 0..4 {
+            let mut s = replay_serving(false, &[1], true);
+            s.world = true;
+            s.rank = rank;
+            s.test_world = Some(std::sync::Arc::clone(&world));
+            let (mut conn, _client) = pair();
+            let lane = prepare_batch_lane(&mut s, &mut conn, headers, &delta, path).unwrap();
+            assert_eq!(lane.input.ids, expected.ids);
+            assert_eq!(lane.input.cache_salt, expected.cache_salt);
+            assert!(lane.req.get("continuation_id").is_none());
+        }
+
+        // An expired anchor must leave admission to the normal typed refusal,
+        // even when the user delta is independently renderable.
+        shard.cache_now_override = Some(100);
+        let expired = "X-Ember-Request-Stamp: 1.c002\r\nX-Ember-Continuation-Clock-Ms: 1100\r\n";
+        pre_prepare_batch_lane_for_cache(&shard, "POST", path, &delta, expired);
+        let (mut conn, _client) = pair();
+        assert!(prepare_batch_lane(&mut shard, &mut conn, expired, &delta, path).is_none());
     }
 
     #[test]

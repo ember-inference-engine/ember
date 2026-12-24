@@ -178,6 +178,7 @@ fn park_virtual_overflow_checkpoint(
         &mut serving.cached,
         page_tokens,
         boot.capacity_pages,
+        Some(&serving.continuations),
         now_ms,
         key,
         virtual_slot,
@@ -916,7 +917,7 @@ fn demoted_hot_checkpoint_stays_hydratable_cross_rank_after_demotion() {
     r0.sync_wide_parked_checkpoints_if_dirty();
 
     // Rank 1 must hydrate the demoted virtual checkpoint bit-exactly!
-    let mut prompt = demoted_tokens.clone();
+    let mut prompt = demoted_tokens.to_vec();
     prompt.extend((0..128u32).map(|i| 850_000 + i));
     assert!(
         r1.try_hydrate_wide_peer_prefix_for_input(&make_text_input(prompt, None), &[]),
@@ -1172,5 +1173,88 @@ fn wide_peer_hydration_reuses_cached_resident_lookup_on_speculative_only_mtp_boo
         r1.metrics.session_index_builds,
         builds_before + 1,
         "speculative-only MTP admission must reuse CachedResidentLookup with zero duplicate resident_prefix_lookup"
+    );
+}
+
+#[test]
+fn virtual_wide_hydration_drains_pending_async_reply_holding_shared_scratch() {
+    let (world, table, backend) = make_mock_world(4);
+    let mut r1 = make_wide_serving(1, &world, true);
+    r1.mtp_catalog = Some(crate::serve::sim4::SimWideSpec::rehearsal().catalogue);
+    let (_ovf_base, transfer) = attach_backed_overflow(
+        &mut r1,
+        &table,
+        &backend,
+        4,
+        2,
+        true,
+        DEV_OVF_BASE_RANK1,
+        HOST_OVF_BASE_RANK1,
+    );
+    assert!(r1.overflow_virtual_destinations_enabled());
+    let transfer_row = transfer.expect("carved transfer row");
+
+    // Take `shared_scratch` and park it inside an in-flight `PendingAsyncReplyBurst`
+    // so `tier.scratch_available()` is temporarily false.
+    let held_scratch = r1
+        .overflow
+        .as_mut()
+        .expect("overflow")
+        .take_scratch()
+        .expect("scratch row");
+    assert!(!r1.overflow.as_ref().unwrap().scratch_available());
+
+    let ctrl = crate::serve::reply_continue::AsyncReplyTestControl::new_deferred();
+    r1.wave_ahead
+        .reply_burst_mut()
+        .set_async_reply_test(Arc::clone(&ctrl));
+    let (conn, _client) = crate::serve::tests::pair();
+    let finished = crate::serve::tests::test_live(conn);
+    let ev = ctrl.record_event();
+    r1.wave_ahead.reply_burst_mut().mark_unsynced();
+    let pending = crate::serve::reply_continue::PendingAsyncReplyBurst::for_test_lane(finished, ev);
+    r1.wave_ahead
+        .reply_burst_mut()
+        .install_pending_async(Box::new(pending));
+
+    // When the pending async reply burst does NOT hold `shared_scratch`,
+    // virtual destination reservation must not pay an extra blocking drain.
+    assert!(
+        r1.try_reserve_virtual_wide_hydration_dst(SNAP_ROWS, &[], None)
+            .is_none(),
+        "scratch held elsewhere must fail closed without draining unrelated async reply"
+    );
+    assert!(
+        r1.has_pending_async_reply_snapshots(),
+        "unrelated async reply burst without shared_scratch must remain in flight"
+    );
+
+    // Attach `held_scratch` to the pending async reply burst: now virtual
+    // destination reservation must drain it, reclaim `shared_scratch`, and
+    // return `Some(VirtualViaTransfer)` instead of declining cold with `None`.
+    let mut pending = r1
+        .wave_ahead
+        .reply_burst_mut()
+        .take_pending_async()
+        .expect("pending async burst");
+    pending.set_shared_scratch_for_test(held_scratch);
+    r1.wave_ahead
+        .reply_burst_mut()
+        .install_pending_async(pending);
+
+    let reserved = r1.try_reserve_virtual_wide_hydration_dst(SNAP_ROWS, &[], None);
+    assert!(
+        !r1.has_pending_async_reply_snapshots(),
+        "virtual hydration must drain pending async reply holding shared_scratch"
+    );
+    assert!(
+        matches!(
+            reserved,
+            Some(WideHydrationDstTarget::VirtualViaTransfer {
+                transfer_row: tr,
+                ..
+            }) if tr == transfer_row
+        ),
+        "expected VirtualViaTransfer using transfer_row={transfer_row}, got {reserved:?}"
     );
 }

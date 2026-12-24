@@ -280,33 +280,7 @@ fn seed_priority(name: &str, kind: u64, spec_start: bool) -> SeedPriority {
     }
 }
 
-/// The smallest non-narrow twin of one kind: the plain name when the package
-/// declares one, otherwise the smallest `-no-mtp` twin. This mirrors
-/// `contract_stage::smallest_twin`'s choice for the rung a request ladder
-/// names, so the tier-one set cannot drift from the first request's ladder.
-pub(in crate::serve) fn smallest_twin_name(
-    graphs: &[ember_core::GraphContract],
-    kind: u64,
-) -> Option<String> {
-    let pick = |plain: bool| {
-        graphs
-            .iter()
-            .filter(|graph| {
-                graph.kind == kind
-                    && !ember_core::is_narrow_graph_name(&graph.name)
-                    && graph.name.ends_with("-no-mtp") != plain
-            })
-            .min_by_key(|graph| name_width(&graph.name).unwrap_or(u32::MAX))
-            .map(|graph| graph.name.clone())
-    };
-    pick(true).or_else(|| pick(false))
-}
-
-/// The INIT rungs a first turn can name: `default_ladder`'s `init1` (or the
-/// first declared INIT when a package has no `init1`), `default_ladder_split`'s
-/// first declared INIT, and the publisher ladder's smallest twin. Other init
-/// widths are batch twins no first-turn ladder names; they seed after
-/// `/health`.
+/// Default, split and publisher ladders can name different INIT graphs.
 fn first_turn_inits(graphs: &[ember_core::GraphContract]) -> std::collections::BTreeSet<String> {
     use crate::contract_stage::kind;
     let mut names = std::collections::BTreeSet::new();
@@ -322,7 +296,7 @@ fn first_turn_inits(graphs: &[ember_core::GraphContract]) -> std::collections::B
     {
         names.insert(first.name.clone());
     }
-    if let Some(smallest) = smallest_twin_name(graphs, kind::INIT) {
+    if let Some(smallest) = crate::contract_stage::smallest_twin(graphs, kind::INIT) {
         names.insert(smallest);
     }
     names

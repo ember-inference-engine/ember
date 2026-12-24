@@ -380,9 +380,10 @@ pub(super) struct TransferRowBatchCache {
     pub(super) expected_reserved_len: usize,
 }
 
-/// Lazy O(1) lookup index over live, non-poisoned, non-virtual physical slots
-/// in `Serving::cached`, built once per `sync_parked_checkpoints_to_dual_mode`
-/// only when at least one non-virtual Narrow published head is queried.
+/// Lazy fallback lookup index over live, non-poisoned, non-virtual physical
+/// slots in `Serving::cached`, built only when the synced
+/// `ResidentChainIndex` cannot serve an exact O(1) slot lookup during Narrow
+/// published-head pruning (unsynced index or duplicate slots).
 pub(super) struct LivePhysicalSlotIndex {
     slot_lo: i64,
     dense_span: usize,
@@ -992,48 +993,71 @@ impl Serving {
     /// Count idle cached KV pages strictly in GDDR7 VRAM (`pid < vram_limit`)
     /// that can be reclaimed for BAR1 P2P mirrors without preempting any live
     /// request or active chain descendant.
-    pub(super) fn idle_cached_vram_reclaimable_pages(&self, vram_limit: u32) -> usize {
+    fn idle_cached_vram_reclaimable_pages(
+        &self,
+        vram_limit: u32,
+        ctx: &EvictionContext<'_>,
+    ) -> usize {
         if self.cached.is_empty() {
             return 0;
         }
         let vram_limit_u64 = u64::from(vram_limit);
         let entry_vram_pages = |entry: &CachedPrefix| -> usize {
-            entry.lease.as_ref().map_or(0, |lease| {
-                lease
-                    .pages()
-                    .iter()
-                    .filter(|&&p| p < vram_limit_u64)
-                    .count()
-            })
+            entry
+                .lease
+                .as_ref()
+                .map_or(0, |lease| lease.pages_below(vram_limit_u64))
         };
-        let mut parent_by_slot: FastU64Map<i64> = fast_u64_map(self.cached.len());
-        let mut active_slots: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-        for entry in &self.cached {
-            if let Some(p) = entry.parent_slot() {
-                parent_by_slot.insert(entry.slot as u64, p);
-            }
-            if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
-                active_slots.insert(entry.slot);
-            }
-        }
-        if active_slots.is_empty() {
-            return self.cached.iter().map(entry_vram_pages).sum();
-        }
-        let mut live_slots = active_slots.clone();
-        for slot in active_slots {
-            let mut cur = slot;
-            while let Some(&parent) = parent_by_slot.get(&(cur as u64)) {
-                if !live_slots.insert(parent) {
-                    break;
-                }
-                cur = parent;
-            }
-        }
+        let blocked = crate::serve::cache::reclaim_slot_presence(&self.cached, ctx, true, None);
         self.cached
             .iter()
-            .filter(|entry| !live_slots.contains(&entry.slot))
+            .filter(|entry| {
+                !blocked
+                    .as_ref()
+                    .is_some_and(|slots| slots.contains(entry.slot))
+            })
             .map(entry_vram_pages)
             .sum()
+    }
+
+    /// Reclaim GDDR7 VRAM pages until `vram_free >= want_vram_free` on a
+    /// Two-Tier VMM pool: first demote idle VRAM prefixes into L2
+    /// `Host-NUMA VMM` (keeping checkpoints warm in `self.cached` with zero
+    /// `HostTier` park / host-RAM growth when L2 has headroom), then fall back
+    /// to [`Self::evict_idle_vram_prefixes_until`] only for any remaining
+    /// shortfall that VMM demotion could not satisfy (e.g. active
+    /// `phase1_source_hold`, non-demotable entries, or fixtures without a VMM
+    /// runtime). Returns total cached prefixes evicted across both L2
+    /// Host-VMM eviction (when Host-VMM is saturated) and the fallback pass.
+    pub(in crate::serve) fn reclaim_idle_vram_prefixes_until(
+        &mut self,
+        want_vram_free: usize,
+    ) -> usize {
+        let mut evicted = 0usize;
+        if let Some(ts) = self
+            .kv_pool
+            .as_ref()
+            .filter(|pool| pool.has_host_vmm_tier())
+            .map(ember_core::PagePool::tier_stats)
+        {
+            if ts.vram_free < want_vram_free && (ts.host_vmm_free > 0 || ts.host_vmm_in_use > 0) {
+                let evictions_before = self.prefix_hook.metrics().evictions;
+                self.reclaim_vram_to_host_vmm(want_vram_free);
+                evicted = self
+                    .prefix_hook
+                    .metrics()
+                    .evictions
+                    .saturating_sub(evictions_before) as usize;
+            }
+            if self
+                .kv_pool
+                .as_ref()
+                .is_some_and(|pool| pool.tier_stats().vram_free >= want_vram_free)
+            {
+                return evicted;
+            }
+        }
+        evicted.saturating_add(self.evict_idle_vram_prefixes_until(want_vram_free))
     }
 
     /// Evict idle cached prefixes holding GDDR7 VRAM pages until the two-tier
@@ -1058,6 +1082,7 @@ impl Serving {
         let mut slots: FastSlotMap<Slot> = fast_slot_map(0);
         let mut evicted = 0usize;
         let now_ms = self.cache_now_ms();
+        let pins = self.continuations.snapshot_pinned_anchors(now_ms);
         while let Some((vram_free, vram_limit)) = self.kv_pool.as_ref().map(|pool| {
             let ts = pool.tier_stats();
             (ts.vram_free, ts.vram_capacity as u64)
@@ -1069,7 +1094,8 @@ impl Serving {
             let evict_ctx = EvictionContext::new(
                 &preparked_buf[..preparked_len],
                 Some(&self.host_tier.prefix_hits),
-            );
+            )
+            .with_pinned_anchors(pins.as_deref());
             // A leaf release only changes child counts. Keep the graph for
             // the burst, but re-price survivors with the current host context.
             if slots.is_empty() {
@@ -1081,27 +1107,23 @@ impl Serving {
                     node.vram |= entry
                         .lease
                         .as_ref()
-                        .is_some_and(|lease| lease.pages().iter().any(|&p| p < vram_limit));
+                        .is_some_and(|lease| lease.pages_below(vram_limit) != 0);
                     any_vram |= node.vram;
+                    if node.entries == 1 {
+                        node.parent = entry.parent_slot();
+                    }
                     if let Some(parent) = entry.parent_slot() {
-                        node.parent = Some(parent);
                         slots.entry(parent).or_default().children += 1;
                     }
                 }
                 if !any_vram {
                     break;
                 }
-                for entry in &self.cached {
-                    if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
-                        let mut cur = Some(entry.slot);
-                        while let Some(slot) = cur {
-                            let node = slots.get_mut(&slot).expect("indexed parent");
-                            if node.blocked {
-                                break;
-                            }
-                            node.blocked = true;
-                            cur = node.parent;
-                        }
+                if let Some(blocked) =
+                    crate::serve::cache::reclaim_slot_presence(&self.cached, &evict_ctx, true, None)
+                {
+                    for (&slot, node) in &mut slots {
+                        node.blocked = blocked.contains(slot);
                     }
                 }
             }
@@ -1232,7 +1254,7 @@ impl Serving {
                 .evict_unpinned_vram(1, ts.vram_capacity as u64);
         }
         if pool.tier_stats().vram_free == 0 {
-            let _ = self.evict_idle_vram_prefixes_until(1);
+            let _ = self.reclaim_idle_vram_prefixes_until(1);
         }
         let lease = pool
             .lease_in_tier(ember_core::PageTier::Vram, 1)
@@ -1292,7 +1314,7 @@ impl Serving {
         }
         if free_now(&pool) < count {
             if is_vmm {
-                let _ = self.evict_idle_vram_prefixes_until(count);
+                let _ = self.reclaim_idle_vram_prefixes_until(count);
             } else {
                 let _ = self.evict_idle_prefixes_until(count);
             }
@@ -1446,18 +1468,68 @@ impl Serving {
             expected_reserved_len: self.reserved_snapshots.len(),
         }
     }
+
+    /// O(1) steady-state residency test for a Narrow published-head slot,
+    /// preserving the exact [`LivePhysicalSlotIndex`] predicate. The synced
+    /// `ResidentChainIndex` answers the exact slot lookup directly; only an
+    /// unsynced index or duplicate slots build/query the lazy scan index once
+    /// per sync.
+    pub(super) fn narrow_published_head_resident(
+        &self,
+        slot: i64,
+        fallback: &mut Option<LivePhysicalSlotIndex>,
+    ) -> bool {
+        if self.overflow_virtual(slot) {
+            return false;
+        }
+        match self
+            .resident_chain_index
+            .try_find_slot_deque_index(&self.cached, slot)
+        {
+            Some(Some(idx)) => self.cached.get(idx).is_some_and(|entry| {
+                entry.slot == slot
+                    && !entry.poisoned
+                    && !entry.row_reuse_inflight
+                    && entry.lease.is_some()
+            }),
+            Some(None) => false,
+            None => fallback
+                .get_or_insert_with(|| {
+                    LivePhysicalSlotIndex::build(&self.cached, self.slot_lo, self.slot_hi, |s| {
+                        self.overflow_virtual(s)
+                    })
+                })
+                .contains(slot),
+        }
+    }
 }
 
 impl DualModeEpochState {
     pub(super) fn cached_idle_reclaimable_pages(&mut self, serving: &Serving) -> usize {
         let vram_limit = serving.vmm_vram_page_limit();
         let vmm_epoch = serving.vmm_page_swap_epoch();
-        let ring_key = (
-            serving.cached.ring_id(),
-            serving.cached.epoch(),
-            vmm_epoch,
-            vram_limit,
-        );
+        let pins = serving
+            .continuations
+            .snapshot_pinned_anchors(serving.cache_now_ms());
+        // Only the untiered, unpinned count ignores digests, physical page IDs
+        // and row reuse. For that count clock-only mutations need no rescan.
+        let generation = if pins.is_none() && vram_limit.is_none() {
+            serving.cached.reclaim_epoch()
+        } else {
+            serving.cached.epoch()
+        };
+        let ring_key = (serving.cached.ring_id(), generation, vmm_epoch, vram_limit);
+        // The store publishes a new immutable Arc on every rebuild. Retaining
+        // the old Arc prevents address reuse while testing snapshot identity.
+        let same_pins = match (&self.reclaimable_pins, &pins) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_pins {
+            self.reclaimable_valid = false;
+            self.reclaimable_pins = pins;
+        }
         if self.reclaimable_valid && self.reclaimable_ring_key == Some(ring_key) {
             return self.reclaimable_cached;
         }
@@ -1474,7 +1546,11 @@ impl DualModeEpochState {
                 .is_some_and(|(_, _, prev_epoch, prev_lim)| {
                     prev_epoch == vmm_epoch && prev_lim == vram_limit
                 });
+        // The compact signature omits chain digests, reader/reuse state and
+        // physical page IDs. Only pure, unpinned rings can use that shortcut.
         let unchanged = self.reclaimable_valid
+            && self.reclaimable_pins.is_none()
+            && vram_limit.is_none()
             && vmm_unchanged
             && self.reclaimable_sig.len() == len
             && serving.cached.iter().zip(self.reclaimable_sig.iter()).all(
@@ -1489,19 +1565,31 @@ impl DualModeEpochState {
             self.reclaimable_ring_key = Some(ring_key);
             return self.reclaimable_cached;
         }
+        let pins = self.reclaimable_pins.as_deref();
         let pages = match vram_limit {
-            Some(limit) => serving.idle_cached_vram_reclaimable_pages(limit),
-            None => serving.idle_cached_reclaimable_pages(),
+            Some(limit) => serving.idle_cached_vram_reclaimable_pages(
+                limit,
+                &EvictionContext::default().with_pinned_anchors(pins),
+            ),
+            None if pins.is_none() => {
+                crate::serve::cache::idle_cached_reclaimable_pages_fast(&serving.cached)
+            }
+            None => crate::serve::cache::idle_cached_reclaimable_pages_with_pinned_anchors(
+                &serving.cached,
+                pins,
+            ),
         };
         self.reclaimable_sig.clear();
-        self.reclaimable_sig.reserve(len);
-        for entry in &serving.cached {
-            self.reclaimable_sig.push((
-                entry.slot,
-                entry.in_use,
-                entry.parent_slot(),
-                entry.lease.as_ref().map_or(0, ember_core::PageLease::len),
-            ));
+        if pins.is_none() && vram_limit.is_none() {
+            self.reclaimable_sig.reserve(len);
+            for entry in &serving.cached {
+                self.reclaimable_sig.push((
+                    entry.slot,
+                    entry.in_use,
+                    entry.parent_slot(),
+                    entry.lease.as_ref().map_or(0, ember_core::PageLease::len),
+                ));
+            }
         }
         self.reclaimable_cached = pages;
         self.reclaimable_valid = true;
@@ -1762,7 +1850,7 @@ mod zero_refusal_tests {
         let count = pages.len();
         CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens: vec![(3000 + slot) as u32; count * 128],
+                tokens: vec![(3000 + slot) as u32; count * 128].into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,

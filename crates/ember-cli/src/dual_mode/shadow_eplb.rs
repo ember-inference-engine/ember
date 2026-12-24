@@ -31,6 +31,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Result};
 use ember_core::rank::plan::{RankTensorView, TensorStorage};
@@ -39,6 +40,12 @@ use ember_core::{
 };
 use ember_cuda::Cuda;
 use serde_json::Value;
+
+use super::shadow_csf::{
+    infer_csf_record_capacity_from_header, rebase_csf_page_bases_bytes, solve_mxfp4_csf_layouts,
+    validate_csf_page_bases_stride, validate_csf_storage_header, CsfPageBasesRebase, CsfProjection,
+    CsfStorageLayout, ShadowCsfPlaneSpan,
+};
 
 /// Resident MXFP4 payload size of one DeepSeek-V4.1 routed expert across
 /// `w13` + `w2` FP4 weights, `128x4` E8M0 block scales, and 4 FP32 global
@@ -64,8 +71,9 @@ pub(crate) enum EpShadowMode {
     /// per-wave routing observation (no duty-cycling) for full `/health` and `/metrics`
     /// deflection and oracle headroom telemetry.
     Probe,
-    /// Keep frozen export-time shadow tables active with zero observer nodes,
-    /// zero extra VRAM, and zero runtime P2P swaps (static baseline for A/B).
+    /// Keep frozen export-time shadow tables active with zero runtime P2P swaps
+    /// while arming the read-only parallel routing observer on non-deterministic
+    /// multi-rank DP-EP boots so deflection and oracle headroom remain visible.
     Static,
     /// Zero every per-layer `shadow_local_expert_id` device table to `-1` at boot so
     /// shadow deflection is disabled on the exact same package, graphs, and KV pool
@@ -200,7 +208,7 @@ pub(crate) fn compute_shadow_vram_bytes_per_rank(
     num_layers: usize,
     world_size: usize,
     local_experts: usize,
-    shadow_slots_per_rank: usize,
+    total_slots_per_rank: usize,
     bytes_per_expert_layer: u64,
 ) -> u64 {
     if bytes_per_expert_layer == 0 {
@@ -209,8 +217,8 @@ pub(crate) fn compute_shadow_vram_bytes_per_rank(
     let table_bytes = (world_size as u64)
         .saturating_mul(local_experts as u64)
         .saturating_mul(SHADOW_TABLE_ENTRY_BYTES as u64);
-    let slot_bytes = (shadow_slots_per_rank as u64).saturating_mul(bytes_per_expert_layer);
-    (num_layers as u64).saturating_mul(slot_bytes.saturating_add(table_bytes))
+    let slot_bytes = (total_slots_per_rank as u64).saturating_mul(bytes_per_expert_layer);
+    slot_bytes.saturating_add((num_layers as u64).saturating_mul(table_bytes))
 }
 
 /// Resolve `(owner_rank, native_local_slot)` for `global_expert_id` with exact
@@ -283,6 +291,59 @@ pub(crate) fn build_shadow_expert_table(
         table[ge_idx] = mapped;
     }
     Ok(table)
+}
+
+/// Validate `table` against `slots` with the exact acceptance rules of
+/// [`build_shadow_expert_table`] without allocating a second full table.
+/// Every `Some(ge)` slot must map `table[ge] == local_experts + slot_idx`, and
+/// no other entry may be non-`-1`, so the bytes are provably identical to the
+/// builder output (including duplicate/ownership/overflow rejection).
+fn validate_shadow_expert_table_matches_slots(
+    table: &[i32],
+    slots: &[Option<u32>],
+    rank: usize,
+    world_size: usize,
+    local_experts: usize,
+    expert_layout: EpExpertLayout,
+) -> Result<()> {
+    ensure!(
+        rank < world_size,
+        "rank {rank} out of range for world_size {world_size}"
+    );
+    let total_experts = world_size
+        .checked_mul(local_experts)
+        .ok_or_else(|| anyhow::anyhow!("world_size * local_experts overflow"))?;
+    ensure!(
+        table.len() == total_experts,
+        "shadow_local_expert_id len {} != total_experts {total_experts}",
+        table.len()
+    );
+    let mut populated = 0usize;
+    for (slot_idx, slot) in slots.iter().enumerate() {
+        let Some(ge) = *slot else {
+            continue;
+        };
+        // A duplicate would need two distinct mapped indices at table[ge].
+        let (owner, _) =
+            native_expert_owner_and_slot(ge, world_size, local_experts, expert_layout)?;
+        ensure!(
+            owner != rank,
+            "shadow slot {slot_idx} on rank {rank} cannot duplicate native expert {ge}"
+        );
+        let mapped = i32::try_from(local_experts + slot_idx)
+            .map_err(|_| anyhow::anyhow!("shadow local slot index exceeds i32::MAX"))?;
+        let ge_idx = ge as usize;
+        ensure!(
+            table.get(ge_idx).copied() == Some(mapped),
+            "shadow_local_expert_id disagrees with patch.slots at global expert {ge} on rank {rank}"
+        );
+        populated += 1;
+    }
+    ensure!(
+        table.iter().filter(|&&entry| entry != -1).count() == populated,
+        "shadow_local_expert_id disagrees with patch.slots on rank {rank}"
+    );
+    Ok(())
 }
 
 /// Inverse of [`build_shadow_expert_table`]: decode an `int32[total_experts]`
@@ -361,7 +422,10 @@ pub(crate) struct ShadowEplbConfig {
     pub(crate) num_layers: usize,
     pub(crate) world_size: usize,
     pub(crate) local_experts: usize,
+    /// Signed K ceiling; uniform slot count for legacy packages.
     pub(crate) shadow_slots_per_rank: usize,
+    /// Positive K_l in ascending model-layer order, indexed like the bindings.
+    layer_slots: Option<Box<[u8]>>,
     pub(crate) expert_layout: EpExpertLayout,
     /// Exponential moving average weight in `(0.0, 1.0]` applied to each newly
     /// observed routing window.
@@ -370,10 +434,10 @@ pub(crate) struct ShadowEplbConfig {
     /// hold over the evicted resident shadow slot (`0.15` = +15% hysteresis).
     pub(crate) min_relative_gain: f64,
     /// Minimum fraction of a rank's remote routed tokens a candidate must draw
-    /// to justify occupying an empty or resident shadow slot.
+    /// to justify replacing a resident shadow. Vacancies have no eviction cost.
     pub(crate) min_remote_share: f64,
     /// Minimum observed windows after a swap before the same `(layer, rank)`
-    /// bank may swap again.
+    /// bank may replace a resident shadow again.
     pub(crate) cooldown_windows: u64,
     /// Global cap on total expert P2P swaps emitted in one refresh wave.
     pub(crate) max_swaps_per_refresh: usize,
@@ -383,6 +447,10 @@ pub(crate) struct ShadowEplbConfig {
     pub(crate) min_bank_remote_tokens: u64,
     /// Bytes transferred per expert swap over PCIe P2P.
     pub(crate) expert_bytes: u64,
+    /// Exact per-active-layer bytes per expert (dense binding order), when
+    /// the boot discovered layer-specific geometries such as elastic CSF
+    /// record capacities `C_l`. `None` keeps the uniform `expert_bytes`.
+    layer_expert_bytes: Option<Box<[u64]>>,
     /// Estimated unidirectional PCIe P2P bandwidth in bytes/sec.
     pub(crate) pcie_p2p_bandwidth_bps: u64,
 }
@@ -397,6 +465,7 @@ impl ShadowEplbConfig {
             world_size: 4,
             local_experts: 96,
             shadow_slots_per_rank,
+            layer_slots: None,
             expert_layout: EpExpertLayout::Interleaved,
             ewma_alpha: 0.30,
             min_relative_gain: 0.15,
@@ -405,6 +474,7 @@ impl ShadowEplbConfig {
             max_swaps_per_refresh: 4,
             min_bank_remote_tokens: 0,
             expert_bytes: DSV41_EXPERT_MXFP4_BYTES,
+            layer_expert_bytes: None,
             pcie_p2p_bandwidth_bps: DEFAULT_PCIE_P2P_BANDWIDTH_BPS,
         }
     }
@@ -416,6 +486,43 @@ impl ShadowEplbConfig {
     pub(crate) fn apply_online_adaptive_defaults(&mut self) {
         self.max_swaps_per_refresh = self.world_size.saturating_mul(8).clamp(8, 32);
         self.min_bank_remote_tokens = 512;
+    }
+
+    /// Slots on each rank for one dense, active layer (not a model-layer ID).
+    #[must_use]
+    pub(crate) fn slots_for_layer(&self, dense_idx: usize) -> usize {
+        match &self.layer_slots {
+            Some(slots) => slots.get(dense_idx).copied().map_or(0, usize::from),
+            None => self.shadow_slots_per_rank,
+        }
+    }
+
+    /// Attach exact per-active-layer bytes per expert from the discovered
+    /// bindings. This keeps elastic CSF layers with different record
+    /// capacities (`C_l`) from being accounted with one first-layer value.
+    pub(crate) fn set_layer_expert_bytes(&mut self, bytes: Box<[u64]>) -> Result<()> {
+        ensure!(
+            bytes.len() == self.num_layers,
+            "layer expert bytes length ({}) != num_layers ({})",
+            bytes.len(),
+            self.num_layers
+        );
+        ensure!(
+            bytes.iter().all(|&b| b > 0),
+            "layer expert bytes must all be > 0"
+        );
+        self.layer_expert_bytes = Some(bytes);
+        Ok(())
+    }
+
+    /// Bytes per expert for dense active layer `dense_idx`.
+    #[must_use]
+    pub(crate) fn expert_bytes_for_layer(&self, dense_idx: usize) -> u64 {
+        self.layer_expert_bytes
+            .as_ref()
+            .and_then(|bytes| bytes.get(dense_idx).copied())
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(self.expert_bytes)
     }
 
     pub(crate) fn total_experts(&self) -> Result<usize> {
@@ -435,6 +542,21 @@ impl ShadowEplbConfig {
             "shadow_slots_per_rank ({}) exceeds remote experts ({max_remote})",
             self.shadow_slots_per_rank
         );
+        if let Some(slots) = &self.layer_slots {
+            ensure!(
+                slots.len() == self.num_layers,
+                "ep_shadow_layer_experts has {} active layers, expected {}",
+                slots.len(),
+                self.num_layers
+            );
+            ensure!(
+                slots
+                    .iter()
+                    .all(|&k| (1..=self.shadow_slots_per_rank).contains(&usize::from(k))),
+                "active shadow layer budgets must be in 1..={}",
+                self.shadow_slots_per_rank
+            );
+        }
         ensure!(
             self.ewma_alpha.is_finite() && self.ewma_alpha > 0.0 && self.ewma_alpha <= 1.0,
             "ewma_alpha must be in (0.0, 1.0], got {}",
@@ -453,6 +575,18 @@ impl ShadowEplbConfig {
             self.min_remote_share
         );
         ensure!(self.expert_bytes > 0, "expert_bytes must be > 0");
+        if let Some(bytes) = &self.layer_expert_bytes {
+            ensure!(
+                bytes.len() == self.num_layers,
+                "layer expert bytes length ({}) != num_layers ({})",
+                bytes.len(),
+                self.num_layers
+            );
+            ensure!(
+                bytes.iter().all(|&b| b > 0),
+                "layer expert bytes must all be > 0"
+            );
+        }
         ensure!(
             self.pcie_p2p_bandwidth_bps > 0,
             "pcie_p2p_bandwidth_bps must be > 0"
@@ -478,7 +612,9 @@ impl ShadowEplbConfig {
             world_size: parallelism.ep_world_size,
             num_layers,
             local_experts,
-            shadow_slots_per_rank: shadow.experts_per_rank,
+            layer_slots: shadow
+                .layer_experts
+                .map(|slots| slots.into_iter().filter(|&k| k > 0).collect()),
             expert_layout: parallelism.ep_expert_layout,
             ..Self::dsv41_dp4_ep4(shadow.experts_per_rank)
         };
@@ -487,11 +623,57 @@ impl ShadowEplbConfig {
     }
 
     /// Estimated PCIe P2P transfer duration in microseconds for one expert.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn estimated_swap_us(&self) -> u64 {
-        let num = u128::from(self.expert_bytes).saturating_mul(1_000_000);
-        let den = u128::from(self.pcie_p2p_bandwidth_bps.max(1));
+        Self::estimated_swap_us_for_bytes(self.expert_bytes, self.pcie_p2p_bandwidth_bps)
+    }
+
+    /// Estimated PCIe P2P transfer duration for an explicit per-layer expert
+    /// byte count, using this config's bandwidth.
+    #[must_use]
+    pub(crate) fn estimated_swap_us_for_layer(&self, dense_idx: usize) -> u64 {
+        Self::estimated_swap_us_for_bytes(
+            self.expert_bytes_for_layer(dense_idx),
+            self.pcie_p2p_bandwidth_bps,
+        )
+    }
+
+    fn estimated_swap_us_for_bytes(bytes: u64, bandwidth_bps: u64) -> u64 {
+        let num = u128::from(bytes).saturating_mul(1_000_000);
+        let den = u128::from(bandwidth_bps.max(1));
         u64::try_from(num.div_ceil(den)).unwrap_or(u64::MAX)
+    }
+
+    /// Resident per-rank shadow VRAM bytes, summing each active layer's own
+    /// slot count and per-expert geometry when available; otherwise the
+    /// uniform [`compute_shadow_vram_bytes_per_rank`] formula.
+    #[must_use]
+    pub(crate) fn shadow_vram_bytes_per_rank(
+        &self,
+        total_slots_per_rank: usize,
+        bytes_per_expert_layer: u64,
+    ) -> u64 {
+        if let Some(layer_bytes) = &self.layer_expert_bytes {
+            if layer_bytes.len() == self.num_layers {
+                let table_bytes = (self.world_size as u64)
+                    .saturating_mul(self.local_experts as u64)
+                    .saturating_mul(SHADOW_TABLE_ENTRY_BYTES as u64);
+                let mut total = (self.num_layers as u64).saturating_mul(table_bytes);
+                for (layer, &bytes) in layer_bytes.iter().enumerate() {
+                    total = total
+                        .saturating_add((self.slots_for_layer(layer) as u64).saturating_mul(bytes));
+                }
+                return total;
+            }
+        }
+        compute_shadow_vram_bytes_per_rank(
+            self.num_layers,
+            self.world_size,
+            self.local_experts,
+            total_slots_per_rank,
+            bytes_per_expert_layer,
+        )
     }
 }
 
@@ -501,7 +683,7 @@ impl ShadowEplbConfig {
 pub(crate) struct ShadowExpertPlaneSpan {
     pub(crate) base_va: u64,
     pub(crate) expert_stride_bytes: usize,
-    /// Total addressable expert rows in this plane (`>= local_experts + K`).
+    /// Addressable rows: `local_experts + K_l` (legacy planes may have padding).
     pub(crate) num_slots: usize,
 }
 
@@ -545,8 +727,26 @@ pub(crate) struct ShadowLayerRankBinding {
     pub(crate) ctx: u64,
     pub(crate) stream: u64,
     pub(crate) planes: Vec<ShadowExpertPlaneSpan>,
+    /// Optional validated CSF scale storage planes (`W13` `first` + `W2` `second`)
+    /// copied via 6-plane P2P transfer + `page_bases` rebasing (`c146354`).
+    pub(crate) csf_planes: Vec<ShadowCsfPlaneSpan>,
     pub(crate) shadow_table_va: u64,
     pub(crate) shadow_table_bytes: usize,
+}
+
+impl ShadowLayerRankBinding {
+    /// Bytes copied per logical expert on this binding: fixed-stride weight
+    /// planes plus each validated CSF scale storage's per-expert 6-plane
+    /// footprint (which depends on this layer's record capacity `C_l`).
+    #[must_use]
+    pub(crate) fn bytes_per_expert(&self) -> u64 {
+        let fixed = self.planes.iter().fold(0u64, |acc, plane| {
+            acc.saturating_add(plane.expert_stride_bytes as u64)
+        });
+        self.csf_planes.iter().fold(fixed, |acc, csf| {
+            acc.saturating_add(csf.layout.bytes_per_logical_expert())
+        })
+    }
 }
 
 /// Validated `(layer, rank)` device memory registry backing [`CudaShadowP2pBackend`].
@@ -555,7 +755,9 @@ pub(crate) struct ShadowRankMemoryTable {
     world_size: usize,
     num_layers: usize,
     total_experts: usize,
-    min_slots: usize,
+    local_experts: usize,
+    /// Bounds legacy padded planes; explicit K_l also bounds each plane's span.
+    shadow_slots_per_rank: usize,
     /// Flat `[layer * world_size + rank]` bindings.
     bindings: Vec<ShadowLayerRankBinding>,
 }
@@ -568,10 +770,6 @@ impl ShadowRankMemoryTable {
     ) -> Result<Self> {
         cfg.validate()?;
         let total_experts = cfg.total_experts()?;
-        let min_slots = cfg
-            .local_experts
-            .checked_add(cfg.shadow_slots_per_rank)
-            .ok_or_else(|| anyhow::anyhow!("local_experts + shadow_slots_per_rank overflow"))?;
         let min_table_bytes = total_experts
             .checked_mul(SHADOW_TABLE_ENTRY_BYTES)
             .ok_or_else(|| anyhow::anyhow!("shadow table byte size overflow"))?;
@@ -588,7 +786,6 @@ impl ShadowRankMemoryTable {
         );
         entries.sort_by_key(|b| (b.layer, b.rank));
 
-        let mut expected_strides: Vec<Option<Vec<usize>>> = vec![None; cfg.num_layers];
         for (flat_idx, binding) in entries.iter().enumerate() {
             let exp_layer = flat_idx / cfg.world_size;
             let exp_rank = flat_idx % cfg.world_size;
@@ -626,11 +823,13 @@ impl ShadowRankMemoryTable {
                 binding.layer,
                 binding.rank
             );
-            let mut strides = Vec::with_capacity(binding.planes.len());
+            // validate() bounds K_l by total_experts - local_experts.
+            let required = cfg.local_experts + cfg.slots_for_layer(binding.layer);
             for plane in &binding.planes {
                 ensure!(
-                    plane.num_slots >= min_slots,
-                    "binding ({}, {}) plane num_slots {} < required {min_slots}",
+                    plane.num_slots == required
+                        || (cfg.layer_slots.is_none() && plane.num_slots > required),
+                    "binding ({}, {}) plane num_slots {} disagrees with required {required}",
                     binding.layer,
                     binding.rank,
                     plane.num_slots
@@ -638,17 +837,60 @@ impl ShadowRankMemoryTable {
                 // Validate extremal slot VAs at registration time.
                 let _ = plane.slot_va(0)?;
                 let _ = plane.slot_va(plane.num_slots - 1)?;
-                strides.push(plane.expert_stride_bytes);
             }
-            if let Some(ref exp) = expected_strides[binding.layer] {
+            for csf in &binding.csf_planes {
                 ensure!(
-                    exp == &strides,
-                    "layer {} plane stride mismatch on rank {}: expected {exp:?}, got {strides:?}",
+                    csf.layout.logical_experts == required
+                        || (cfg.layer_slots.is_none() && csf.layout.logical_experts > required),
+                    "binding ({}, {}) CSF {:?} logical_experts {} disagrees with required {required}",
+                    binding.layer,
+                    binding.rank,
+                    csf.projection,
+                    csf.layout.logical_experts
+                );
+                let _ = csf.layout.plane_slices_for_expert(csf.base_va, 0)?;
+                let _ = csf
+                    .layout
+                    .plane_slices_for_expert(csf.base_va, csf.layout.logical_experts - 1)?;
+                if let Some(cached) = csf.host_native_page_bases.as_deref() {
+                    let expected_native_bytes = cfg
+                        .local_experts
+                        .checked_mul(csf.layout.page_bases_expert_bytes)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("CSF host_native_page_bases byte size overflow")
+                        })?;
+                    ensure!(
+                        cached.len() == expected_native_bytes,
+                        "binding ({}, {}) CSF {:?} host_native_page_bases len {} != expected {expected_native_bytes}",
+                        binding.layer,
+                        binding.rank,
+                        csf.projection,
+                        cached.len()
+                    );
+                }
+            }
+            if exp_rank != 0 {
+                let reference = &entries[flat_idx - exp_rank];
+                ensure!(
+                    reference
+                        .planes
+                        .iter()
+                        .map(|p| p.expert_stride_bytes)
+                        .eq(binding.planes.iter().map(|p| p.expert_stride_bytes)),
+                    "layer {} plane stride mismatch on rank {}",
                     binding.layer,
                     binding.rank
                 );
-            } else {
-                expected_strides[binding.layer] = Some(strides);
+                ensure!(
+                    reference
+                        .csf_planes
+                        .iter()
+                        .map(|p| (p.projection, p.layout))
+                        .eq(binding.csf_planes.iter().map(|p| (p.projection, p.layout))),
+                    "layer {} CSF scale layout mismatch on rank {}",
+                    binding.layer,
+                    binding.rank
+                );
             }
         }
 
@@ -656,7 +898,8 @@ impl ShadowRankMemoryTable {
             world_size: cfg.world_size,
             num_layers: cfg.num_layers,
             total_experts,
-            min_slots,
+            local_experts: cfg.local_experts,
+            shadow_slots_per_rank: cfg.shadow_slots_per_rank,
             bindings: entries,
         })
     }
@@ -675,12 +918,14 @@ impl ShadowRankMemoryTable {
         Ok(&self.bindings[layer * self.world_size + rank])
     }
 
-    /// Resolve every `(dst_va, dst_ctx, src_va, src_ctx, bytes)` plane transfer
-    /// required to copy `swap` across PCIe P2P.
-    pub(crate) fn resolve_swap_planes(
+    /// Resolve every `(dst_va, dst_ctx, src_va, src_ctx, bytes)` P2P transfer
+    /// (both fixed-stride planes and all 6 planar slices of any validated CSF
+    /// scale storage buffers) plus post-copy `page_bases` rebases required to
+    /// copy `swap` across PCIe P2P.
+    pub(crate) fn resolve_swap_ops(
         &self,
         swap: &ShadowExpertSwap,
-    ) -> Result<Vec<(u64, u64, u64, u64, usize)>> {
+    ) -> Result<(Vec<(u64, u64, u64, u64, usize)>, Vec<CsfPageBasesRebase>)> {
         ensure!(
             swap.src_rank != swap.dst_rank,
             "self-copy swap on rank {} is invalid",
@@ -689,13 +934,26 @@ impl ShadowRankMemoryTable {
         let src = self.binding(swap.layer, swap.src_rank)?;
         let dst = self.binding(swap.layer, swap.dst_rank)?;
         ensure!(
-            src.planes.len() == dst.planes.len(),
+            swap.src_native_slot < self.local_experts,
+            "swap source slot {} is not native",
+            swap.src_native_slot
+        );
+        ensure!(
+            swap.dst_shadow_slot < self.shadow_slots_per_rank
+                && swap.dst_local_moe_slot == self.local_experts + swap.dst_shadow_slot
+                && swap.dst_local_moe_slot < dst.planes[0].num_slots,
+            "swap destination slot {} outside shadow region for layer {}",
+            swap.dst_local_moe_slot,
+            swap.layer
+        );
+        ensure!(
+            src.planes.len() == dst.planes.len() && src.csf_planes.len() == dst.csf_planes.len(),
             "plane count mismatch between rank {} and rank {} on layer {}",
             swap.src_rank,
             swap.dst_rank,
             swap.layer
         );
-        let mut ops = Vec::with_capacity(src.planes.len());
+        let mut ops = Vec::with_capacity(src.planes.len() + src.csf_planes.len() * 6);
         for (sp, dp) in src.planes.iter().zip(dst.planes.iter()) {
             ensure!(
                 sp.expert_stride_bytes == dp.expert_stride_bytes,
@@ -708,12 +966,61 @@ impl ShadowRankMemoryTable {
             let dst_va = dp.slot_va(swap.dst_local_moe_slot)?;
             ops.push((dst_va, dst.ctx, src_va, src.ctx, sp.expert_stride_bytes));
         }
-        Ok(ops)
+        let mut rebases = Vec::with_capacity(src.csf_planes.len());
+        for (sc, dc) in src.csf_planes.iter().zip(dst.csf_planes.iter()) {
+            ensure!(
+                sc.projection == dc.projection && sc.layout == dc.layout,
+                "CSF scale layout mismatch between rank {} and rank {} on layer {}",
+                swap.src_rank,
+                swap.dst_rank,
+                swap.layer
+            );
+            let src_slices = sc
+                .layout
+                .plane_slices_for_expert(sc.base_va, swap.src_native_slot)?;
+            let dst_slices = dc
+                .layout
+                .plane_slices_for_expert(dc.base_va, swap.dst_local_moe_slot)?;
+            for ((s_va, s_bytes), (d_va, d_bytes)) in src_slices.into_iter().zip(dst_slices) {
+                ensure!(
+                    s_bytes == d_bytes,
+                    "CSF plane slice size mismatch ({s_bytes} vs {d_bytes})"
+                );
+                ops.push((d_va, dst.ctx, s_va, src.ctx, s_bytes));
+            }
+            let mut rebase = dc.layout.page_bases_rebase_for_swap(
+                dc.base_va,
+                swap.src_native_slot,
+                swap.dst_local_moe_slot,
+            )?;
+            if let Some(native_bytes) = sc.host_native_page_bases.as_deref() {
+                let off = swap
+                    .src_native_slot
+                    .checked_mul(sc.layout.page_bases_expert_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("CSF host page_bases offset overflow"))?;
+                let end = off
+                    .checked_add(rebase.bytes)
+                    .ok_or_else(|| anyhow::anyhow!("CSF host page_bases end overflow"))?;
+                ensure!(
+                    end <= native_bytes.len(),
+                    "CSF host page_bases slice [{off}..{end}) exceeds cached length {}",
+                    native_bytes.len()
+                );
+                rebase.src_page_bases = Some(native_bytes[off..end].to_vec());
+            }
+            rebases.push(rebase);
+        }
+        Ok((ops, rebases))
     }
 
-    #[must_use]
-    pub(crate) const fn min_slots(&self) -> usize {
-        self.min_slots
+    /// Resolve every `(dst_va, dst_ctx, src_va, src_ctx, bytes)` plane transfer
+    /// required to copy `swap` across PCIe P2P.
+    #[cfg(test)]
+    pub(crate) fn resolve_swap_planes(
+        &self,
+        swap: &ShadowExpertSwap,
+    ) -> Result<Vec<(u64, u64, u64, u64, usize)>> {
+        self.resolve_swap_ops(swap).map(|(ops, _)| ops)
     }
 
     #[must_use]
@@ -733,14 +1040,19 @@ impl ShadowRankMemoryTable {
 
     #[must_use]
     pub(crate) fn planes_per_layer(&self) -> usize {
-        self.bindings.first().map_or(0, |b| b.planes.len())
+        self.bindings
+            .first()
+            .map_or(0, |b| b.planes.len().saturating_add(b.csf_planes.len()))
     }
 
     #[must_use]
     pub(crate) fn bytes_per_expert_layer(&self) -> u64 {
         self.bindings.first().map_or(0, |b| {
-            b.planes.iter().fold(0u64, |acc, p| {
+            let fixed = b.planes.iter().fold(0u64, |acc, p| {
                 acc.saturating_add(p.expert_stride_bytes as u64)
+            });
+            b.csf_planes.iter().fold(fixed, |acc, c| {
+                acc.saturating_add(c.layout.bytes_per_logical_expert())
             })
         })
     }
@@ -779,6 +1091,30 @@ pub(crate) struct ShadowRankRegistration {
     /// Optional per-MoE-layer initial resident shadow slots read from device
     /// `shadow_local_expert_id` tables at boot (`len == bindings.len()`).
     pub(crate) initial_slots: Option<Vec<Vec<Option<u32>>>>,
+}
+
+impl ShadowRankRegistration {
+    /// Per-active-layer bytes per logical expert in dense binding order.
+    #[must_use]
+    pub(crate) fn layer_bytes_per_expert(&self) -> Box<[u64]> {
+        self.bindings
+            .iter()
+            .map(ShadowLayerRankBinding::bytes_per_expert)
+            .collect()
+    }
+
+    /// Exact resident per-rank shadow weight + redirect-table bytes across
+    /// this rank's active bindings (zero-slot layers have no binding).
+    #[must_use]
+    pub(crate) fn shadow_vram_bytes_per_rank(&self) -> u64 {
+        self.bindings.iter().fold(0u64, |acc, binding| {
+            let extra_slots = binding.planes.first().map_or(0, |plane| {
+                plane.num_slots.saturating_sub(self.local_experts)
+            }) as u64;
+            acc.saturating_add(extra_slots.saturating_mul(binding.bytes_per_expert()))
+                .saturating_add(binding.shadow_table_bytes as u64)
+        })
+    }
 }
 
 /// Point-in-time shadow EPLB status snapshot surfaced in boot logs and `/health`.
@@ -847,6 +1183,7 @@ fn parse_shadow_layer_allocation_name(name: &str) -> Option<(usize, &str)> {
 fn collect_named_shadow_tensors<'a>(
     plan: &'a LoadPlan,
     tensors: Option<&'a [RankTensorView]>,
+    tables_only: bool,
 ) -> Result<(
     BTreeMap<usize, (u64, usize)>,
     BTreeMap<usize, Vec<(&'a str, u64, usize)>>,
@@ -882,6 +1219,9 @@ fn collect_named_shadow_tensors<'a>(
                     .is_none(),
                 "duplicate shadow_local_expert_id allocation for layer {model_layer}"
             );
+            continue;
+        }
+        if tables_only {
             continue;
         }
         let Some(field) = suffix.strip_prefix("experts.") else {
@@ -971,15 +1311,18 @@ fn collect_named_shadow_tensors<'a>(
                     );
                     continue;
                 }
+                if tables_only {
+                    continue;
+                }
                 let Some(field) = suffix.strip_prefix("experts.") else {
                     continue;
                 };
-                if field.contains("csf_payload") || field.contains("expert_base") {
+                if super::shadow_probe::is_unsupported_variable_stride_plane(field) {
                     return Ok((
                         tables_by_layer,
                         planes_by_layer,
                         Some(format!(
-                            "variable-stride CSF expert payload '{field}' on layer {model_layer}"
+                            "variable-stride/compressed expert payload '{field}' on layer {model_layer}"
                         )),
                     ));
                 }
@@ -1037,7 +1380,9 @@ pub(crate) fn discover_shadow_tables_named(
     plan: &LoadPlan,
     tensors: Option<&[RankTensorView]>,
 ) -> Result<Vec<ShadowTableLocation>> {
-    let (tables_by_layer, _, _) = collect_named_shadow_tensors(plan, tensors)?;
+    // A CSF plane can precede later layers' maps. Do not stop this scan at
+    // the first plane that precludes adaptive swaps.
+    let (tables_by_layer, _, _) = collect_named_shadow_tensors(plan, tensors, true)?;
     let Some(&(_, first_bytes)) = tables_by_layer.values().next() else {
         return Ok(Vec::new());
     };
@@ -1087,6 +1432,35 @@ pub(crate) fn disable_shadow_tables_on_device(
     Ok(tables.len())
 }
 
+/// Map ordering is also the controller's dense bank order. Missing or extra
+/// tables would shift every subsequent layer's slot bounds.
+pub(super) fn validate_shadow_layers(
+    shadow: &EpShadowContract,
+    model_layers: impl Iterator<Item = usize>,
+    total_experts: usize,
+) -> Result<()> {
+    if let Some(budgets) = &shadow.layer_experts {
+        let active = budgets
+            .iter()
+            .enumerate()
+            .filter_map(|(l, &k)| (k != 0).then_some(l));
+        ensure!(
+            model_layers.eq(active),
+            "shadow tables do not match positive ep_shadow_layer_experts indices"
+        );
+        ensure!(
+            total_experts
+                == if budgets.iter().any(|&k| k != 0) {
+                    384
+                } else {
+                    0
+                },
+            "elastic shadow table width {total_experts} disagrees with DSV4.1 geometry"
+        );
+    }
+    Ok(())
+}
+
 /// Discover rank-local `shadow_local_expert_id` tables and uniform-stride
 /// per-expert weight/scale/alpha planes from one rank's signed [`LoadPlan`]
 /// and optional Payload-2 [`RankTensorView`] catalog.
@@ -1104,6 +1478,26 @@ pub(crate) fn discover_shadow_rank_bindings(
     stream: u64,
     ep_shadow: EpShadowContract,
 ) -> Result<ShadowRankDiscovery> {
+    discover_shadow_rank_bindings_with_csf_reader(
+        plan, tensors, rank, world_size, ctx, stream, ep_shadow, None,
+    )
+}
+
+/// Discover rank-local shadow bindings with an optional device memory reader
+/// used to verify signed on-device CSF scale storage headers and `page_bases`
+/// strides when a package carries canonical padded CSF shadow sub-arenas
+/// without manifest `ep_shadow_csf_{w13,w2}_record_capacity` keys.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_shadow_rank_bindings_with_csf_reader(
+    plan: &LoadPlan,
+    tensors: Option<&[RankTensorView]>,
+    rank: usize,
+    world_size: usize,
+    ctx: u64,
+    stream: u64,
+    ep_shadow: EpShadowContract,
+    mut read_device: Option<&mut dyn FnMut(u64, &mut [u8]) -> Result<()>>,
+) -> Result<ShadowRankDiscovery> {
     ensure!(world_size >= 1, "world_size must be >= 1, got {world_size}");
     ensure!(
         rank < world_size,
@@ -1113,7 +1507,7 @@ pub(crate) fn discover_shadow_rank_bindings(
     ensure!(shadow_k >= 1, "ep_shadow.experts_per_rank must be >= 1");
 
     let (tables_by_layer, mut planes_by_layer, early_static_reason) =
-        collect_named_shadow_tensors(plan, tensors)?;
+        collect_named_shadow_tensors(plan, tensors, false)?;
     if let Some(reason) = early_static_reason {
         return Ok(ShadowRankDiscovery::StaticOnly(reason));
     }
@@ -1140,19 +1534,20 @@ pub(crate) fn discover_shadow_rank_bindings(
             "shadow_local_expert_id total_experts ({total_experts}) not divisible by world_size ({world_size})"
         )));
     }
+    validate_shadow_layers(&ep_shadow, tables_by_layer.keys().copied(), total_experts)?;
     let local_experts = total_experts / world_size;
-    let total_local_slots = local_experts
-        .checked_add(shadow_k)
-        .ok_or_else(|| anyhow::anyhow!("local_experts + shadow_k overflow"))?;
 
     let mut model_layer_ids = Vec::with_capacity(tables_by_layer.len());
     let mut bindings = Vec::with_capacity(tables_by_layer.len());
-    let mut expected_planes: Option<(usize, u64, Vec<(&str, usize)>)> = None;
+    let mut expected_planes: Option<(usize, usize, u64, Vec<(&str, usize)>)> = None;
     let mut all_va_ranges: Vec<(u64, u64, usize, &str)> = Vec::new();
 
     for (dense_layer, (&model_layer, &(table_va, table_bytes))) in
         tables_by_layer.iter().enumerate()
     {
+        let total_local_slots = local_experts
+            .checked_add(ep_shadow.slots_for_layer(model_layer))
+            .ok_or_else(|| anyhow::anyhow!("local_experts + layer shadow slots overflow"))?;
         if table_bytes != first_table_bytes {
             return Ok(ShadowRankDiscovery::StaticOnly(format!(
                 "layer {model_layer} shadow_local_expert_id size ({table_bytes} B) differs from layer 0 ({first_table_bytes} B)"
@@ -1174,6 +1569,8 @@ pub(crate) fn discover_shadow_rank_bindings(
         let mut seen_va_size: Vec<(u64, usize)> = Vec::with_capacity(raw_planes.len());
         let mut spans = Vec::with_capacity(raw_planes.len());
         let mut leaf_strides: Vec<(&str, usize)> = Vec::with_capacity(raw_planes.len());
+        let mut csf_w13: Option<(&str, u64, usize)> = None;
+        let mut csf_w2: Option<(&str, u64, usize)> = None;
         let mut layer_expert_bytes = 0u64;
         for (field, va, size) in raw_planes {
             // `b12x` aliases `a2_gscale = a1_gscale` to the exact same storage slice;
@@ -1183,6 +1580,18 @@ pub(crate) fn discover_shadow_rank_bindings(
                 continue;
             }
             seen_va_size.push((va, size));
+            if let Some(proj) = CsfProjection::parse_field(field) {
+                let slot = match proj {
+                    CsfProjection::W13 => &mut csf_w13,
+                    CsfProjection::W2 => &mut csf_w2,
+                };
+                if slot.replace((field, va, size)).is_some() {
+                    return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                        "layer {model_layer} declares duplicate CSF {proj:?} scale storage '{field}'"
+                    )));
+                }
+                continue;
+            }
             // Shared scalar `*_gscale` (4 B f32 shared across all experts) has no
             // expert dimension and requires no per-expert P2P copy.
             if size == 4 && total_local_slots > 1 && field.ends_with("gscale") {
@@ -1218,20 +1627,128 @@ pub(crate) fn discover_shadow_rank_bindings(
                 "layer {model_layer} has zero discovered expert weight planes"
             )));
         }
-        if let Some(reason) =
-            super::shadow_probe::validate_shadow_layer_planes(model_layer, &leaf_strides)
-        {
+
+        let mut csf_planes: Vec<ShadowCsfPlaneSpan> = Vec::new();
+        let has_any_csf = csf_w13.is_some() || csf_w2.is_some();
+        if has_any_csf || ep_shadow.csf_record_capacities.is_some() {
+            let (Some((w13_field, w13_va, w13_size)), Some((w2_field, w2_va, w2_size))) =
+                (csf_w13, csf_w2)
+            else {
+                return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                    "layer {model_layer} requires both nvfp4_csf.first.scales.storage and \
+                     nvfp4_csf.second.scales.storage planes for online CSF shadow swaps"
+                )));
+            };
+            let find_leaf = |target: &str| {
+                leaf_strides
+                    .iter()
+                    .find(|&&(leaf, _)| leaf == target)
+                    .map(|&(_, s)| s)
+            };
+            let (Some(w1_stride), Some(w2_stride)) = (find_leaf("w1_fp4"), find_leaf("w2_fp4"))
+            else {
+                return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                    "layer {model_layer} CSF scale storage requires paired fixed-stride \
+                     w1_fp4 and w2_fp4 weight planes"
+                )));
+            };
+            let (w13_layout, w2_layout) = if let (Some(c_w13), Some(c_w2)) = (
+                ep_shadow.csf_w13_record_capacity(model_layer),
+                ep_shadow.csf_w2_record_capacity(model_layer),
+            ) {
+                match solve_mxfp4_csf_layouts(
+                    w1_stride,
+                    w2_stride,
+                    total_local_slots,
+                    c_w13,
+                    c_w2,
+                    w13_size,
+                    w2_size,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                            "layer {model_layer} CSF storage geometry validation failed: {err}"
+                        )));
+                    }
+                }
+            } else if ep_shadow.csf_record_capacities.is_some() {
+                return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                    "layer {model_layer} carries CSF scale storage with incomplete signed \
+                     ep_shadow_csf_w13_record_capacity / ep_shadow_csf_w2_record_capacity"
+                )));
+            } else if let Some(reader) = read_device.as_deref_mut() {
+                match resolve_csf_layouts_from_device_headers(
+                    model_layer,
+                    w1_stride,
+                    w2_stride,
+                    total_local_slots,
+                    w13_va,
+                    w13_size,
+                    w2_va,
+                    w2_size,
+                    reader,
+                ) {
+                    Ok(pair) => pair,
+                    Err(reason) => return Ok(ShadowRankDiscovery::StaticOnly(reason)),
+                }
+            } else {
+                return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                    "layer {model_layer} carries CSF scale storage without signed \
+                     ep_shadow_csf_w13_record_capacity / ep_shadow_csf_w2_record_capacity"
+                )));
+            };
+            for (field, va, size) in [(w13_field, w13_va, w13_size), (w2_field, w2_va, w2_size)] {
+                let Some(end) = va.checked_add(size as u64) else {
+                    return Ok(ShadowRankDiscovery::StaticOnly(format!(
+                        "layer {model_layer} CSF plane '{field}' VA range overflows u64"
+                    )));
+                };
+                all_va_ranges.push((va, end, model_layer, field));
+            }
+            layer_expert_bytes = layer_expert_bytes
+                .saturating_add(w13_layout.bytes_per_logical_expert())
+                .saturating_add(w2_layout.bytes_per_logical_expert());
+            csf_planes.push(ShadowCsfPlaneSpan {
+                projection: CsfProjection::W13,
+                base_va: w13_va,
+                layout: w13_layout,
+                host_native_page_bases: None,
+            });
+            csf_planes.push(ShadowCsfPlaneSpan {
+                projection: CsfProjection::W2,
+                base_va: w2_va,
+                layout: w2_layout,
+                host_native_page_bases: None,
+            });
+        }
+
+        if let Some(reason) = super::shadow_probe::validate_shadow_layer_planes_with_csf(
+            model_layer,
+            &leaf_strides,
+            !csf_planes.is_empty(),
+        ) {
             return Ok(ShadowRankDiscovery::StaticOnly(reason));
         }
         leaf_strides.sort_unstable();
+        let total_planes = spans.len().saturating_add(csf_planes.len());
         match &expected_planes {
-            None => expected_planes = Some((spans.len(), layer_expert_bytes, leaf_strides)),
-            Some((n, bytes, sig))
-                if *n != spans.len() || *bytes != layer_expert_bytes || *sig != leaf_strides =>
+            None => {
+                expected_planes = Some((
+                    total_planes,
+                    csf_planes.len(),
+                    layer_expert_bytes,
+                    leaf_strides,
+                ));
+            }
+            Some((n, csf_n, bytes, sig))
+                if *n != total_planes
+                    || *csf_n != csf_planes.len()
+                    || *sig != leaf_strides
+                    || (*csf_n == 0 && *bytes != layer_expert_bytes) =>
             {
                 return Ok(ShadowRankDiscovery::StaticOnly(format!(
-                    "layer {model_layer} expert plane geometry ({} planes, {layer_expert_bytes} B) differs from earlier layer ({n} planes, {bytes} B)",
-                    spans.len()
+                    "layer {model_layer} expert plane geometry ({total_planes} planes, {layer_expert_bytes} B) differs from earlier layer ({n} planes, {bytes} B)"
                 )));
             }
             Some(_) => {}
@@ -1243,6 +1760,7 @@ pub(crate) fn discover_shadow_rank_bindings(
             ctx,
             stream,
             planes: spans,
+            csf_planes,
             shadow_table_va: table_va,
             shadow_table_bytes: table_bytes,
         });
@@ -1254,8 +1772,8 @@ pub(crate) fn discover_shadow_rank_bindings(
         return Ok(ShadowRankDiscovery::StaticOnly(reason));
     }
 
-    let (planes_per_layer, bytes_per_expert_layer, _) =
-        expected_planes.unwrap_or((0, 0, Vec::new()));
+    let (planes_per_layer, _, bytes_per_expert_layer, _) =
+        expected_planes.unwrap_or((0, 0, 0, Vec::new()));
     Ok(ShadowRankDiscovery::AdaptiveReady(ShadowRankRegistration {
         rank,
         world_size,
@@ -1268,6 +1786,110 @@ pub(crate) fn discover_shadow_rank_bindings(
         bindings,
         initial_slots: None,
     }))
+}
+
+/// Derive and cross-verify `(W13, W2)` [`CsfStorageLayout`] directly from the
+/// signed on-device CSF storage buffers (`[0..8)` `values_offset` header plus
+/// `page_bases[slot, page=0]` stride at slots `0`, `1`, and `num_slots - 1`).
+///
+/// Unlocks online 6-plane P2P CSF shadow swaps for packages carrying canonical
+/// padded CSF sub-arenas whose export runtime omitted the optional manifest
+/// `ep_shadow_csf_{w13,w2}_record_capacity` keys, while failing closed on any
+/// variable-stride/unpadded CSF buffer or single-byte mismatch.
+#[allow(clippy::too_many_arguments)]
+fn resolve_csf_layouts_from_device_headers(
+    model_layer: usize,
+    w1_stride: usize,
+    w2_stride: usize,
+    total_local_slots: usize,
+    w13_va: u64,
+    w13_size: usize,
+    w2_va: u64,
+    w2_size: usize,
+    reader: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+) -> std::result::Result<(CsfStorageLayout, CsfStorageLayout), String> {
+    let mut w13_hdr = [0u8; 8];
+    reader(w13_va, &mut w13_hdr).map_err(|err| {
+        format!(
+            "layer {model_layer} CSF W13 header readback failed during capacity inference: {err}"
+        )
+    })?;
+    let mut w2_hdr = [0u8; 8];
+    reader(w2_va, &mut w2_hdr).map_err(|err| {
+        format!(
+            "layer {model_layer} CSF W2 header readback failed during capacity inference: {err}"
+        )
+    })?;
+
+    let c_w13 = infer_csf_record_capacity_from_header(
+        &w13_hdr,
+        total_local_slots,
+        CsfProjection::W13,
+        w13_size,
+    )
+    .map_err(|err| format!("layer {model_layer} CSF W13 capacity inference failed: {err}"))?;
+    let c_w2 = infer_csf_record_capacity_from_header(
+        &w2_hdr,
+        total_local_slots,
+        CsfProjection::W2,
+        w2_size,
+    )
+    .map_err(|err| format!("layer {model_layer} CSF W2 capacity inference failed: {err}"))?;
+
+    let (w13_layout, w2_layout) = solve_mxfp4_csf_layouts(
+        w1_stride,
+        w2_stride,
+        total_local_slots,
+        c_w13,
+        c_w2,
+        w13_size,
+        w2_size,
+    )
+    .map_err(|err| {
+        format!("layer {model_layer} header-inferred CSF storage geometry validation failed: {err}")
+    })?;
+
+    validate_csf_storage_header(&w13_hdr, &w13_layout)
+        .map_err(|err| format!("layer {model_layer} CSF W13 {err}"))?;
+    validate_csf_storage_header(&w2_hdr, &w2_layout)
+        .map_err(|err| format!("layer {model_layer} CSF W2 {err}"))?;
+
+    for (label, base_va, layout) in [("W13", w13_va, &w13_layout), ("W2", w2_va, &w2_layout)] {
+        if layout.num_slots < 2 {
+            return Err(format!(
+                "layer {model_layer} CSF {label} has fewer than 2 slots ({}); refusing inferred capacity",
+                layout.num_slots
+            ));
+        }
+        let slot_bytes = layout.page_bases_expert_bytes / layout.sections;
+        let read_u32 = |slot_idx: usize,
+                        r: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>|
+         -> std::result::Result<u32, String> {
+            let rel = slot_idx
+                .checked_mul(slot_bytes)
+                .and_then(|o| o.checked_add(layout.page_bases_offset))
+                .ok_or_else(|| {
+                    format!("layer {model_layer} CSF {label} page_bases offset overflow")
+                })?;
+            let va = base_va
+                .checked_add(rel as u64)
+                .ok_or_else(|| format!("layer {model_layer} CSF {label} page_bases VA overflow"))?;
+            let mut word = [0u8; 4];
+            r(va, &mut word).map_err(|err| {
+                format!(
+                    "layer {model_layer} CSF {label} page_bases[{slot_idx}, 0] readback failed: {err}"
+                )
+            })?;
+            Ok(u32::from_le_bytes(word))
+        };
+        let b0 = read_u32(0, reader)?;
+        let b1 = read_u32(1, reader)?;
+        let b_last = read_u32(layout.num_slots - 1, reader)?;
+        validate_csf_page_bases_stride(b0, b1, b_last, layout)
+            .map_err(|err| format!("layer {model_layer} CSF {label} {err}"))?;
+    }
+
+    Ok((w13_layout, w2_layout))
 }
 
 /// Convenience wrapper for legacy `LoadPlan`-only shadow binding discovery.
@@ -1292,7 +1914,7 @@ pub(crate) fn read_shadow_slots_from_tables(
     rank: usize,
     world_size: usize,
     local_experts: usize,
-    shadow_slots: usize,
+    shadow: &EpShadowContract,
     expert_layout: EpExpertLayout,
 ) -> Result<Vec<Vec<Option<u32>>>> {
     let total_experts = world_size
@@ -1325,47 +1947,7 @@ pub(crate) fn read_shadow_slots_from_tables(
             rank,
             world_size,
             local_experts,
-            shadow_slots,
-            expert_layout,
-        )?;
-        per_layer.push(slots);
-    }
-    Ok(per_layer)
-}
-
-/// Read this rank's boot-time `shadow_local_expert_id` tables from device
-/// memory through [`crate::session::readback::Device`] (`Witness::Agree`
-/// settled copy) and decode them into per-MoE-layer initial slot vectors so
-/// [`ShadowEplbController`] starts in exact parity with export-time VRAM
-/// residency.
-pub(crate) fn read_initial_shadow_slots_from_readback(
-    readback: crate::session::readback::Device<'_>,
-    reg: &ShadowRankRegistration,
-    expert_layout: EpExpertLayout,
-) -> Result<Vec<Vec<Option<u32>>>> {
-    let table_bytes = reg
-        .total_experts
-        .checked_mul(SHADOW_TABLE_ENTRY_BYTES)
-        .ok_or_else(|| anyhow::anyhow!("shadow_local_expert_id byte length overflow"))?;
-    let mut raw = vec![0u8; table_bytes];
-    let mut table = Vec::with_capacity(reg.total_experts);
-    let mut per_layer = Vec::with_capacity(reg.bindings.len());
-    for binding in &reg.bindings {
-        readback.read(
-            crate::session::readback::Site::SchedulerBytes,
-            &mut raw,
-            binding.shadow_table_va,
-        )?;
-        table.clear();
-        for chunk in raw.chunks_exact(SHADOW_TABLE_ENTRY_BYTES) {
-            table.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        let slots = decode_shadow_expert_slots(
-            &table,
-            reg.rank,
-            reg.world_size,
-            reg.local_experts,
-            reg.shadow_slots_per_rank,
+            shadow.slots_for_layer(loc.model_layer),
             expert_layout,
         )?;
         per_layer.push(slots);
@@ -1381,6 +1963,10 @@ pub(crate) struct CudaShadowP2pBackend<'a> {
     ranks: Vec<&'a Cuda>,
     /// Tracks `(rank, stream)` pairs with in-flight async P2P copies awaiting sync.
     dirty_streams: Vec<(usize, u64)>,
+    /// Queued CSF `page_bases` rebases (`(dst_rank, rebase)`) executed after
+    /// `dirty_streams` sync completes (`184 B` W13 / `92 B` W2 per swap).
+    pending_rebases: Vec<(usize, CsfPageBasesRebase)>,
+    readback_staging: crate::session::readback::Staging,
 }
 
 fn validate_cuda_rank_contexts(
@@ -1442,6 +2028,8 @@ impl<'a> CudaShadowP2pBackend<'a> {
             memory,
             ranks,
             dirty_streams: Vec::new(),
+            pending_rebases: Vec::new(),
+            readback_staging: crate::session::readback::Staging::default(),
         })
     }
 }
@@ -1449,7 +2037,7 @@ impl<'a> CudaShadowP2pBackend<'a> {
 impl ShadowP2pBackend for CudaShadowP2pBackend<'_> {
     fn copy_expert_peer_async(&mut self, swap: &ShadowExpertSwap) -> Result<()> {
         let dst_binding = self.memory.binding(swap.layer, swap.dst_rank)?;
-        let plane_ops = self.memory.resolve_swap_planes(swap)?;
+        let (plane_ops, rebases) = self.memory.resolve_swap_ops(swap)?;
         let dst_cuda = self.ranks[swap.dst_rank];
         // Record the destination stream before enqueuing any plane copy so a
         // partial multi-plane failure still synchronizes already-queued planes
@@ -1468,6 +2056,9 @@ impl ShadowP2pBackend for CudaShadowP2pBackend<'_> {
                 bytes,
             )?;
         }
+        for rebase in rebases {
+            self.pending_rebases.push((swap.dst_rank, rebase));
+        }
         Ok(())
     }
 
@@ -1480,8 +2071,37 @@ impl ShadowP2pBackend for CudaShadowP2pBackend<'_> {
                 }
             }
         }
+        let rebases: Vec<(usize, CsfPageBasesRebase)> = self.pending_rebases.drain(..).collect();
         if let Some(err) = first_err {
             return Err(err);
+        }
+        if !rebases.is_empty() {
+            let mut touched_ranks: Vec<usize> = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            for (rank, rebase) in rebases {
+                let cuda = self.ranks[rank];
+                if let Some(cached) = rebase.src_page_bases.as_deref() {
+                    buf.clear();
+                    buf.extend_from_slice(cached);
+                } else {
+                    buf.resize(rebase.bytes, 0);
+                    let readback =
+                        crate::session::readback::Device::new(cuda, &self.readback_staging);
+                    readback.read(
+                        crate::session::readback::Site::SchedulerBytes,
+                        &mut buf,
+                        rebase.dst_va,
+                    )?;
+                }
+                rebase_csf_page_bases_bytes(&mut buf, rebase.delta_records)?;
+                cuda.copy_htod(rebase.dst_va, &buf)?;
+                if !touched_ranks.contains(&rank) {
+                    touched_ranks.push(rank);
+                }
+            }
+            for rank in touched_ranks {
+                self.ranks[rank].stream_sync(0)?;
+            }
         }
         Ok(())
     }
@@ -1552,8 +2172,12 @@ pub(crate) struct ShadowQuiescePatch {
     pub(crate) prev_slots: Vec<Option<u32>>,
     pub(crate) prev_table: Vec<i32>,
     pub(crate) quiesced_slots: Vec<Option<u32>>,
-    pub(crate) quiesced_table: Vec<i32>,
+    pub(crate) quiesced_table: Arc<[i32]>,
 }
+
+/// The distributed rollback vote outlives the controller lock. Occupied
+/// banks share their immutable Phase-0b upload with the Phase-3 repair.
+pub(crate) type ShadowRollbackTables = Vec<(usize, usize, Arc<[i32]>)>;
 
 /// Updated `int32[total_experts]` device redirect table for one `(layer, rank)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1651,7 +2275,7 @@ impl PartialOrd for TopCandidate {
 
 /// Bounded global top-`max_swaps` proposal wrapper ordered so
 /// `BinaryHeap::peek()` holds the **worst** retained swap (lowest marginal EWMA
-/// gain, tie-break highest `(layer, dst_rank, dst_shadow_slot, global_expert_id)`).
+/// gain, tie-break highest `(layer, dst_rank, occupied, dst_shadow_slot, global_expert_id)`).
 struct ProposalHeapEntry {
     swap: ShadowExpertSwap,
 }
@@ -1674,6 +2298,12 @@ impl Ord for ProposalHeapEntry {
             .total_cmp(&self.swap.marginal_ewma_gain)
             .then_with(|| self.swap.layer.cmp(&other.swap.layer))
             .then_with(|| self.swap.dst_rank.cmp(&other.swap.dst_rank))
+            .then_with(|| {
+                self.swap
+                    .evicted_global_expert_id
+                    .is_some()
+                    .cmp(&other.swap.evicted_global_expert_id.is_some())
+            })
             .then_with(|| self.swap.dst_shadow_slot.cmp(&other.swap.dst_shadow_slot))
             .then_with(|| self.swap.global_expert_id.cmp(&other.swap.global_expert_id))
     }
@@ -1695,6 +2325,8 @@ struct ShadowPlanScratch {
     unshadowed: Vec<(f64, u32)>,
     resident_order: Vec<(f64, usize, Option<u32>)>,
     proposal_heap: BinaryHeap<ProposalHeapEntry>,
+    destinations: Vec<(usize, usize, usize, u32)>,
+    patch_order: Vec<usize>,
 }
 
 impl ShadowPlanScratch {
@@ -1704,6 +2336,8 @@ impl ShadowPlanScratch {
             unshadowed: Vec::new(),
             resident_order: Vec::new(),
             proposal_heap: BinaryHeap::new(),
+            destinations: Vec::new(),
+            patch_order: Vec::new(),
         }
     }
 
@@ -1721,6 +2355,10 @@ impl ShadowPlanScratch {
         if self.resident_order.capacity() > EPLB_SCRATCH_RETAIN_CAP {
             self.resident_order.shrink_to(EPLB_SCRATCH_RETAIN_CAP);
         }
+        self.destinations.clear();
+        self.destinations.shrink_to(EPLB_SCRATCH_RETAIN_CAP);
+        self.patch_order.clear();
+        self.patch_order.shrink_to(EPLB_SCRATCH_RETAIN_CAP);
         self.proposal_heap.clear();
         if self.proposal_heap.capacity() > EPLB_SCRATCH_RETAIN_CAP {
             self.proposal_heap.shrink_to(EPLB_SCRATCH_RETAIN_CAP);
@@ -1745,6 +2383,27 @@ fn with_shadow_plan_scratch<R>(f: impl FnOnce(&mut ShadowPlanScratch) -> R) -> R
     })
 }
 
+// Group copies by destination without changing the gain-ordered transfer list.
+// Trim after errors as well as successful validation.
+fn with_ordered_destinations<R>(
+    swaps: &[ShadowExpertSwap],
+    f: impl FnOnce(&[(usize, usize, usize, u32)], &mut Vec<usize>) -> R,
+) -> R {
+    with_shadow_plan_scratch(|scratch| {
+        scratch.destinations.clear();
+        scratch.destinations.extend(
+            swaps
+                .iter()
+                .map(|s| (s.layer, s.dst_rank, s.dst_shadow_slot, s.global_expert_id)),
+        );
+        scratch.destinations.sort_unstable();
+        scratch.patch_order.clear();
+        let result = f(&scratch.destinations, &mut scratch.patch_order);
+        scratch.trim();
+        result
+    })
+}
+
 #[inline(always)]
 fn push_top_k_candidate(heap: &mut BinaryHeap<TopCandidate>, k: usize, cand: TopCandidate) {
     if heap.len() < k {
@@ -1762,6 +2421,10 @@ fn push_top_k_candidate(heap: &mut BinaryHeap<TopCandidate>, k: usize, cand: Top
 struct RankLayerBank {
     /// Resident remote global expert ID in each shadow slot `0..K`.
     slots: Vec<Option<u32>>,
+    /// Cached exact `int32[total_experts]` redirect table for `slots`, kept in
+    /// lockstep with every slot mutation so refresh planning/validation never
+    /// has to rebuild the full table on the critical refresh pause.
+    table: Vec<i32>,
     /// Dense bitset (`1 bit/expert`) mirroring `slots` for O(1) shadowed-expert
     /// membership queries in `observe_routing_window` and `plan_refresh`.
     shadow_mask: Vec<u64>,
@@ -1781,10 +2444,11 @@ struct RankLayerBank {
 }
 
 impl RankLayerBank {
-    fn new(slots: Vec<Option<u32>>, total_experts: usize) -> Self {
+    fn new(slots: Vec<Option<u32>>, table: Vec<i32>, total_experts: usize) -> Self {
         let mask_words = total_experts.div_ceil(64).max(1);
         let mut bank = Self {
             slots,
+            table,
             shadow_mask: vec![0u64; mask_words],
             ewma: vec![0.0; total_experts],
             cumulative_counts: vec![0u64; total_experts],
@@ -1810,15 +2474,18 @@ impl RankLayerBank {
     }
 
     #[inline]
-    fn replace_slots(&mut self, slots: Vec<Option<u32>>) {
+    fn replace_slots(&mut self, slots: Vec<Option<u32>>, table: Vec<i32>) {
         self.slots = slots;
+        self.table = table;
         self.rebuild_shadow_mask();
     }
 
     #[inline]
-    fn clone_slots_from(&mut self, slots: &[Option<u32>]) {
+    fn clone_slots_from(&mut self, slots: &[Option<u32>], table: &[i32]) {
         self.slots.clear();
         self.slots.extend_from_slice(slots);
+        self.table.clear();
+        self.table.extend_from_slice(table);
         self.rebuild_shadow_mask();
     }
 
@@ -1847,6 +2514,7 @@ pub(crate) struct ShadowEplbController {
     total_experts: usize,
     /// Flat `[layer * world_size + rank]` storage.
     banks: Vec<RankLayerBank>,
+    oracle_cache: super::shadow_oracle::ShadowOracleCache,
     refresh_epoch: u64,
     total_swaps_applied: u64,
     total_swap_p2p_bytes: u64,
@@ -1863,7 +2531,6 @@ impl ShadowEplbController {
     ) -> Result<Self> {
         config.validate()?;
         let total_experts = config.total_experts()?;
-        let k = config.shadow_slots_per_rank;
         let mut banks = Vec::with_capacity(config.num_layers * config.world_size);
 
         if let Some(init) = initial_slots {
@@ -1876,6 +2543,7 @@ impl ShadowEplbController {
         }
 
         for layer in 0..config.num_layers {
+            let k = config.slots_for_layer(layer);
             for rank in 0..config.world_size {
                 let slots = if let Some(init) = initial_slots {
                     ensure!(
@@ -1887,22 +2555,23 @@ impl ShadowEplbController {
                     let rank_slots = &init[layer][rank];
                     ensure!(
                         rank_slots.len() == k,
-                        "initial_slots[{layer}][{rank}] len ({}) != shadow_slots_per_rank ({k})",
+                        "initial_slots[{layer}][{rank}] len ({}) != layer budget ({k})",
                         rank_slots.len()
                     );
-                    // Validate ownership + uniqueness up front.
-                    let _ = build_shadow_expert_table(
-                        rank_slots,
-                        rank,
-                        config.world_size,
-                        config.local_experts,
-                        config.expert_layout,
-                    )?;
                     rank_slots.clone()
                 } else {
                     vec![None; k]
                 };
-                banks.push(RankLayerBank::new(slots, total_experts));
+                // Validate ownership + uniqueness up front and retain the exact
+                // redirect table alongside the resident slots.
+                let table = build_shadow_expert_table(
+                    &slots,
+                    rank,
+                    config.world_size,
+                    config.local_experts,
+                    config.expert_layout,
+                )?;
+                banks.push(RankLayerBank::new(slots, table, total_experts));
             }
         }
 
@@ -1910,6 +2579,7 @@ impl ShadowEplbController {
             config,
             total_experts,
             banks,
+            oracle_cache: super::shadow_oracle::ShadowOracleCache::default(),
             refresh_epoch: 0,
             total_swaps_applied: 0,
             total_swap_p2p_bytes: 0,
@@ -1978,6 +2648,7 @@ impl ShadowEplbController {
             self.total_experts
         );
         let idx = self.bank_idx(layer, rank)?;
+        self.oracle_cache.invalidate();
         let alpha = self.config.ewma_alpha;
         let world_size = self.config.world_size;
         let local_experts = self.config.local_experts;
@@ -2096,15 +2767,13 @@ impl ShadowEplbController {
     /// succeeds across all ranks.
     pub(crate) fn plan_refresh(&self) -> Result<ShadowRefreshPlan> {
         let next_epoch = self.refresh_epoch.saturating_add(1);
-        let k = self.config.shadow_slots_per_rank;
-        if k == 0 || self.config.max_swaps_per_refresh == 0 {
+        if self.config.shadow_slots_per_rank == 0 || self.config.max_swaps_per_refresh == 0 {
             return Ok(ShadowRefreshPlan {
                 epoch: next_epoch,
                 ..ShadowRefreshPlan::default()
             });
         }
 
-        let swap_us = self.config.estimated_swap_us();
         let max_swaps = self.config.max_swaps_per_refresh;
         let world_size = self.config.world_size;
         let local_experts = self.config.local_experts;
@@ -2113,7 +2782,6 @@ impl ShadowEplbController {
         let hysteresis_mult = 1.0 + self.config.min_relative_gain;
         let min_remote_share = self.config.min_remote_share;
         let cooldown_windows = self.config.cooldown_windows;
-        let expert_bytes = self.config.expert_bytes;
 
         let proposals: Vec<ShadowExpertSwap> =
             with_shadow_plan_scratch(|scratch| -> Result<Vec<ShadowExpertSwap>> {
@@ -2122,11 +2790,14 @@ impl ShadowEplbController {
                 let mut global_worst_gain = 0.0f64;
 
                 for layer in 0..self.config.num_layers {
+                    let k = self.config.slots_for_layer(layer);
+                    // Skip the wide integer division for layers that never
+                    // contribute a proposal. Ranks share the validated geometry.
+                    let mut transfer = None;
                     for rank in 0..world_size {
                         let bank = &self.banks[layer * world_size + rank];
                         if bank.windows_observed == 0
                             || bank.cumulative_remote_tokens < self.config.min_bank_remote_tokens
-                            || bank.in_cooldown(cooldown_windows)
                         {
                             continue;
                         }
@@ -2134,12 +2805,12 @@ impl ShadowEplbController {
                         // O(K) minimum resident EWMA scan (avoids O(K log K) sort on
                         // banks where no remote candidate can beat hysteresis or the
                         // global top-`max_swaps` gain floor).
-                        let mut has_empty = false;
+                        let mut all_occupied = true;
                         let mut min_evict_ewma = f64::INFINITY;
                         for &slot_ge in &bank.slots {
                             match slot_ge {
                                 None => {
-                                    has_empty = true;
+                                    all_occupied = false;
                                     min_evict_ewma = 0.0;
                                     break;
                                 }
@@ -2151,7 +2822,10 @@ impl ShadowEplbController {
                                 }
                             }
                         }
-                        let all_occupied = !has_empty;
+                        let cooldown_active = bank.in_cooldown(cooldown_windows);
+                        if cooldown_active && all_occupied {
+                            continue;
+                        }
                         let hysteresis_floor = if all_occupied {
                             min_evict_ewma * hysteresis_mult
                         } else {
@@ -2267,7 +2941,7 @@ impl ShadowEplbController {
                         scratch.unshadowed.reverse();
 
                         let min_abs = total_remote_ewma * min_remote_share;
-                        if scratch.unshadowed[0].0 < min_abs {
+                        if all_occupied && scratch.unshadowed[0].0 < min_abs {
                             continue;
                         }
 
@@ -2279,14 +2953,25 @@ impl ShadowEplbController {
                             scratch.resident_order.push((score, slot_idx, ge));
                         }
                         scratch.resident_order.sort_unstable_by(|a, b| {
-                            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                            a.2.is_some()
+                                .cmp(&b.2.is_some())
+                                .then_with(|| a.0.total_cmp(&b.0))
+                                .then_with(|| a.1.cmp(&b.1))
                         });
 
                         let pairs = scratch.unshadowed.len().min(scratch.resident_order.len());
                         for i in 0..pairs {
                             let (cand_ewma, cand_ge) = scratch.unshadowed[i];
                             let (evict_ewma, slot_idx, evicted_ge) = scratch.resident_order[i];
-                            if cand_ewma < min_abs {
+                            // A cooldown bank may still fill empty slots, but it
+                            // never replaces a resident shadow in the same window.
+                            if cooldown_active && evicted_ge.is_some() {
+                                break;
+                            }
+                            // The noise floor bounds replacements of resident
+                            // shadows; filling an empty slot accepts any positive
+                            // candidate because it strictly reduces remote traffic.
+                            if evicted_ge.is_some() && cand_ewma < min_abs {
                                 break;
                             }
                             let beats_hysteresis = match evicted_ge {
@@ -2308,6 +2993,13 @@ impl ShadowEplbController {
                                         .total_cmp(&marginal_gain)
                                         .then_with(|| layer.cmp(&worst.swap.layer))
                                         .then_with(|| rank.cmp(&worst.swap.dst_rank))
+                                        // A tied replacement must not displace a fill
+                                        // from this bank when the global budget binds.
+                                        .then_with(|| {
+                                            evicted_ge
+                                                .is_some()
+                                                .cmp(&worst.swap.evicted_global_expert_id.is_some())
+                                        })
                                         .then_with(|| slot_idx.cmp(&worst.swap.dst_shadow_slot))
                                         .then_with(|| cand_ge.cmp(&worst.swap.global_expert_id));
                                     if ord != Ordering::Less {
@@ -2321,6 +3013,12 @@ impl ShadowEplbController {
                                 local_experts,
                                 layout,
                             )?;
+                            let (expert_bytes, swap_us) = *transfer.get_or_insert_with(|| {
+                                (
+                                    self.config.expert_bytes_for_layer(layer),
+                                    self.config.estimated_swap_us_for_layer(layer),
+                                )
+                            });
                             let entry = ProposalHeapEntry {
                                 swap: ShadowExpertSwap {
                                     layer,
@@ -2375,37 +3073,34 @@ impl ShadowEplbController {
 
         // Materialize exact per-(layer, rank) shadow_local_expert_id patches
         // for every touched bank in deterministic (layer, rank) order.
-        let mut touched: Vec<(usize, usize)> =
-            proposals.iter().map(|s| (s.layer, s.dst_rank)).collect();
-        touched.sort_unstable();
-        touched.dedup();
-
-        let mut table_patches = Vec::with_capacity(touched.len());
-        for (layer, rank) in touched {
-            let mut next_slots = self.banks[layer * self.config.world_size + rank]
-                .slots
-                .clone();
-            for swap in proposals
-                .iter()
-                .filter(|s| s.layer == layer && s.dst_rank == rank)
-            {
-                next_slots[swap.dst_shadow_slot] = Some(swap.global_expert_id);
+        let table_patches = with_ordered_destinations(&proposals, |copies, _| -> Result<_> {
+            let groups = copies.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
+            let mut table_patches = Vec::with_capacity(copies.len());
+            for group in groups {
+                let (layer, rank, _, _) = group[0];
+                let mut next_slots = self.banks[layer * self.config.world_size + rank]
+                    .slots
+                    .clone();
+                for &(_, _, slot, expert) in group {
+                    next_slots[slot] = Some(expert);
+                }
+                let table = build_shadow_expert_table(
+                    &next_slots,
+                    rank,
+                    self.config.world_size,
+                    self.config.local_experts,
+                    self.config.expert_layout,
+                )?;
+                table_patches.push(ShadowTablePatch {
+                    layer,
+                    rank,
+                    slots: next_slots,
+                    shadow_local_expert_id: table,
+                });
             }
-            let table = build_shadow_expert_table(
-                &next_slots,
-                rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
-            table_patches.push(ShadowTablePatch {
-                layer,
-                rank,
-                slots: next_slots,
-                shadow_local_expert_id: table,
-            });
-        }
 
+            Ok(table_patches)
+        })?;
         let total_transfer_bytes = proposals
             .iter()
             .fold(0u64, |acc, s| acc.saturating_add(s.transfer_bytes));
@@ -2426,12 +3121,13 @@ impl ShadowEplbController {
     /// device transfer or mutating host state (`#2375 rev 9336` NOTE 3).
     fn validate_refresh_plan(&self, plan: &ShadowRefreshPlan) -> Result<()> {
         for swap in &plan.swaps {
-            let _ = self.bank_idx(swap.layer, swap.dst_rank)?;
+            let idx = self.bank_idx(swap.layer, swap.dst_rank)?;
+            let k = self.banks[idx].slots.len();
             ensure!(
-                swap.dst_shadow_slot < self.config.shadow_slots_per_rank,
-                "swap shadow slot {} out of bounds (K={})",
+                swap.dst_shadow_slot < k,
+                "swap shadow slot {} out of bounds for layer {} (K={k})",
                 swap.dst_shadow_slot,
-                self.config.shadow_slots_per_rank
+                swap.layer
             );
             let expected_moe_slot = self.config.local_experts + swap.dst_shadow_slot;
             ensure!(
@@ -2460,46 +3156,68 @@ impl ShadowEplbController {
             );
         }
 
-        let mut seen_banks = std::collections::BTreeSet::new();
-        for patch in &plan.table_patches {
-            let idx = self.bank_idx(patch.layer, patch.rank)?;
-            ensure!(
-                seen_banks.insert(idx),
-                "duplicate table patch for (layer={}, rank={})",
-                patch.layer,
-                patch.rank
-            );
-            ensure!(
-                patch.slots.len() == self.config.shadow_slots_per_rank,
-                "table patch ({}, {}) slots len {} != K={}",
-                patch.layer,
-                patch.rank,
-                patch.slots.len(),
-                self.config.shadow_slots_per_rank
-            );
-            ensure!(
-                patch.shadow_local_expert_id.len() == self.total_experts,
-                "table patch ({}, {}) len {} != total_experts {}",
-                patch.layer,
-                patch.rank,
-                patch.shadow_local_expert_id.len(),
-                self.total_experts
-            );
-            let expected_table = build_shadow_expert_table(
-                &patch.slots,
-                patch.rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
-            ensure!(
-                patch.shadow_local_expert_id == expected_table,
-                "table patch ({}, {}) shadow_local_expert_id disagrees with patch.slots",
-                patch.layer,
-                patch.rank
-            );
-        }
-        Ok(())
+        with_ordered_destinations(&plan.swaps, |copies, order| {
+            order.extend(0..plan.table_patches.len());
+            order.sort_unstable_by_key(|&i| {
+                let p = &plan.table_patches[i];
+                (p.layer, p.rank)
+            });
+            let mut groups = copies.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
+            for &i in order.iter() {
+                let patch = &plan.table_patches[i];
+                let idx = self.bank_idx(patch.layer, patch.rank)?;
+                let Some(group) = groups.next() else {
+                    bail!("redirect patch without a matching copy bank");
+                };
+                ensure!(
+                    (group[0].0, group[0].1) == (patch.layer, patch.rank),
+                    "redirect patch bank disagrees with copy destinations"
+                );
+                ensure!(
+                    patch.slots.len() == self.banks[idx].slots.len(),
+                    "table patch ({}, {}) slots len {} != K={}",
+                    patch.layer,
+                    patch.rank,
+                    patch.slots.len(),
+                    self.banks[idx].slots.len()
+                );
+                ensure!(
+                    patch.shadow_local_expert_id.len() == self.total_experts,
+                    "table patch ({}, {}) len {} != total_experts {}",
+                    patch.layer,
+                    patch.rank,
+                    patch.shadow_local_expert_id.len(),
+                    self.total_experts
+                );
+                // Before Phase 0b and after quiescence the targeted slots may
+                // differ. All untargeted slots must still match the resident bank.
+                let mut remaining = group;
+                for (slot, &actual) in patch.slots.iter().enumerate() {
+                    let expected = match remaining.split_first() {
+                        Some((&(_, _, dst, expert), rest)) if dst == slot => {
+                            remaining = rest;
+                            Some(expert)
+                        }
+                        _ => self.banks[idx].slots[slot],
+                    };
+                    ensure!(
+                        actual == expected,
+                        "redirect slot {slot} disagrees with copied weights"
+                    );
+                }
+                ensure!(remaining.is_empty(), "duplicate shadow copy destination");
+                validate_shadow_expert_table_matches_slots(
+                    &patch.shadow_local_expert_id,
+                    &patch.slots,
+                    patch.rank,
+                    self.config.world_size,
+                    self.config.local_experts,
+                    self.config.expert_layout,
+                )?;
+            }
+            ensure!(groups.next().is_none(), "copy bank missing redirect patch");
+            Ok(())
+        })
     }
 
     /// Execute a [`ShadowRefreshPlan`] using the four-phase atomic protocol:
@@ -2564,24 +3282,19 @@ impl ShadowEplbController {
             for ((layer, rank), target_slots) in occupied_by_bank {
                 let idx = self.bank_idx(layer, rank)?;
                 let prev_slots = self.banks[idx].slots.clone();
-                let prev_table = build_shadow_expert_table(
-                    &prev_slots,
-                    rank,
-                    self.config.world_size,
-                    self.config.local_experts,
-                    self.config.expert_layout,
-                )?;
+                let prev_table = self.banks[idx].table.clone();
                 let mut quiesced_slots = prev_slots.clone();
+                let mut quiesced_table = prev_table.clone();
                 for slot in target_slots {
-                    quiesced_slots[slot] = None;
+                    if let Some(ge) = quiesced_slots[slot].take() {
+                        let ge_idx = ge as usize;
+                        ensure!(
+                            ge_idx < quiesced_table.len(),
+                            "shadow slot {slot} on rank {rank} expert {ge} out of table range"
+                        );
+                        quiesced_table[ge_idx] = -1;
+                    }
                 }
-                let quiesced_table = build_shadow_expert_table(
-                    &quiesced_slots,
-                    rank,
-                    self.config.world_size,
-                    self.config.local_experts,
-                    self.config.expert_layout,
-                )?;
                 // Record the bank before the device write: `upload_shadow_table`
                 // may copy the quiesced table and then fail its fence, so the
                 // failing bank must be included in rollback to its pre-quiesce
@@ -2591,7 +3304,7 @@ impl ShadowEplbController {
                     quiesce_err = Some(err);
                     break;
                 }
-                self.banks[idx].clone_slots_from(&quiesced_slots);
+                self.banks[idx].replace_slots(quiesced_slots, quiesced_table);
             }
             if quiesce_err.is_none() {
                 if let Err(err) = backend.sync_all_ranks() {
@@ -2606,7 +3319,7 @@ impl ShadowEplbController {
                         .upload_shadow_table(rb_layer, rb_rank, &rb_table)
                         .is_ok()
                     {
-                        self.banks[idx].replace_slots(rb_slots);
+                        self.banks[idx].replace_slots(rb_slots, rb_table);
                     } else {
                         rollback_errors += 1;
                     }
@@ -2620,22 +3333,6 @@ impl ShadowEplbController {
                 }
                 return Err(err);
             }
-        }
-
-        // Snapshot each patched bank's live pre-Phase-3 redirect table so
-        // Phase 3 can roll back cleanly if a later table upload fails.
-        let mut pre_phase3_tables: Vec<(usize, usize, Vec<i32>)> =
-            Vec::with_capacity(plan.table_patches.len());
-        for patch in &plan.table_patches {
-            let idx = self.bank_idx(patch.layer, patch.rank)?;
-            let table = build_shadow_expert_table(
-                &self.banks[idx].slots,
-                patch.rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
-            pre_phase3_tables.push((patch.layer, patch.rank, table));
         }
 
         // Phase 1: asynchronous P2P expert weight copies.
@@ -2658,11 +3355,12 @@ impl ShadowEplbController {
                 backend.upload_shadow_table(patch.layer, patch.rank, &patch.shadow_local_expert_id)
             {
                 let mut rollback_errors = 0usize;
-                for (rb_layer, rb_rank, rb_table) in
-                    pre_phase3_tables.iter().take(uploaded + 1).rev()
-                {
+                // We hold exclusive access until all uploads succeed. The
+                // banks still contain the post-quiesce, pre-publication bytes.
+                for rb in plan.table_patches[..=uploaded].iter().rev() {
+                    let idx = rb.layer * self.config.world_size + rb.rank;
                     if backend
-                        .upload_shadow_table(*rb_layer, *rb_rank, rb_table)
+                        .upload_shadow_table(rb.layer, rb.rank, &self.banks[idx].table)
                         .is_err()
                     {
                         rollback_errors += 1;
@@ -2684,7 +3382,7 @@ impl ShadowEplbController {
         for patch in &plan.table_patches {
             let idx = self.bank_idx(patch.layer, patch.rank)?;
             let bank = &mut self.banks[idx];
-            bank.clone_slots_from(&patch.slots);
+            bank.clone_slots_from(&patch.slots, &patch.shadow_local_expert_id);
             bank.last_swap_window = Some(bank.windows_observed);
         }
         self.refresh_epoch = plan.epoch;
@@ -2736,24 +3434,15 @@ impl ShadowEplbController {
         for ((layer, rank), target_slots) in occupied_by_bank {
             let idx = self.bank_idx(layer, rank)?;
             let prev_slots = self.banks[idx].slots.clone();
-            let prev_table = build_shadow_expert_table(
-                &prev_slots,
-                rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
+            let prev_table = self.banks[idx].table.clone();
             let mut quiesced_slots = prev_slots.clone();
+            let mut quiesced_table: Arc<[i32]> = Arc::from(prev_table.as_slice());
+            let redirects = Arc::make_mut(&mut quiesced_table);
             for slot in target_slots {
-                quiesced_slots[slot] = None;
+                if let Some(ge) = quiesced_slots[slot].take() {
+                    redirects[ge as usize] = -1;
+                }
             }
-            let quiesced_table = build_shadow_expert_table(
-                &quiesced_slots,
-                rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
             out.push(ShadowQuiescePatch {
                 layer,
                 rank,
@@ -2770,9 +3459,41 @@ impl ShadowEplbController {
     /// controller residency stays in exact parity with device memory if Phase 1/2
     /// subsequently aborts.
     pub(crate) fn apply_quiesced_patches(&mut self, patches: &[ShadowQuiescePatch]) -> Result<()> {
+        // A failed vote restores every device table. Reject the entire batch
+        // before mutating even one host bank, including on a bad final patch.
+        let mut previous = None;
         for p in patches {
             let idx = self.bank_idx(p.layer, p.rank)?;
-            self.banks[idx].clone_slots_from(&p.quiesced_slots);
+            let bank = &self.banks[idx];
+            ensure!(
+                previous.is_none_or(|last| last < idx),
+                "unordered or duplicate quiesce bank"
+            );
+            previous = Some(idx);
+            ensure!(
+                p.prev_slots == bank.slots && p.prev_table == bank.table,
+                "stale quiesce patch for bank {idx}"
+            );
+            ensure!(
+                p.quiesced_slots.len() == bank.slots.len()
+                    && p.quiesced_slots
+                        .iter()
+                        .zip(&bank.slots)
+                        .all(|(new, old)| new.is_none() || new == old),
+                "quiesce patch must only clear resident slots in bank {idx}"
+            );
+            validate_shadow_expert_table_matches_slots(
+                &p.quiesced_table,
+                &p.quiesced_slots,
+                p.rank,
+                self.config.world_size,
+                self.config.local_experts,
+                self.config.expert_layout,
+            )?;
+        }
+        for p in patches {
+            let idx = p.layer * self.config.world_size + p.rank;
+            self.banks[idx].clone_slots_from(&p.quiesced_slots, &p.quiesced_table);
         }
         Ok(())
     }
@@ -2784,24 +3505,19 @@ impl ShadowEplbController {
         &self,
         plan: &ShadowRefreshPlan,
         quiesce_patches: &[ShadowQuiescePatch],
-    ) -> Result<Vec<(usize, usize, Vec<i32>)>> {
+    ) -> Result<ShadowRollbackTables> {
         let mut out = Vec::with_capacity(plan.table_patches.len());
         for patch in &plan.table_patches {
-            if let Some(qp) = quiesce_patches
-                .iter()
-                .find(|q| q.layer == patch.layer && q.rank == patch.rank)
-            {
-                out.push((patch.layer, patch.rank, qp.quiesced_table.clone()));
-                continue;
-            }
-            let idx = self.bank_idx(patch.layer, patch.rank)?;
-            let table = build_shadow_expert_table(
-                &self.banks[idx].slots,
-                patch.rank,
-                self.config.world_size,
-                self.config.local_experts,
-                self.config.expert_layout,
-            )?;
+            // Quiesce patches come from the ordered bank map; plan patches
+            // may arrive in any order and retain their original upload order.
+            let key = (patch.layer, patch.rank);
+            let table = match quiesce_patches.binary_search_by_key(&key, |q| (q.layer, q.rank)) {
+                Ok(i) => Arc::clone(&quiesce_patches[i].quiesced_table),
+                Err(_) => {
+                    let idx = self.bank_idx(patch.layer, patch.rank)?;
+                    Arc::from(self.banks[idx].table.as_slice())
+                }
+            };
             out.push((patch.layer, patch.rank, table));
         }
         Ok(out)
@@ -2833,7 +3549,7 @@ impl ShadowEplbController {
         for patch in &plan.table_patches {
             let idx = self.bank_idx(patch.layer, patch.rank)?;
             let bank = &mut self.banks[idx];
-            bank.clone_slots_from(&patch.slots);
+            bank.clone_slots_from(&patch.slots, &patch.shadow_local_expert_id);
             bank.last_swap_window = Some(bank.windows_observed);
         }
         self.refresh_epoch = plan.epoch;
@@ -2872,6 +3588,7 @@ impl ShadowEplbController {
         if rank >= self.config.world_size {
             return;
         }
+        self.oracle_cache.invalidate();
         for layer in 0..self.config.num_layers {
             let idx = layer * self.config.world_size + rank;
             if let Some(bank) = self.banks.get_mut(idx) {
@@ -2889,20 +3606,22 @@ impl ShadowEplbController {
     /// uniform `K = 1/2/4/8/16`, and elastic waterfill `K_l ∈ [0, 16]` for
     /// `K_avg = 1/2/4/8`) from cumulative `(layer, rank)` routing histograms.
     #[must_use]
-    pub(crate) fn oracle_report(&self) -> super::shadow_oracle::ShadowOracleReport {
-        super::shadow_oracle::compute_shadow_oracle_report(
-            self.banks.iter().enumerate().map(|(idx, bank)| {
+    pub(crate) fn oracle_report(&mut self) -> &super::shadow_oracle::ShadowOracleReport {
+        let config = &self.config;
+        let banks = &self.banks;
+        self.oracle_cache.get_or_compute(
+            banks.iter().enumerate().map(|(idx, bank)| {
                 (
-                    idx / self.config.world_size,
-                    idx % self.config.world_size,
+                    idx / config.world_size,
+                    idx % config.world_size,
                     bank.cumulative_counts.as_slice(),
                 )
             }),
-            self.config.num_layers,
-            self.config.world_size,
-            self.config.local_experts,
-            self.config.shadow_slots_per_rank,
-            self.config.expert_layout,
+            config.num_layers,
+            config.world_size,
+            config.local_experts,
+            |layer| config.slots_for_layer(layer),
+            config.expert_layout,
         )
     }
 
@@ -2910,40 +3629,33 @@ impl ShadowEplbController {
     /// routed token deflection across all `(layer, rank)` banks had each bank
     /// shadowed its exact top-`K` hottest remote experts over the observed
     /// cumulative histograms.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn oracle_topk_remote_deflected_bps(&self) -> u32 {
-        compute_oracle_topk_remote_deflected_bps(
-            self.banks.iter().enumerate().map(|(idx, bank)| {
-                (
-                    idx % self.config.world_size,
-                    bank.cumulative_counts.as_slice(),
-                )
-            }),
-            self.config.world_size,
-            self.config.local_experts,
-            self.config.shadow_slots_per_rank,
-            self.config.expert_layout,
-        )
+    pub(crate) fn oracle_topk_remote_deflected_bps(&mut self) -> u32 {
+        self.oracle_report().active_topk_bps
     }
 
     /// Snapshot live controller configuration and cumulative refresh counters
     /// for boot reporting and `/health`.
     #[must_use]
     pub(crate) fn health_snapshot(
-        &self,
+        &mut self,
         planes_per_layer: usize,
         bytes_per_expert_layer: u64,
+        live_oracle: Option<&super::shadow_oracle::ShadowOracleReport>,
     ) -> ShadowEplbHealthSnapshot {
         let (populated_slots, total_slots) = self.populated_slot_counts();
-        let shadow_vram_bytes_per_rank = compute_shadow_vram_bytes_per_rank(
-            self.config.num_layers,
-            self.config.world_size,
-            self.config.local_experts,
-            self.config.shadow_slots_per_rank,
+        let shadow_vram_bytes_per_rank = self.config.shadow_vram_bytes_per_rank(
+            total_slots / self.config.world_size,
             bytes_per_expert_layer,
         );
-        let oracle = self.oracle_report();
+        let oracle = match live_oracle {
+            Some(report) => report,
+            None => self.oracle_report(),
+        };
+        let oracle_topk_remote_deflected_bps = oracle.active_topk_bps;
+        let oracle_curve = oracle.curve;
+        let elastic_active_k_layer_alloc = oracle.elastic_active_k_layer_alloc.clone();
         ShadowEplbHealthSnapshot {
             mode: EpShadowMode::Auto,
             selection: None,
@@ -2962,20 +3674,17 @@ impl ShadowEplbController {
             total_swap_p2p_bytes: self.total_swap_p2p_bytes,
             static_only_reason: None,
             routing: ShadowRoutingSummary {
-                oracle_topk_remote_deflected_bps: oracle.active_topk_bps,
-                oracle_curve: oracle.curve,
+                oracle_topk_remote_deflected_bps,
+                oracle_curve,
                 ..ShadowRoutingSummary::default()
             },
-            elastic_active_k_layer_alloc: oracle.elastic_active_k_layer_alloc,
+            elastic_active_k_layer_alloc,
         }
     }
 }
 
-/// Compute hindsight oracle top-`K` remote deflection (`0..=10_000` bps) over
-/// an iterator of `(rank, cumulative_counts)` banks.
-///
-/// Works identically for both `AdaptiveReady` (`ShadowEplbController`) and
-/// `StaticOnly` probe fallback (when weight planes are unnamed/CSF/LCM).
+/// Independent uniform-K reference for the multi-budget oracle tests.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn compute_oracle_topk_remote_deflected_bps<'a>(
     banks: impl IntoIterator<Item = (usize, &'a [u64])>,
@@ -3042,1920 +3751,9 @@ pub(crate) fn compute_oracle_topk_remote_deflected_bps<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// In-memory mock P2P backend storing synthetic per-expert payloads across
-    /// `[layer][rank][local_slot]` and `int32[total_experts]` shadow tables,
-    /// enforcing strict phase ordering (no table upload before sync).
-    struct MockShadowP2pBackend {
-        world_size: usize,
-        local_experts: usize,
-        layout: EpExpertLayout,
-        /// `weights[layer][rank][local_slot]` holds the unique global expert ID
-        /// tag copied into that weight slot (representing its 18.8 MB payload).
-        weights: Vec<Vec<Vec<i32>>>,
-        /// Staged copies awaiting `sync_all_ranks`.
-        pending_copies: Vec<ShadowExpertSwap>,
-        /// Active device `shadow_local_expert_id[layer][rank]`.
-        tables: Vec<Vec<Vec<i32>>>,
-        fail_on_copy_index: Option<usize>,
-        fail_on_upload_index: Option<usize>,
-        fail_after_write_upload_index: Option<usize>,
-        immediate_copy_write: bool,
-        copies_attempted: usize,
-        sync_calls: usize,
-        table_uploads: usize,
-    }
-
-    impl MockShadowP2pBackend {
-        fn new(cfg: &ShadowEplbConfig) -> Self {
-            let total_experts = cfg.total_experts().unwrap();
-            let total_local = cfg.local_experts + cfg.shadow_slots_per_rank;
-            let mut weights = Vec::with_capacity(cfg.num_layers);
-            let mut tables = Vec::with_capacity(cfg.num_layers);
-            for _layer in 0..cfg.num_layers {
-                let mut layer_w = Vec::with_capacity(cfg.world_size);
-                let mut layer_t = Vec::with_capacity(cfg.world_size);
-                for rank in 0..cfg.world_size {
-                    let mut rank_w = vec![-1i32; total_local];
-                    for (slot, entry) in rank_w.iter_mut().enumerate().take(cfg.local_experts) {
-                        let ge = match cfg.expert_layout {
-                            EpExpertLayout::Interleaved => slot * cfg.world_size + rank,
-                            EpExpertLayout::Contiguous => rank * cfg.local_experts + slot,
-                        };
-                        *entry = ge as i32;
-                    }
-                    layer_w.push(rank_w);
-                    layer_t.push(vec![-1i32; total_experts]);
-                }
-                weights.push(layer_w);
-                tables.push(layer_t);
-            }
-            Self {
-                world_size: cfg.world_size,
-                local_experts: cfg.local_experts,
-                layout: cfg.expert_layout,
-                weights,
-                pending_copies: Vec::new(),
-                tables,
-                fail_on_copy_index: None,
-                fail_on_upload_index: None,
-                fail_after_write_upload_index: None,
-                immediate_copy_write: false,
-                copies_attempted: 0,
-                sync_calls: 0,
-                table_uploads: 0,
-            }
-        }
-
-        /// Assert every active redirect entry in every `(layer, rank)` table
-        /// points to a local weight slot carrying that exact expert's payload.
-        fn assert_tables_match_resident_weights(&self) {
-            for (layer, layer_tables) in self.tables.iter().enumerate() {
-                for (rank, table) in layer_tables.iter().enumerate() {
-                    for (ge, &mapped) in table.iter().enumerate() {
-                        if mapped == -1 {
-                            continue;
-                        }
-                        let slot = mapped as usize;
-                        assert!(
-                            slot >= self.local_experts,
-                            "mapped slot {slot} must be in shadow region"
-                        );
-                        let (owner, _) = native_expert_owner_and_slot(
-                            ge as u32,
-                            self.world_size,
-                            self.local_experts,
-                            self.layout,
-                        )
-                        .unwrap();
-                        assert_ne!(owner, rank, "shadow table must not map native expert {ge}");
-                        assert_eq!(
-                            self.weights[layer][rank][slot], ge as i32,
-                            "layer={layer} rank={rank} slot={slot} weight tag mismatch for expert {ge}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    impl ShadowP2pBackend for MockShadowP2pBackend {
-        fn copy_expert_peer_async(&mut self, swap: &ShadowExpertSwap) -> Result<()> {
-            let idx = self.copies_attempted;
-            self.copies_attempted += 1;
-            if self.fail_on_copy_index == Some(idx) {
-                bail!("injected PCIe P2P copy failure at swap #{idx}");
-            }
-            let src_payload = self.weights[swap.layer][swap.src_rank][swap.src_native_slot];
-            ensure!(
-                src_payload == swap.global_expert_id as i32,
-                "source slot payload mismatch: expected {}, got {src_payload}",
-                swap.global_expert_id
-            );
-            if self.immediate_copy_write {
-                // Simulate real GPU async DMA mutating destination HBM before
-                // a subsequent copy fails (`rev 9336` NOTE 1).
-                self.weights[swap.layer][swap.dst_rank][swap.dst_local_moe_slot] = src_payload;
-            }
-            self.pending_copies.push(swap.clone());
-            Ok(())
-        }
-
-        fn sync_all_ranks(&mut self) -> Result<()> {
-            self.sync_calls += 1;
-            for swap in self.pending_copies.drain(..) {
-                let payload = self.weights[swap.layer][swap.src_rank][swap.src_native_slot];
-                self.weights[swap.layer][swap.dst_rank][swap.dst_local_moe_slot] = payload;
-            }
-            Ok(())
-        }
-
-        fn upload_shadow_table(
-            &mut self,
-            layer: usize,
-            rank: usize,
-            shadow_local_expert_id: &[i32],
-        ) -> Result<()> {
-            ensure!(
-                self.pending_copies.is_empty(),
-                "upload_shadow_table called before sync_all_ranks drained pending P2P copies"
-            );
-            let idx = self.table_uploads;
-            self.table_uploads += 1;
-            if self.fail_on_upload_index == Some(idx) {
-                bail!("injected shadow table upload failure at upload #{idx}");
-            }
-            self.tables[layer][rank].copy_from_slice(shadow_local_expert_id);
-            if self.fail_after_write_upload_index == Some(idx) {
-                bail!("injected shadow table post-write upload failure at upload #{idx}");
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn ownership_and_shadow_table_match_b12x_interleaved_and_contiguous_layouts() {
-        // Interleaved: owner = ge % W, native_slot = ge / W
-        assert_eq!(
-            native_expert_owner_and_slot(0, 4, 96, EpExpertLayout::Interleaved).unwrap(),
-            (0, 0)
-        );
-        assert_eq!(
-            native_expert_owner_and_slot(7, 4, 96, EpExpertLayout::Interleaved).unwrap(),
-            (3, 1)
-        );
-        // Contiguous: owner = ge / L, native_slot = ge % L
-        assert_eq!(
-            native_expert_owner_and_slot(96, 4, 96, EpExpertLayout::Contiguous).unwrap(),
-            (1, 0)
-        );
-        assert_eq!(
-            native_expert_owner_and_slot(383, 4, 96, EpExpertLayout::Contiguous).unwrap(),
-            (3, 95)
-        );
-
-        let table = build_shadow_expert_table(
-            &[Some(1), Some(6), None, Some(11)],
-            0,
-            4,
-            96,
-            EpExpertLayout::Interleaved,
-        )
-        .unwrap();
-        assert_eq!(table.len(), 384);
-        assert_eq!(table[1], 96);
-        assert_eq!(table[6], 97);
-        assert_eq!(table[11], 99);
-        assert_eq!(table[0], -1);
-
-        // Rejects native expert in shadow bank.
-        let err = build_shadow_expert_table(&[Some(4)], 0, 4, 96, EpExpertLayout::Interleaved)
-            .unwrap_err();
-        assert!(err.to_string().contains("native expert 4"), "{err}");
-    }
-
-    #[test]
-    fn p2p_copy_failure_leaves_redirect_tables_and_controller_unchanged() {
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        cfg.max_swaps_per_refresh = 2;
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-        backend.fail_on_copy_index = Some(1);
-
-        let mut counts = vec![1u64; 384];
-        counts[1] = 1_000;
-        counts[2] = 900;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-
-        let plan = ctrl.plan_refresh().unwrap();
-        assert_eq!(plan.swaps.len(), 2);
-        let err = ctrl.apply_refresh_plan(&plan, &mut backend).unwrap_err();
-        assert!(err.to_string().contains("injected PCIe P2P copy failure"));
-        // Copy #0 was enqueued before copy #1 failed, so apply_refresh_plan
-        // drains the async DMA stream before returning, without publishing any table.
-        assert_eq!(backend.sync_calls, 1);
-        assert_eq!(backend.table_uploads, 0);
-        assert_eq!(ctrl.refresh_epoch(), 0);
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[None, None]);
-        assert!(backend.tables[0][0].iter().all(|&v| v == -1));
-        backend.assert_tables_match_resident_weights();
-
-        // Retry after clearing fault commits cleanly.
-        backend.fail_on_copy_index = None;
-        let receipt = ctrl.apply_refresh_plan(&plan, &mut backend).unwrap();
-        assert_eq!(receipt.swaps_applied, 2);
-        assert_eq!(receipt.tables_uploaded, 1);
-        assert_eq!(ctrl.refresh_epoch(), 1);
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(2)]);
-        backend.assert_tables_match_resident_weights();
-    }
-
-    #[test]
-    fn hysteresis_and_cooldown_prevent_swap_thrashing_under_noise() {
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(1);
-        cfg.num_layers = 1;
-        cfg.ewma_alpha = 1.0;
-        cfg.min_relative_gain = 0.20;
-        cfg.cooldown_windows = 2;
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-
-        // Window 1: expert 1 wins shadow slot 0 on rank 0.
-        let mut counts = vec![1u64; 384];
-        counts[1] = 1_000;
-        counts[2] = 950;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        let plan1 = ctrl.plan_refresh().unwrap();
-        assert_eq!(plan1.swaps.len(), 1);
-        assert_eq!(plan1.swaps[0].global_expert_id, 1);
-        ctrl.apply_refresh_plan(&plan1, &mut backend).unwrap();
-
-        // Window 2: expert 2 jumps to 1_500 (+50%), still blocked by cooldown (1 < 2).
-        counts[1] = 1_000;
-        counts[2] = 1_500;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        assert!(ctrl.plan_refresh().unwrap().is_empty());
-
-        // Window 3: cooldown cleared, but expert 2 only +10% above expert 1 -> blocked by 20% hysteresis.
-        counts[1] = 1_000;
-        counts[2] = 1_100;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        assert!(ctrl.plan_refresh().unwrap().is_empty());
-
-        // Window 4: expert 2 surges to +30% -> clean swap from expert 1 to expert 2.
-        counts[1] = 1_000;
-        counts[2] = 1_300;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        let plan4 = ctrl.plan_refresh().unwrap();
-        assert_eq!(plan4.swaps.len(), 1);
-        assert_eq!(plan4.swaps[0].evicted_global_expert_id, Some(1));
-        assert_eq!(plan4.swaps[0].global_expert_id, 2);
-        ctrl.apply_refresh_plan(&plan4, &mut backend).unwrap();
-        backend.assert_tables_match_resident_weights();
-    }
-
-    #[test]
-    fn dsv41_40_layer_regime_shift_adapts_within_pcie_budget_and_cuts_remote_wire_traffic() {
-        // Full DeepSeek-V4.1 40-layer x 4-rank x 384-expert geometry with K=4 shadow slots.
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(4);
-        cfg.ewma_alpha = 0.50;
-        cfg.cooldown_windows = 1;
-        cfg.max_swaps_per_refresh = 16; // <= 11.2 ms max wave-boundary budget
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-
-        // Regime A (Coding): each rank's hottest 4 remote experts are deterministic
-        // per layer; seed initial static shadow slots on Regime A.
-        let regime_counts = |layer: usize, rank: usize, hot_base: usize| -> Vec<u64> {
-            let mut c = vec![10u64; 384];
-            let mut assigned = 0usize;
-            let mut probe = (hot_base + layer * 7) % 384;
-            while assigned < 4 {
-                if probe % 4 != rank {
-                    c[probe] = 600 - (assigned as u64) * 40;
-                    assigned += 1;
-                }
-                probe = (probe + 1) % 384;
-            }
-            c
-        };
-
-        // Converge on Regime A (40 layers * 4 ranks * 4 slots = 640 total shadow slots).
-        for _step in 0..45 {
-            for layer in 0..40 {
-                for rank in 0..4 {
-                    let c = regime_counts(layer, rank, 0);
-                    ctrl.observe_routing_window(layer, rank, &c).unwrap();
-                }
-            }
-            let plan = ctrl.plan_refresh().unwrap();
-            assert!(plan.swaps.len() <= cfg.max_swaps_per_refresh);
-            assert!(
-                plan.total_estimated_transfer_us
-                    <= (cfg.max_swaps_per_refresh as u64) * cfg.estimated_swap_us()
-            );
-            if !plan.is_empty() {
-                ctrl.apply_refresh_plan(&plan, &mut backend).unwrap();
-            }
-        }
-        backend.assert_tables_match_resident_weights();
-
-        // Measure static Regime-A shadow table immediately after workload shifts
-        // to Regime B (Math, disjoint hot experts starting at offset +160).
-        let mut static_remote: u64 = 0;
-        let mut static_deflected: u64 = 0;
-        for layer in 0..40 {
-            for rank in 0..4 {
-                let c = regime_counts(layer, rank, 160);
-                let m = ctrl.observe_routing_window(layer, rank, &c).unwrap();
-                static_remote += m.remote_routed_tokens;
-                static_deflected += m.shadow_hit_tokens;
-            }
-        }
-        let static_bps = (u128::from(static_deflected) * 10_000 / u128::from(static_remote)) as u32;
-
-        // Adapt online across Regime B windows within strict swap budget.
-        for _step in 0..45 {
-            for layer in 0..40 {
-                for rank in 0..4 {
-                    let c = regime_counts(layer, rank, 160);
-                    ctrl.observe_routing_window(layer, rank, &c).unwrap();
-                }
-            }
-            let plan = ctrl.plan_refresh().unwrap();
-            assert!(plan.swaps.len() <= cfg.max_swaps_per_refresh);
-            if !plan.is_empty() {
-                ctrl.apply_refresh_plan(&plan, &mut backend).unwrap();
-            }
-        }
-        backend.assert_tables_match_resident_weights();
-
-        let mut adapted_remote: u64 = 0;
-        let mut adapted_deflected: u64 = 0;
-        for layer in 0..40 {
-            for rank in 0..4 {
-                let c = regime_counts(layer, rank, 160);
-                let m = ctrl.observe_routing_window(layer, rank, &c).unwrap();
-                adapted_remote += m.remote_routed_tokens;
-                adapted_deflected += m.shadow_hit_tokens;
-            }
-        }
-        let adapted_bps =
-            (u128::from(adapted_deflected) * 10_000 / u128::from(adapted_remote)) as u32;
-
-        // Static Regime-A table drops to background noise (< 3% deflected) on
-        // Regime B; online EPLB recovers to > 40% remote PCIe traffic deflected
-        // with zero CUDA-graph recapture.
-        assert!(
-            static_bps < 300,
-            "expected static Regime-A table to miss on Regime B, got {static_bps} bps"
-        );
-        assert!(
-            adapted_bps > 4_000,
-            "expected online EPLB to deflect > 40% remote PCIe traffic on Regime B, got {adapted_bps} bps"
-        );
-        // Steady-state after full convergence: zero spurious swaps.
-        assert!(ctrl.plan_refresh().unwrap().is_empty());
-    }
-
-    #[test]
-    fn b12x_ep_shadow_python_oracle_fixture_parity() {
-        // Independent oracle vectors generated directly by running
-        // `flashinfer/experimental/b12x/comm/pcie/_ep_shadow.py`
-        // (`up-flashinfer-lil@4b44cb2d7`) for W=4, L=4 (`total=16`).
-        let interleaved_owners: [(usize, usize); 16] = [
-            (0, 0),
-            (1, 0),
-            (2, 0),
-            (3, 0),
-            (0, 1),
-            (1, 1),
-            (2, 1),
-            (3, 1),
-            (0, 2),
-            (1, 2),
-            (2, 2),
-            (3, 2),
-            (0, 3),
-            (1, 3),
-            (2, 3),
-            (3, 3),
-        ];
-        let contiguous_owners: [(usize, usize); 16] = [
-            (0, 0),
-            (0, 1),
-            (0, 2),
-            (0, 3),
-            (1, 0),
-            (1, 1),
-            (1, 2),
-            (1, 3),
-            (2, 0),
-            (2, 1),
-            (2, 2),
-            (2, 3),
-            (3, 0),
-            (3, 1),
-            (3, 2),
-            (3, 3),
-        ];
-        for ge in 0..16u32 {
-            assert_eq!(
-                native_expert_owner_and_slot(ge, 4, 4, EpExpertLayout::Interleaved).unwrap(),
-                interleaved_owners[ge as usize]
-            );
-            assert_eq!(
-                native_expert_owner_and_slot(ge, 4, 4, EpExpertLayout::Contiguous).unwrap(),
-                contiguous_owners[ge as usize]
-            );
-        }
-
-        // Exact `_ep_shadow.build_shadow_expert_map` outputs for both layouts.
-        assert_eq!(
-            build_shadow_expert_table(&[Some(12), Some(7)], 1, 4, 4, EpExpertLayout::Interleaved)
-                .unwrap(),
-            vec![-1, -1, -1, -1, -1, -1, -1, 5, -1, -1, -1, -1, 4, -1, -1, -1]
-        );
-        assert_eq!(
-            build_shadow_expert_table(
-                &[Some(0), Some(1), Some(3)],
-                2,
-                4,
-                4,
-                EpExpertLayout::Interleaved
-            )
-            .unwrap(),
-            vec![4, 5, -1, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-        );
-        assert_eq!(
-            build_shadow_expert_table(&[Some(13), Some(9)], 1, 4, 4, EpExpertLayout::Contiguous)
-                .unwrap(),
-            vec![-1, -1, -1, -1, -1, -1, -1, -1, -1, 5, -1, -1, -1, 4, -1, -1]
-        );
-        assert_eq!(
-            build_shadow_expert_table(
-                &[Some(0), Some(1), Some(2)],
-                2,
-                4,
-                4,
-                EpExpertLayout::Contiguous
-            )
-            .unwrap(),
-            vec![4, 5, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
-        );
-    }
-
-    #[test]
-    fn occupied_slot_phase1_failure_pre_quiesces_and_prevents_live_weight_corruption() {
-        // Reproduces `#2375 rev 9336` NOTE 1: occupied slots [Some(1), Some(2)]
-        // are overwritten by [Some(5), Some(6)] while immediate async DMA writes
-        // slot 0 and fails on slot 1. Pre-quiesce must clear both occupied target
-        // slots to `-1` before Phase 1 so device tables never point at overwritten HBM.
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        cfg.ewma_alpha = 1.0;
-        cfg.cooldown_windows = 0;
-        cfg.max_swaps_per_refresh = 2;
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-        backend.immediate_copy_write = true;
-
-        // First populate slots [Some(1), Some(2)].
-        let mut counts = vec![1u64; 384];
-        counts[1] = 1_000;
-        counts[2] = 900;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        let p1 = ctrl.plan_refresh().unwrap();
-        ctrl.apply_refresh_plan(&p1, &mut backend).unwrap();
-        backend.assert_tables_match_resident_weights();
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(2)]);
-
-        // Now shift demand to experts 5 and 6, and inject a Phase-1 failure on the 2nd swap.
-        counts[1] = 10;
-        counts[2] = 10;
-        counts[5] = 2_000;
-        counts[6] = 1_800;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        let p2 = ctrl.plan_refresh().unwrap();
-        assert_eq!(p2.swaps.len(), 2);
-        backend.fail_on_copy_index = Some(backend.copies_attempted + 1);
-
-        let err = ctrl.apply_refresh_plan(&p2, &mut backend).unwrap_err();
-        assert!(err.to_string().contains("injected PCIe P2P copy failure"));
-        // Even though copy #0 immediately overwrote slot 0's weight tag in HBM,
-        // Phase-0 quiesce disabled both occupied target slots before Phase 1!
-        backend.assert_tables_match_resident_weights();
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[None, None]);
-        assert!(backend.tables[0][0].iter().all(|&v| v == -1));
-    }
-
-    #[test]
-    fn phase3_partial_upload_failure_rolls_back_earlier_device_tables() {
-        // Reproduces `#2375 rev 9336` NOTE 2: two ranks get table patches in Phase 3;
-        // the 2nd upload fails -> 1st upload must roll back cleanly to pre-Phase-3 state.
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(1);
-        cfg.num_layers = 1;
-        cfg.max_swaps_per_refresh = 2;
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-
-        let mut c0 = vec![1u64; 384];
-        c0[1] = 1_000;
-        let mut c1 = vec![1u64; 384];
-        c1[2] = 1_000;
-        ctrl.observe_routing_window(0, 0, &c0).unwrap();
-        ctrl.observe_routing_window(0, 1, &c1).unwrap();
-
-        let plan = ctrl.plan_refresh().unwrap();
-        assert_eq!(plan.table_patches.len(), 2);
-        // Fail the 2nd Phase-3 upload (index 1).
-        backend.fail_on_upload_index = Some(1);
-        let err = ctrl.apply_refresh_plan(&plan, &mut backend).unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("injected shadow table upload failure"));
-        assert_eq!(ctrl.refresh_epoch(), 0);
-        // Both ranks' device tables must be rolled back to all `-1`, matching host.
-        assert!(backend.tables[0][0].iter().all(|&v| v == -1));
-        assert!(backend.tables[0][1].iter().all(|&v| v == -1));
-        backend.assert_tables_match_resident_weights();
-    }
-
-    #[test]
-    fn malformed_plan_rejected_before_any_device_transfer_and_memory_table_validates() {
-        // Reproduces `#2375 rev 9336` NOTE 3: malformed table_patch slots or
-        // mismatched table bytes fail closed before any copy or upload.
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), None).unwrap();
-        let mut backend = MockShadowP2pBackend::new(&cfg);
-
-        let mut counts = vec![1u64; 384];
-        counts[1] = 1_000;
-        ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        let mut bad_plan = ctrl.plan_refresh().unwrap();
-        // Corrupt patch.slots to contain out-of-range expert ID 9999.
-        bad_plan.table_patches[0].slots[0] = Some(9_999);
-        assert!(ctrl.apply_refresh_plan(&bad_plan, &mut backend).is_err());
-        assert_eq!(backend.copies_attempted, 0);
-        assert_eq!(backend.table_uploads, 0);
-
-        // Corrupt shadow_local_expert_id to disagree with valid slots.
-        let mut bad_table = ctrl.plan_refresh().unwrap();
-        bad_table.table_patches[0].shadow_local_expert_id[1] = -1;
-        assert!(ctrl.apply_refresh_plan(&bad_table, &mut backend).is_err());
-        assert_eq!(backend.copies_attempted, 0);
-        assert_eq!(backend.table_uploads, 0);
-
-        // Verify `ShadowEplbConfig::from_parallelism` and `ShadowRankMemoryTable`
-        // multi-plane VA resolution & bounds validation (`rev 9336` NOTE 5).
-        let shadow = ember_core::EpShadowContract::new(
-            4,
-            ember_core::EpShadowSelection::RouterCorrectionBias,
-            None,
-        )
-        .unwrap();
-        let par = ParallelismContract::dp_ep(
-            4,
-            ember_core::EpCodec::Mxfp8,
-            ember_core::EpCodec::Bf16,
-            EpExpertLayout::Interleaved,
-            false,
-        )
-        .unwrap()
-        .with_ep_shadow(Some(shadow))
-        .unwrap();
-        let derived = ShadowEplbConfig::from_parallelism(&par, 1, 96)
-            .unwrap()
-            .expect("shadow config derived");
-        assert_eq!(derived.shadow_slots_per_rank, 4);
-        assert_eq!(derived.world_size, 4);
-
-        let mut bindings = Vec::new();
-        for rank in 0..4 {
-            bindings.push(ShadowLayerRankBinding {
-                layer: 0,
-                rank,
-                ctx: 0x100 + rank as u64,
-                stream: 0x200 + rank as u64,
-                planes: vec![
-                    ShadowExpertPlaneSpan {
-                        base_va: 0x1000_0000 + (rank as u64) * 0x100_0000,
-                        expert_stride_bytes: 16_384,
-                        num_slots: 100,
-                    },
-                    ShadowExpertPlaneSpan {
-                        base_va: 0x2000_0000 + (rank as u64) * 0x100_0000,
-                        expert_stride_bytes: 2_048,
-                        num_slots: 100,
-                    },
-                ],
-                shadow_table_va: 0x3000_0000 + (rank as u64) * 0x10_0000,
-                shadow_table_bytes: 384 * 4,
-            });
-        }
-        let table = ShadowRankMemoryTable::new(&derived, bindings).unwrap();
-        assert_eq!(table.min_slots(), 100);
-        assert_eq!(table.total_experts(), 384);
-
-        let swap = ShadowExpertSwap {
-            layer: 0,
-            dst_rank: 0,
-            src_rank: 1,
-            src_native_slot: 3,
-            dst_shadow_slot: 2,
-            dst_local_moe_slot: 98,
-            global_expert_id: 13,
-            evicted_global_expert_id: None,
-            candidate_ewma: 100.0,
-            evicted_ewma: 0.0,
-            marginal_ewma_gain: 100.0,
-            transfer_bytes: 18_432,
-            estimated_transfer_us: 1,
-        };
-        let ops = table.resolve_swap_planes(&swap).unwrap();
-        assert_eq!(ops.len(), 2);
-        assert_eq!(
-            ops[0],
-            (
-                0x1000_0000 + 98 * 16_384,
-                0x100,
-                0x1100_0000 + 3 * 16_384,
-                0x101,
-                16_384
-            )
-        );
-        assert_eq!(
-            ops[1],
-            (
-                0x2000_0000 + 98 * 2_048,
-                0x100,
-                0x2100_0000 + 3 * 2_048,
-                0x101,
-                2_048
-            )
-        );
-    }
-
-    #[test]
-    fn decode_shadow_expert_slots_roundtrips_and_rejects_malformed_tables() {
-        for layout in [EpExpertLayout::Interleaved, EpExpertLayout::Contiguous] {
-            let expected = match layout {
-                EpExpertLayout::Interleaved => vec![Some(1), None, Some(7), Some(10)],
-                EpExpertLayout::Contiguous => vec![Some(96), None, Some(192), Some(288)],
-            };
-            let table = build_shadow_expert_table(&expected, 0, 4, 96, layout).unwrap();
-            let decoded = decode_shadow_expert_slots(&table, 0, 4, 96, 4, layout).unwrap();
-            assert_eq!(decoded, expected);
-
-            // Reject native expert entry on rank 0.
-            let mut bad_native = table.clone();
-            bad_native[0] = 96;
-            assert!(decode_shadow_expert_slots(&bad_native, 0, 4, 96, 4, layout).is_err());
-
-            // Reject out-of-range local slot (>= local_experts + shadow_slots).
-            let mut bad_oob = table.clone();
-            let remote_idx = if layout == EpExpertLayout::Interleaved {
-                2
-            } else {
-                97
-            };
-            bad_oob[remote_idx] = 100;
-            assert!(decode_shadow_expert_slots(&bad_oob, 0, 4, 96, 4, layout).is_err());
-
-            // Reject duplicate shadow slot mapping.
-            let mut bad_dup = table.clone();
-            bad_dup[remote_idx] = 96;
-            assert!(decode_shadow_expert_slots(&bad_dup, 0, 4, 96, 4, layout).is_err());
-        }
-    }
-
-    #[test]
-    fn phase0_quiesce_failure_rolls_back_already_quiesced_banks_cleanly() {
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        cfg.world_size = 2;
-        cfg.local_experts = 4;
-        cfg.ewma_alpha = 1.0;
-        cfg.min_relative_gain = 1.05;
-        cfg.min_remote_share = 0.01;
-        cfg.cooldown_windows = 0;
-        cfg.max_swaps_per_refresh = 4;
-
-        // Seed both ranks with occupied shadow slots so Phase 0b must quiesce
-        // two banks: (layer=0, rank=0) and (layer=0, rank=1).
-        let init = vec![vec![vec![Some(1), Some(3)], vec![Some(0), Some(2)]]];
-        let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-        let mut c0 = vec![0u64; 8];
-        c0[5] = 1_000;
-        c0[1] = 10;
-        c0[3] = 10;
-        let mut c1 = vec![0u64; 8];
-        c1[4] = 1_000;
-        c1[0] = 10;
-        c1[2] = 10;
-        ctrl.observe_routing_window(0, 0, &c0).unwrap();
-        ctrl.observe_routing_window(0, 1, &c1).unwrap();
-        let plan = ctrl.plan_refresh().unwrap();
-        assert_eq!(plan.swaps.len(), 2);
-
-        struct QuiesceFailBackend {
-            uploads: Vec<(usize, usize, Vec<i32>)>,
-            calls: usize,
-            fail_calls: Vec<usize>,
-            sync_calls: usize,
-        }
-        impl ShadowP2pBackend for QuiesceFailBackend {
-            fn copy_expert_peer_async(&mut self, _swap: &ShadowExpertSwap) -> Result<()> {
-                bail!("Phase 1 must never execute when Phase 0b quiesce fails");
-            }
-            fn sync_all_ranks(&mut self) -> Result<()> {
-                self.sync_calls += 1;
-                Ok(())
-            }
-            fn upload_shadow_table(
-                &mut self,
-                layer: usize,
-                rank: usize,
-                table: &[i32],
-            ) -> Result<()> {
-                let call = self.calls;
-                self.calls += 1;
-                if self.fail_calls.contains(&call) {
-                    bail!("injected Phase-0b upload failure at call #{call}");
-                }
-                self.uploads.push((layer, rank, table.to_vec()));
-                Ok(())
-            }
-        }
-
-        // Case 1: Fail on the second Phase-0b upload (call #1); rollback (call #2)
-        // succeeds, re-uploading rank 0's intact pre-quiesce table and restoring host slots.
-        let mut backend = QuiesceFailBackend {
-            uploads: Vec::new(),
-            calls: 0,
-            fail_calls: vec![1],
-            sync_calls: 0,
-        };
-        let err = ctrl.apply_refresh_plan(&plan, &mut backend).unwrap_err();
-        assert!(err.to_string().contains("injected Phase-0b upload failure"));
-        assert_eq!(ctrl.refresh_epoch(), 0);
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(3)]);
-        assert_eq!(ctrl.resident_slots(0, 1).unwrap(), &[Some(0), Some(2)]);
-        assert_eq!(backend.uploads.len(), 3);
-        let expected_r0 =
-            build_shadow_expert_table(&[Some(1), Some(3)], 0, 2, 4, EpExpertLayout::Interleaved)
-                .unwrap();
-        let expected_r1 =
-            build_shadow_expert_table(&[Some(0), Some(2)], 1, 2, 4, EpExpertLayout::Interleaved)
-                .unwrap();
-        assert_eq!(backend.uploads[1], (0, 1, expected_r1));
-        assert_eq!(backend.uploads[2], (0, 0, expected_r0));
-        assert!(backend.sync_calls >= 1);
-
-        // Case 2: Both second Phase-0b upload (call #1) and rollback (call #2) fail;
-        // rollback #2 targets rank 1 while rank 0's rollback (#3) succeeds.
-        let mut backend2 = QuiesceFailBackend {
-            uploads: Vec::new(),
-            calls: 0,
-            fail_calls: vec![1, 2],
-            sync_calls: 0,
-        };
-        let err2 = ctrl.apply_refresh_plan(&plan, &mut backend2).unwrap_err();
-        assert!(
-            err2.to_string()
-                .contains("1 quiesce rollback upload(s) failed"),
-            "err2={err2}"
-        );
-        assert_eq!(ctrl.refresh_epoch(), 0);
-        assert_eq!(ctrl.resident_slots(0, 0).unwrap(), &[Some(1), Some(3)]);
-        assert_eq!(ctrl.resident_slots(0, 1).unwrap(), &[Some(0), Some(2)]);
-    }
-
-    #[test]
-    fn discover_shadow_rank_bindings_handles_fixed_stride_and_fails_closed_on_csf() {
-        fn mk_alloc(name: &str, va: u64, size: u64) -> ember_core::plan::Allocation {
-            ember_core::plan::Allocation {
-                name: name.to_string(),
-                va,
-                size,
-                declared: size,
-                storage: String::new(),
-                extents: 1,
-                stored: size,
-                arena: 0,
-                memory: ember_core::manifest::Memory::Device,
-            }
-        }
-
-        let ep_shadow =
-            EpShadowContract::new(4, ember_core::EpShadowSelection::RouterCorrectionBias, None)
-                .unwrap();
-        let slots = 96 + 4; // local_experts=96, shadow_k=4
-
-        // Fixed-stride NVFP4/MXFP4 plan starting at MoE layer 3 (skipping dense layers 0..3).
-        let mut plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![
-                mk_alloc(
-                    "weights.layers[3].experts.shadow_local_expert_id",
-                    0x1000_0000,
-                    384 * 4,
-                ),
-                mk_alloc(
-                    "weights.layers[3].experts.experts.w1_fp4",
-                    0x2000_0000,
-                    slots * 4096,
-                ),
-                mk_alloc(
-                    "weights.layers[3].experts.experts.w1_blockscale",
-                    0x2800_0000,
-                    slots * 256,
-                ),
-                mk_alloc(
-                    "weights.layers[3].experts.experts.w2_fp4",
-                    0x3000_0000,
-                    slots * 2048,
-                ),
-                mk_alloc(
-                    "weights.layers[3].experts.experts.w2_blockscale",
-                    0x3800_0000,
-                    slots * 128,
-                ),
-                mk_alloc(
-                    "weights.layers[4].experts.shadow_local_expert_id",
-                    0x1100_0000,
-                    384 * 4,
-                ),
-                mk_alloc(
-                    "weights.layers[4].experts.experts.w1_fp4",
-                    0x2100_0000,
-                    slots * 4096,
-                ),
-                mk_alloc(
-                    "weights.layers[4].experts.experts.w1_blockscale",
-                    0x2900_0000,
-                    slots * 256,
-                ),
-                mk_alloc(
-                    "weights.layers[4].experts.experts.w2_fp4",
-                    0x3100_0000,
-                    slots * 2048,
-                ),
-                mk_alloc(
-                    "weights.layers[4].experts.experts.w2_blockscale",
-                    0x3900_0000,
-                    slots * 128,
-                ),
-            ],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 0,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: Vec::new(),
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-
-        let disc = discover_shadow_rank_bindings_from_plan(&plan, 1, 4, 0xCA01, 0x5101, ep_shadow)
-            .unwrap();
-        match disc {
-            ShadowRankDiscovery::AdaptiveReady(reg) => {
-                assert_eq!(reg.rank, 1);
-                assert_eq!(reg.total_experts, 384);
-                assert_eq!(reg.local_experts, 96);
-                assert_eq!(reg.shadow_slots_per_rank, 4);
-                assert_eq!(reg.model_layer_ids, vec![3, 4]);
-                assert_eq!(reg.planes_per_layer, 4);
-                assert_eq!(reg.bytes_per_expert_layer, 4096 + 256 + 2048 + 128);
-                assert_eq!(reg.bindings.len(), 2);
-                assert_eq!(reg.bindings[0].layer, 0);
-                assert_eq!(reg.bindings[1].layer, 1);
-            }
-            ShadowRankDiscovery::StaticOnly(reason) => {
-                panic!("expected AdaptiveReady, got StaticOnly({reason})");
-            }
-        }
-
-        // Variable-stride CSF payload fails closed to StaticOnly.
-        plan.allocations.push(mk_alloc(
-            "weights.layers[3].experts.experts.w13_csf_payload",
-            0x4000_0000,
-            123_456,
-        ));
-        let disc_csf =
-            discover_shadow_rank_bindings_from_plan(&plan, 1, 4, 0xCA01, 0x5101, ep_shadow)
-                .unwrap();
-        assert!(matches!(
-            disc_csf,
-            ShadowRankDiscovery::StaticOnly(ref r) if r.contains("csf_payload")
-        ));
-
-        // Legacy plan with no named shadow allocations also returns StaticOnly.
-        plan.allocations.clear();
-        let disc_empty =
-            discover_shadow_rank_bindings_from_plan(&plan, 0, 4, 0xCA00, 0x5100, ep_shadow)
-                .unwrap();
-        assert!(matches!(disc_empty, ShadowRankDiscovery::StaticOnly(_)));
-    }
-
-    #[test]
-    fn discover_shadow_rank_bindings_fails_closed_on_zero_va_or_zero_size_plane() {
-        fn mk_alloc(name: &str, va: u64, size: u64) -> ember_core::plan::Allocation {
-            ember_core::plan::Allocation {
-                name: name.to_string(),
-                va,
-                size,
-                declared: size,
-                storage: String::new(),
-                extents: 1,
-                stored: size,
-                arena: 0,
-                memory: ember_core::manifest::Memory::Device,
-            }
-        }
-
-        let ep_shadow =
-            EpShadowContract::new(4, ember_core::EpShadowSelection::RouterCorrectionBias, None)
-                .unwrap();
-        let slots = 96 + 4;
-        let base_allocs = vec![
-            mk_alloc(
-                "weights.layers[3].experts.shadow_local_expert_id",
-                0x1000_0000,
-                384 * 4,
-            ),
-            mk_alloc(
-                "weights.layers[3].experts.experts.w1_fp4",
-                0x2000_0000,
-                slots * 4096,
-            ),
-            mk_alloc(
-                "weights.layers[3].experts.experts.w1_blockscale",
-                0x2800_0000,
-                slots * 256,
-            ),
-            mk_alloc(
-                "weights.layers[3].experts.experts.w2_fp4",
-                0x3000_0000,
-                slots * 2048,
-            ),
-            mk_alloc(
-                "weights.layers[3].experts.experts.w2_blockscale",
-                0x3800_0000,
-                slots * 128,
-            ),
-            // `_stream` and `_dummy` suffixes stay ignored even with zero VA/size.
-            mk_alloc("weights.layers[3].experts.experts.aux_stream", 0, 0),
-            mk_alloc("weights.layers[3].experts.experts.aux_dummy", 0, 0),
-        ];
-
-        let mk_plan = |allocations: Vec<ember_core::plan::Allocation>| LoadPlan {
-            reservations: Vec::new(),
-            allocations,
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 0,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: Vec::new(),
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-
-        let ok = discover_shadow_rank_bindings_from_plan(
-            &mk_plan(base_allocs.clone()),
-            0,
-            4,
-            0xCA00,
-            0x5100,
-            ep_shadow,
-        )
-        .unwrap();
-        assert!(matches!(ok, ShadowRankDiscovery::AdaptiveReady(_)));
-
-        // Zero VA on a real expert plane must fail closed to StaticOnly (never drop the plane).
-        let mut zero_va = base_allocs.clone();
-        zero_va.push(mk_alloc(
-            "weights.layers[3].experts.experts.w2_alphas",
-            0,
-            slots * 4,
-        ));
-        let disc_zero_va = discover_shadow_rank_bindings_from_plan(
-            &mk_plan(zero_va),
-            0,
-            4,
-            0xCA00,
-            0x5100,
-            ep_shadow,
-        )
-        .unwrap();
-        assert!(matches!(
-            disc_zero_va,
-            ShadowRankDiscovery::StaticOnly(ref r) if r.contains("w2_alphas") && r.contains("unmapped or empty")
-        ));
-
-        // Zero size on a real expert plane must likewise fail closed to StaticOnly.
-        let mut zero_size = base_allocs;
-        zero_size.push(mk_alloc(
-            "weights.layers[3].experts.experts.w2_scale",
-            0x3000_0000,
-            0,
-        ));
-        let disc_zero_size = discover_shadow_rank_bindings_from_plan(
-            &mk_plan(zero_size),
-            0,
-            4,
-            0xCA00,
-            0x5100,
-            ep_shadow,
-        )
-        .unwrap();
-        assert!(matches!(
-            disc_zero_size,
-            ShadowRankDiscovery::StaticOnly(ref r) if r.contains("w2_scale") && r.contains("unmapped or empty")
-        ));
-    }
-
-    #[test]
-    fn cuda_shadow_p2p_backend_validates_rank_contexts_and_table_bounds() {
-        let mut bindings = Vec::new();
-        for rank in 0..2 {
-            bindings.push(ShadowLayerRankBinding {
-                layer: 0,
-                rank,
-                ctx: 0x100 + rank as u64,
-                stream: 0x200 + rank as u64,
-                planes: vec![ShadowExpertPlaneSpan {
-                    base_va: 0x1000_0000 + (rank as u64) * 0x1000_0000,
-                    expert_stride_bytes: 4096,
-                    num_slots: 6,
-                }],
-                shadow_table_va: 0x4000_0000 + (rank as u64) * 0x1000,
-                shadow_table_bytes: 8 * SHADOW_TABLE_ENTRY_BYTES,
-            });
-        }
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        cfg.world_size = 2;
-        cfg.local_experts = 4;
-        let table = ShadowRankMemoryTable::new(&cfg, bindings).unwrap();
-
-        // Rank count mismatch and context handle mismatch must fail closed.
-        assert!(validate_cuda_rank_contexts(&table, &[0x100]).is_err());
-        assert!(validate_cuda_rank_contexts(&table, &[0x100, 0x999]).is_err());
-        assert!(validate_cuda_rank_contexts(&table, &[0x100, 0x101]).is_ok());
-        assert!(validate_cuda_rank_contexts(&table, &[0, 0]).is_ok());
-
-        // Table length mismatch fails closed; valid table encodes little-endian i32s.
-        let bad_len = encode_shadow_table_upload(&table, 0, 0, &[0i32; 4]);
-        assert!(bad_len
-            .unwrap_err()
-            .to_string()
-            .contains("!= total_experts 8"));
-        let (stream, va, bytes) =
-            encode_shadow_table_upload(&table, 0, 1, &[-1, 0, 1, 2, 3, 4, 5, -1]).unwrap();
-        assert_eq!(stream, 0x201);
-        assert_eq!(va, 0x4000_1000);
-        assert_eq!(bytes.len(), 8 * SHADOW_TABLE_ENTRY_BYTES);
-        assert_eq!(i32::from_le_bytes(bytes[0..4].try_into().unwrap()), -1);
-        assert_eq!(i32::from_le_bytes(bytes[20..24].try_into().unwrap()), 4);
-    }
-
-    #[test]
-    #[ignore = "CPU release microbenchmark suite for ShadowEplbController"]
-    fn bench_shadow_eplb_suite() {
-        fn mix(h: u64, v: u64) -> u64 {
-            let z = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            z ^ (z >> 32)
-        }
-
-        fn make_initial_slots(cfg: &ShadowEplbConfig) -> Vec<Vec<Vec<Option<u32>>>> {
-            let total = cfg.total_experts().unwrap();
-            let k = cfg.shadow_slots_per_rank;
-            let mut out = Vec::with_capacity(cfg.num_layers);
-            for layer in 0..cfg.num_layers {
-                let mut rank_vec = Vec::with_capacity(cfg.world_size);
-                for rank in 0..cfg.world_size {
-                    let mut slots = Vec::with_capacity(k);
-                    let mut ge = ((layer * 17 + rank * 31) % total) as u32;
-                    while slots.len() < k {
-                        let (owner, _) = native_expert_owner_and_slot(
-                            ge,
-                            cfg.world_size,
-                            cfg.local_experts,
-                            cfg.expert_layout,
-                        )
-                        .unwrap();
-                        if owner != rank && !slots.contains(&Some(ge)) {
-                            slots.push(Some(ge));
-                        }
-                        ge = ((ge as usize + 1) % total) as u32;
-                    }
-                    rank_vec.push(slots);
-                }
-                out.push(rank_vec);
-            }
-            out
-        }
-
-        fn make_histograms(cfg: &ShadowEplbConfig, seed: u64) -> Vec<Vec<u64>> {
-            let total = cfg.total_experts().unwrap();
-            let banks = cfg.num_layers * cfg.world_size;
-            let mut out = Vec::with_capacity(banks);
-            for b in 0..banks {
-                let mut h = vec![0u64; total];
-                let mut st = seed ^ ((b as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                for (ge, cell) in h.iter_mut().enumerate() {
-                    st = st
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    let r = st >> 33;
-                    // Realistic skewed MoE routing: ~15% zero, ~5% very hot, rest moderate
-                    *cell = if r.is_multiple_of(7) {
-                        0
-                    } else if (ge + b * 13).is_multiple_of(23) {
-                        200 + (r % 800)
-                    } else {
-                        1 + (r % 45)
-                    };
-                }
-                out.push(h);
-            }
-            out
-        }
-
-        fn hash_plan(mut ck: u64, plan: &ShadowRefreshPlan) -> u64 {
-            ck = mix(ck, plan.swaps.len() as u64);
-            ck = mix(ck, plan.table_patches.len() as u64);
-            ck = mix(ck, plan.total_transfer_bytes);
-            for s in &plan.swaps {
-                ck = mix(ck, s.layer as u64);
-                ck = mix(ck, s.dst_rank as u64);
-                ck = mix(ck, s.dst_shadow_slot as u64);
-                ck = mix(ck, u64::from(s.global_expert_id));
-                ck = mix(ck, s.marginal_ewma_gain.to_bits());
-            }
-            ck
-        }
-
-        // 1. eplb_observe_dsv41_58L_4R_384E_K16_interleaved (20 fleet windows = 4,640 bank observes)
-        {
-            let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(16);
-            cfg.expert_layout = EpExpertLayout::Interleaved;
-            let init = make_initial_slots(&cfg);
-            let hists = make_histograms(&cfg, 0x1111);
-            let mut times = [0.0f64; 5];
-            let mut last_ck = 0u64;
-            for slot in &mut times {
-                let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-                let mut ck = 0u64;
-                let t0 = std::time::Instant::now();
-                for _w in 0..20 {
-                    for layer in 0..cfg.num_layers {
-                        for rank in 0..cfg.world_size {
-                            let m = ctrl
-                                .observe_routing_window(
-                                    layer,
-                                    rank,
-                                    &hists[layer * cfg.world_size + rank],
-                                )
-                                .unwrap();
-                            ck = mix(ck, m.shadow_hit_tokens);
-                            ck = mix(ck, m.wire_remote_tokens);
-                            ck = mix(ck, u64::from(m.remote_deflected_bps));
-                        }
-                    }
-                }
-                *slot = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
-                last_ck = ck;
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            println!(
-                "BENCH eplb_observe_dsv41_58L_4R_384E_K16_interleaved: median={:.3} us/window runs={:.3?} ck={:#018x}",
-                times[2], times, last_ck
-            );
-        }
-
-        // 2. eplb_observe_dsv41_58L_4R_384E_K32_contiguous (20 fleet windows)
-        {
-            let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(32);
-            cfg.expert_layout = EpExpertLayout::Contiguous;
-            let init = make_initial_slots(&cfg);
-            let hists = make_histograms(&cfg, 0x2222);
-            let mut times = [0.0f64; 5];
-            let mut last_ck = 0u64;
-            for slot in &mut times {
-                let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-                let mut ck = 0u64;
-                let t0 = std::time::Instant::now();
-                for _w in 0..20 {
-                    for layer in 0..cfg.num_layers {
-                        for rank in 0..cfg.world_size {
-                            let m = ctrl
-                                .observe_routing_window(
-                                    layer,
-                                    rank,
-                                    &hists[layer * cfg.world_size + rank],
-                                )
-                                .unwrap();
-                            ck = mix(ck, m.shadow_hit_tokens);
-                            ck = mix(ck, m.wire_remote_tokens);
-                            ck = mix(ck, u64::from(m.remote_deflected_bps));
-                        }
-                    }
-                }
-                *slot = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
-                last_ck = ck;
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            println!(
-                "BENCH eplb_observe_dsv41_58L_4R_384E_K32_contiguous: median={:.3} us/window runs={:.3?} ck={:#018x}",
-                times[2], times, last_ck
-            );
-        }
-
-        // 3. eplb_plan_refresh_dsv41_58L_4R_384E_K16_steady (200 refreshes)
-        {
-            let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(16);
-            cfg.max_swaps_per_refresh = 8;
-            let init = make_initial_slots(&cfg);
-            let hists = make_histograms(&cfg, 0x3333);
-            let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-            for layer in 0..cfg.num_layers {
-                for rank in 0..cfg.world_size {
-                    let _ = ctrl
-                        .observe_routing_window(layer, rank, &hists[layer * cfg.world_size + rank])
-                        .unwrap();
-                }
-            }
-            let mut times = [0.0f64; 5];
-            let mut last_ck = 0u64;
-            for slot in &mut times {
-                let mut ck = 0u64;
-                let t0 = std::time::Instant::now();
-                for _ in 0..200 {
-                    let plan = ctrl.plan_refresh().unwrap();
-                    ck = hash_plan(ck, &plan);
-                }
-                *slot = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
-                last_ck = ck;
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            println!(
-                "BENCH eplb_plan_refresh_dsv41_58L_4R_384E_K16_steady: median={:.3} us/plan runs={:.3?} ck={:#018x}",
-                times[2], times, last_ck
-            );
-        }
-
-        // 4. eplb_plan_refresh_dsv41_58L_4R_384E_K32_burst (100 refreshes)
-        {
-            let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(32);
-            cfg.expert_layout = EpExpertLayout::Contiguous;
-            cfg.max_swaps_per_refresh = 16;
-            let init = make_initial_slots(&cfg);
-            let hists = make_histograms(&cfg, 0x4444);
-            let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-            for layer in 0..cfg.num_layers {
-                for rank in 0..cfg.world_size {
-                    let _ = ctrl
-                        .observe_routing_window(layer, rank, &hists[layer * cfg.world_size + rank])
-                        .unwrap();
-                }
-            }
-            let mut times = [0.0f64; 5];
-            let mut last_ck = 0u64;
-            for slot in &mut times {
-                let mut ck = 0u64;
-                let t0 = std::time::Instant::now();
-                for _ in 0..100 {
-                    let plan = ctrl.plan_refresh().unwrap();
-                    ck = hash_plan(ck, &plan);
-                }
-                *slot = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
-                last_ck = ck;
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            println!(
-                "BENCH eplb_plan_refresh_dsv41_58L_4R_384E_K32_burst: median={:.3} us/plan runs={:.3?} ck={:#018x}",
-                times[2], times, last_ck
-            );
-        }
-
-        // 5. eplb_plan_refresh_64L_8R_512E_K32_wide (50 refreshes)
-        {
-            let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(32);
-            cfg.num_layers = 64;
-            cfg.world_size = 8;
-            cfg.local_experts = 64;
-            cfg.max_swaps_per_refresh = 16;
-            let init = make_initial_slots(&cfg);
-            let hists = make_histograms(&cfg, 0x5555);
-            let mut ctrl = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-            for layer in 0..cfg.num_layers {
-                for rank in 0..cfg.world_size {
-                    let _ = ctrl
-                        .observe_routing_window(layer, rank, &hists[layer * cfg.world_size + rank])
-                        .unwrap();
-                }
-            }
-            let mut times = [0.0f64; 5];
-            let mut last_ck = 0u64;
-            for slot in &mut times {
-                let mut ck = 0u64;
-                let t0 = std::time::Instant::now();
-                for _ in 0..50 {
-                    let plan = ctrl.plan_refresh().unwrap();
-                    ck = hash_plan(ck, &plan);
-                }
-                *slot = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
-                last_ck = ck;
-            }
-            times.sort_by(|a, b| a.total_cmp(b));
-            println!(
-                "BENCH eplb_plan_refresh_64L_8R_512E_K32_wide: median={:.3} us/plan runs={:.3?} ck={:#018x}",
-                times[2], times, last_ck
-            );
-        }
-    }
-
-    /// Assert exact bijection between `bank.slots` and `bank.shadow_mask` on every bank.
-    fn assert_shadow_mask_invariants(ctrl: &ShadowEplbController) {
-        let total = ctrl.total_experts;
-        for (bank_idx, bank) in ctrl.banks.iter().enumerate() {
-            for ge in 0..total {
-                let in_slots = bank.slots.contains(&Some(ge as u32));
-                assert_eq!(
-                    bank.contains_expert(ge as u32),
-                    in_slots,
-                    "shadow_mask mismatch at bank={bank_idx} ge={ge}"
-                );
-            }
-            let popcnt: u32 = bank.shadow_mask.iter().map(|w| w.count_ones()).sum();
-            let occupied = bank.slots.iter().filter(|s| s.is_some()).count() as u32;
-            assert_eq!(
-                popcnt, occupied,
-                "shadow_mask popcount mismatch at bank={bank_idx}"
-            );
-        }
-    }
-
-    #[test]
-    fn shadow_eplb_differential_oracle_and_bitset_invariants() {
-        /// Brute-force reference implementation matching the original unoptimized
-        /// `observe_routing_window` and full-sort `plan_refresh` semantics.
-        struct RefController {
-            cfg: ShadowEplbConfig,
-            total: usize,
-            slots: Vec<Vec<Option<u32>>>,
-            ewma: Vec<Vec<f64>>,
-            windows: Vec<u64>,
-            last_swap: Vec<Option<u64>>,
-            epoch: u64,
-        }
-        impl RefController {
-            fn new(cfg: ShadowEplbConfig, init: &[Vec<Vec<Option<u32>>>]) -> Self {
-                let total = cfg.total_experts().unwrap();
-                let mut slots = Vec::new();
-                for layer in init {
-                    for rank_slots in layer {
-                        slots.push(rank_slots.clone());
-                    }
-                }
-                let n = slots.len();
-                Self {
-                    cfg,
-                    total,
-                    slots,
-                    ewma: vec![vec![0.0; total]; n],
-                    windows: vec![0; n],
-                    last_swap: vec![None; n],
-                    epoch: 0,
-                }
-            }
-            fn observe(
-                &mut self,
-                layer: usize,
-                rank: usize,
-                counts: &[u64],
-            ) -> ShadowWindowMetrics {
-                let idx = layer * self.cfg.world_size + rank;
-                let first = self.windows[idx] == 0;
-                let mut total_routed = 0u64;
-                let mut native_local = 0u64;
-                let mut remote_routed = 0u64;
-                let mut shadow_hit = 0u64;
-                for (ge, &c) in counts.iter().enumerate() {
-                    let cf = c as f64;
-                    if first {
-                        self.ewma[idx][ge] = cf;
-                    } else {
-                        self.ewma[idx][ge] = self.cfg.ewma_alpha * cf
-                            + (1.0 - self.cfg.ewma_alpha) * self.ewma[idx][ge];
-                    }
-                    if c == 0 {
-                        continue;
-                    }
-                    total_routed = total_routed.saturating_add(c);
-                    let owner = match self.cfg.expert_layout {
-                        EpExpertLayout::Interleaved => ge % self.cfg.world_size,
-                        EpExpertLayout::Contiguous => ge / self.cfg.local_experts,
-                    };
-                    if owner == rank {
-                        native_local = native_local.saturating_add(c);
-                    } else {
-                        remote_routed = remote_routed.saturating_add(c);
-                        if self.slots[idx].contains(&Some(ge as u32)) {
-                            shadow_hit = shadow_hit.saturating_add(c);
-                        }
-                    }
-                }
-                let wire_remote = remote_routed.saturating_sub(shadow_hit);
-                let bps = if remote_routed == 0 {
-                    0
-                } else {
-                    u32::try_from(u128::from(shadow_hit) * 10_000 / u128::from(remote_routed))
-                        .unwrap_or(10_000)
-                };
-                self.windows[idx] += 1;
-                ShadowWindowMetrics {
-                    total_routed_tokens: total_routed,
-                    native_local_tokens: native_local,
-                    remote_routed_tokens: remote_routed,
-                    shadow_hit_tokens: shadow_hit,
-                    wire_remote_tokens: wire_remote,
-                    remote_deflected_bps: bps,
-                }
-            }
-            fn plan(&self) -> ShadowRefreshPlan {
-                let next_epoch = self.epoch + 1;
-                let swap_us = self.cfg.estimated_swap_us();
-                let mut proposals = Vec::new();
-                for layer in 0..self.cfg.num_layers {
-                    for rank in 0..self.cfg.world_size {
-                        let idx = layer * self.cfg.world_size + rank;
-                        if self.windows[idx] == 0
-                            || self.last_swap[idx]
-                                .is_some_and(|l| self.windows[idx] - l < self.cfg.cooldown_windows)
-                        {
-                            continue;
-                        }
-                        let mut total_remote = 0.0f64;
-                        let mut unshadowed = Vec::new();
-                        for ge in 0..self.total {
-                            let owner = match self.cfg.expert_layout {
-                                EpExpertLayout::Interleaved => ge % self.cfg.world_size,
-                                EpExpertLayout::Contiguous => ge / self.cfg.local_experts,
-                            };
-                            if owner == rank {
-                                continue;
-                            }
-                            let s = self.ewma[idx][ge];
-                            total_remote += s;
-                            if s > 0.0 && !self.slots[idx].contains(&Some(ge as u32)) {
-                                unshadowed.push((s, ge as u32));
-                            }
-                        }
-                        if total_remote <= 0.0 || unshadowed.is_empty() {
-                            continue;
-                        }
-                        unshadowed.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        let mut res: Vec<(f64, usize, Option<u32>)> = self.slots[idx]
-                            .iter()
-                            .enumerate()
-                            .map(|(si, &ge)| {
-                                (ge.map_or(0.0, |id| self.ewma[idx][id as usize]), si, ge)
-                            })
-                            .collect();
-                        res.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                        let min_abs = total_remote * self.cfg.min_remote_share;
-                        for i in 0..unshadowed.len().min(res.len()) {
-                            let (ce, cge) = unshadowed[i];
-                            let (ee, si, ege) = res[i];
-                            if ce < min_abs {
-                                break;
-                            }
-                            let ok = match ege {
-                                None => ce > 0.0,
-                                Some(_) => ce >= ee * (1.0 + self.cfg.min_relative_gain),
-                            };
-                            if !ok || ce - ee <= 0.0 {
-                                continue;
-                            }
-                            let (sr, sn) = native_expert_owner_and_slot(
-                                cge,
-                                self.cfg.world_size,
-                                self.cfg.local_experts,
-                                self.cfg.expert_layout,
-                            )
-                            .unwrap();
-                            proposals.push(ShadowExpertSwap {
-                                layer,
-                                dst_rank: rank,
-                                src_rank: sr,
-                                src_native_slot: sn,
-                                dst_shadow_slot: si,
-                                dst_local_moe_slot: self.cfg.local_experts + si,
-                                global_expert_id: cge,
-                                evicted_global_expert_id: ege,
-                                candidate_ewma: ce,
-                                evicted_ewma: ee,
-                                marginal_ewma_gain: ce - ee,
-                                transfer_bytes: self.cfg.expert_bytes,
-                                estimated_transfer_us: swap_us,
-                            });
-                        }
-                    }
-                }
-                proposals.sort_by(|a, b| {
-                    b.marginal_ewma_gain
-                        .total_cmp(&a.marginal_ewma_gain)
-                        .then_with(|| a.layer.cmp(&b.layer))
-                        .then_with(|| a.dst_rank.cmp(&b.dst_rank))
-                        .then_with(|| a.dst_shadow_slot.cmp(&b.dst_shadow_slot))
-                        .then_with(|| a.global_expert_id.cmp(&b.global_expert_id))
-                });
-                proposals.truncate(self.cfg.max_swaps_per_refresh);
-                if proposals.is_empty() {
-                    return ShadowRefreshPlan {
-                        epoch: next_epoch,
-                        ..ShadowRefreshPlan::default()
-                    };
-                }
-                let mut touched: Vec<(usize, usize)> =
-                    proposals.iter().map(|s| (s.layer, s.dst_rank)).collect();
-                touched.sort_unstable();
-                touched.dedup();
-                let mut patches = Vec::new();
-                for (l, r) in touched {
-                    let mut ns = self.slots[l * self.cfg.world_size + r].clone();
-                    for s in proposals.iter().filter(|s| s.layer == l && s.dst_rank == r) {
-                        ns[s.dst_shadow_slot] = Some(s.global_expert_id);
-                    }
-                    let table = build_shadow_expert_table(
-                        &ns,
-                        r,
-                        self.cfg.world_size,
-                        self.cfg.local_experts,
-                        self.cfg.expert_layout,
-                    )
-                    .unwrap();
-                    patches.push(ShadowTablePatch {
-                        layer: l,
-                        rank: r,
-                        slots: ns,
-                        shadow_local_expert_id: table,
-                    });
-                }
-                let tb = proposals.iter().fold(0u64, |a, s| a + s.transfer_bytes);
-                let tu = proposals
-                    .iter()
-                    .fold(0u64, |a, s| a + s.estimated_transfer_us);
-                ShadowRefreshPlan {
-                    epoch: next_epoch,
-                    swaps: proposals,
-                    table_patches: patches,
-                    total_transfer_bytes: tb,
-                    total_estimated_transfer_us: tu,
-                }
-            }
-            fn commit(&mut self, plan: &ShadowRefreshPlan) {
-                for p in &plan.table_patches {
-                    let idx = p.layer * self.cfg.world_size + p.rank;
-                    self.slots[idx] = p.slots.clone();
-                    self.last_swap[idx] = Some(self.windows[idx]);
-                }
-                self.epoch = plan.epoch;
-            }
-        }
-
-        let mut rng = 0xfeed_face_cafe_babe_u64;
-        let mut next_u64 = || {
-            rng = rng
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            rng
-        };
-
-        for &layout in &[EpExpertLayout::Interleaved, EpExpertLayout::Contiguous] {
-            for &(world_size, local_experts, k, max_swaps) in &[
-                (4usize, 18usize, 4usize, 3usize),
-                (3, 25, 6, 8),
-                (2, 33, 8, 1),
-            ] {
-                let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(k);
-                cfg.num_layers = 4;
-                cfg.world_size = world_size;
-                cfg.local_experts = local_experts;
-                cfg.expert_layout = layout;
-                cfg.max_swaps_per_refresh = max_swaps;
-                cfg.cooldown_windows = 2;
-                cfg.min_remote_share = 0.02;
-                cfg.min_relative_gain = 0.15;
-
-                // Mix empty, partially occupied, and fully occupied initial shadow banks
-                let total = cfg.total_experts().unwrap();
-                let mut init = Vec::with_capacity(cfg.num_layers);
-                for layer in 0..cfg.num_layers {
-                    let mut rv = Vec::with_capacity(world_size);
-                    for rank in 0..world_size {
-                        let mut sl = vec![None; k];
-                        let fill = if world_size == 1 {
-                            0
-                        } else {
-                            (layer + rank) % (k + 1)
-                        };
-                        let mut ge = 0u32;
-                        let mut pos = 0usize;
-                        while pos < fill && (ge as usize) < total {
-                            let (ow, _) =
-                                native_expert_owner_and_slot(ge, world_size, local_experts, layout)
-                                    .unwrap();
-                            if ow != rank {
-                                sl[pos] = Some(ge);
-                                pos += 1;
-                            }
-                            ge += 1;
-                        }
-                        rv.push(sl);
-                    }
-                    init.push(rv);
-                }
-
-                let mut fast = ShadowEplbController::new(cfg.clone(), Some(&init)).unwrap();
-                let mut oracle = RefController::new(cfg.clone(), &init);
-                let mut backend = MockShadowP2pBackend::new(&cfg);
-                assert_shadow_mask_invariants(&fast);
-
-                for round in 0..12usize {
-                    for layer in 0..cfg.num_layers {
-                        for rank in 0..world_size {
-                            // Deliberately include exact EWMA ties (`r % 12`) and zeros
-                            let hist: Vec<u64> = (0..total)
-                                .map(|_| {
-                                    let r = next_u64() >> 40;
-                                    if r.is_multiple_of(5) {
-                                        0
-                                    } else if r.is_multiple_of(19) {
-                                        50 + (r % 8) * 25
-                                    } else {
-                                        (r % 12) * 5
-                                    }
-                                })
-                                .collect();
-                            let mf = fast.observe_routing_window(layer, rank, &hist).unwrap();
-                            let mo = oracle.observe(layer, rank, &hist);
-                            assert_eq!(mf, mo, "metrics mismatch layout={layout:?} round={round}");
-                            let bidx = layer * world_size + rank;
-                            for ge in 0..total {
-                                assert_eq!(
-                                    fast.banks[bidx].ewma[ge].to_bits(),
-                                    oracle.ewma[bidx][ge].to_bits(),
-                                    "EWMA bit mismatch layout={layout:?} round={round} ge={ge}"
-                                );
-                            }
-                        }
-                    }
-
-                    let pf = fast.plan_refresh().unwrap();
-                    let po = oracle.plan();
-                    assert_eq!(
-                        pf, po,
-                        "plan mismatch layout={layout:?} ws={world_size} round={round}"
-                    );
-
-                    if !pf.is_empty() {
-                        // Exercise Phase-0 quiesce rollback on round 3 to verify shadow_mask restoration!
-                        if round == 3
-                            && pf
-                                .swaps
-                                .iter()
-                                .any(|s| s.evicted_global_expert_id.is_some())
-                        {
-                            backend.fail_on_upload_index = Some(backend.table_uploads);
-                            assert!(fast.apply_refresh_plan(&pf, &mut backend).is_err());
-                            backend.fail_on_upload_index = None;
-                            assert_shadow_mask_invariants(&fast);
-                        } else {
-                            fast.apply_refresh_plan(&pf, &mut backend).unwrap();
-                            oracle.commit(&po);
-                            assert_shadow_mask_invariants(&fast);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn payload2_prepared_weight_views_discover_b12x_impl_and_dedup_aliased_gscale() {
-        // Real Payload-2 packages expose opaque VMM slab names (`device-0001`, ...)
-        // in `LoadPlan::allocations` and carry semantic tensor paths in
-        // `RankTensorView` (`PreparedWeightCatalog`), including `b12x`'s aliased
-        // `a2_gscale = a1_gscale` and `_impl.*` fields.
-        let total_slots = 98usize; // 96 native + 2 shadow
-        let table_bytes = 384u64 * 4; // 1,536 B
-        let slab_va = 0x7f00_0000_0000u64;
-        let slab_size = 1u64 << 34; // 16 GiB slab
-        let plan = LoadPlan {
-            reservations: Vec::new(),
-            allocations: vec![
-                ember_core::plan::Allocation {
-                    name: "device-0001".into(),
-                    va: slab_va,
-                    size: slab_size,
-                    declared: slab_size,
-                    storage: String::new(),
-                    extents: 1,
-                    stored: slab_size,
-                    arena: 0,
-                    memory: ember_core::manifest::Memory::Device,
-                },
-                ember_core::plan::Allocation {
-                    name: "peer-0000".into(),
-                    va: 0x7f80_0000_0000,
-                    size: 1 << 20,
-                    declared: 1 << 20,
-                    storage: String::new(),
-                    extents: 1,
-                    stored: 1 << 20,
-                    arena: 0,
-                    memory: ember_core::manifest::Memory::Peer,
-                },
-            ],
-            model_bytes: 0,
-            stored_bytes: 0,
-            modules: 0,
-            kernels: 0,
-            graphs: 0,
-            concurrency: 0,
-            state_pool_bytes: 0,
-            scheduler_buffers: 0,
-            buffers: Vec::new(),
-            violations: Vec::new(),
-            notes: Vec::new(),
-        };
-
-        // Construct 2 layers matching `B12XFP4ExpertWeights` exact per-expert byte geometry.
-        let mut views = Vec::new();
-        let mut off = 0u64;
-        for layer in [0usize, 1usize] {
-            let mut push_view = |name: String, bytes: u64, custom_off: Option<u64>| -> u64 {
-                let use_off = custom_off.unwrap_or_else(|| {
-                    let cur = off;
-                    off += (bytes + 255) & !255;
-                    cur
-                });
-                views.push(RankTensorView {
-                    name,
-                    group: format!("layers.{layer}"),
-                    dtype: "uint8".into(),
-                    bytes,
-                    storage: TensorStorage::Allocation {
-                        allocation: "device-0001".into(),
-                        offset: use_off,
-                    },
-                    va: Some(ember_core::rank::plan::VaRange::new(
-                        slab_va + use_off,
-                        bytes,
-                    )),
-                });
-                use_off
-            };
-            push_view(
-                format!("weights.layers[{layer}].experts.shadow_local_expert_id"),
-                table_bytes,
-                None,
-            );
-            let a1_off = push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.a1_gscale"),
-                (total_slots * 4) as u64,
-                None,
-            );
-            // Exact alias: `a2_gscale = a1_gscale` in `b12x` planning.py!
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.a2_gscale"),
-                (total_slots * 4) as u64,
-                Some(a1_off),
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w1_fp4"),
-                (total_slots * 11_796_480) as u64,
-                None,
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w1_blockscale"),
-                (total_slots * 737_280) as u64,
-                None,
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w1_alphas"),
-                (total_slots * 4) as u64,
-                None,
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w2_fp4"),
-                (total_slots * 5_898_240) as u64,
-                None,
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w2_blockscale"),
-                (total_slots * 368_640) as u64,
-                None,
-            );
-            push_view(
-                format!("weights.layers[{layer}].experts.experts._impl.w2_alphas"),
-                (total_slots * 4) as u64,
-                None,
-            );
-        }
-
-        let contract = EpShadowContract::new(2, EpShadowSelection::RouterCorrectionBias, None)
-            .expect("valid shadow contract");
-
-        // Legacy plan-only scan still reports StaticOnly on opaque slab names.
-        assert!(matches!(
-            discover_shadow_rank_bindings_from_plan(&plan, 0, 4, 0x10, 0x20, contract).unwrap(),
-            ShadowRankDiscovery::StaticOnly(_)
-        ));
-
-        // Payload-2 view-aware discovery succeeds, deduplicates aliased a1/a2_gscale
-        // (7 distinct planes instead of 8), and computes exact DSV4.1 MXFP4 bytes/expert.
-        let ShadowRankDiscovery::AdaptiveReady(reg) =
-            discover_shadow_rank_bindings(&plan, Some(&views), 0, 4, 0x10, 0x20, contract).unwrap()
-        else {
-            panic!("expected AdaptiveReady for Payload-2 B12XFP4ExpertWeights views");
-        };
-        assert_eq!(reg.bindings.len(), 2);
-        assert_eq!(reg.total_experts, 384);
-        assert_eq!(reg.local_experts, 96);
-        assert_eq!(reg.shadow_slots_per_rank, 2);
-        assert_eq!(reg.planes_per_layer, 7);
-        assert_eq!(reg.bytes_per_expert_layer, 18_800_652);
-
-        // Verify shared 4-byte scalar `a1_gscale` is also skipped cleanly without breaking discovery.
-        let mut scalar_views = views.clone();
-        for v in &mut scalar_views {
-            if v.name.ends_with("gscale") {
-                v.bytes = 4;
-            }
-        }
-        let ShadowRankDiscovery::AdaptiveReady(reg_scalar) =
-            discover_shadow_rank_bindings(&plan, Some(&scalar_views), 0, 4, 0x10, 0x20, contract)
-                .unwrap()
-        else {
-            panic!("expected AdaptiveReady with shared 4B scalar gscale");
-        };
-        assert_eq!(reg_scalar.planes_per_layer, 6);
-        assert_eq!(reg_scalar.bytes_per_expert_layer, 18_800_648);
-
-        // Check exact VRAM accounting helper for 40 layers, and verify unknown
-        // weight-plane sizes (`bytes_per_expert_layer == 0`) return 0 rather than
-        // misreporting only the ~60 KiB lookup tables.
-        let vram = compute_shadow_vram_bytes_per_rank(40, 4, 96, 2, 18_800_652);
-        assert_eq!(vram, 40 * (2 * 18_800_652 + 384 * 4));
-        assert_eq!(compute_shadow_vram_bytes_per_rank(40, 4, 96, 2, 0), 0);
-    }
-
-    #[test]
-    fn oracle_topk_remote_deflected_bps_distinguishes_skew_from_selection() {
-        let mut cfg = ShadowEplbConfig::dsv41_dp4_ep4(2);
-        cfg.num_layers = 1;
-        cfg.world_size = 4;
-        cfg.local_experts = 4; // 16 total experts
-        cfg.expert_layout = EpExpertLayout::Interleaved;
-
-        // Rank 0 owns native {0, 4, 8, 12}. Static shadow slots hold {1, 2} (cold!).
-        let mut init = vec![vec![vec![None; 2]; 4]; 1];
-        init[0][0] = vec![Some(1), Some(2)];
-        let mut ctrl = ShadowEplbController::new(cfg, Some(&init)).unwrap();
-        assert_eq!(ctrl.populated_slot_counts(), (2, 8));
-
-        // Actual traffic sends 400 each to remote experts {3, 5}, 100 to native {0},
-        // and 100 each to cold {1, 2}. Total remote = 1000; static hits = 200 (2000 bps);
-        // oracle top-2 hits = 400 + 400 = 800 (8000 bps)!
-        let mut counts = vec![0u64; 16];
-        counts[0] = 100; // native
-        counts[1] = 100; // shadowed remote
-        counts[2] = 100; // shadowed remote
-        counts[3] = 400; // unshadowed hot remote
-        counts[5] = 400; // unshadowed hot remote
-        let m = ctrl.observe_routing_window(0, 0, &counts).unwrap();
-        assert_eq!(m.remote_routed_tokens, 1000);
-        assert_eq!(m.shadow_hit_tokens, 200);
-        assert_eq!(m.remote_deflected_bps, 2000);
-        assert_eq!(ctrl.oracle_topk_remote_deflected_bps(), 8000);
-    }
-
-    mod wave2_tests;
-}
+mod elastic_tests;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod redirect_table_tests;

@@ -496,23 +496,17 @@ pub fn is_cp_decode_graph_name(name: &str) -> bool {
 /// The families are the maintenance and ladder graphs (`init`, `restore`,
 /// `snapshot`, `prefill`, `terminal_prefill`, their packed variants including
 /// compact `packed-prefill-b{B}-w{W}-p{P}` and
-/// `packed-terminal-prefill-b{B}-w{W}-p{P}`, wide-only `coexec_prefill{T}`
-/// DP-EP co-execution prefill graphs, `cp{2,4}_prefill{T}` CP prefill graphs,
-/// `cp{2,4}_{decode,speculative,packed-speculative,packed-proposal,packed-verify}*` CP sharded-KV
-/// decode graphs, `scored_prefill`, `decode`, `resume`, `vision`, `audio`) and
-/// the speculative families. Dual-catalog `narrow-*` spellings follow the same
-/// path as their unprefixed logical names, except wide-only `coexec_prefill*`
-/// and `cp{2,4}_*`. A graph outside every family is not required: a later
-/// export may add one, and this build must leave it unused rather than refuse
-/// the load. A graph inside a family is required, so its operation, name and
-/// descriptor must still agree exactly.
+/// `packed-terminal-prefill-b{B}-w{W}-p{P}`, wide-only `coexec_*` and
+/// `cp{2,4}_*` DP-EP/CP prefill and decode graphs, `scored_prefill`, `decode`,
+/// `resume`, `vision`, `audio`) and the speculative families. Dual-catalog
+/// `narrow-*` spellings follow the same path as their unprefixed logical names,
+/// except wide-only `coexec_*` and `cp{2,4}_*`. A graph outside every family is
+/// not required: a later export may add one, and this build must leave it
+/// unused rather than refuse the load. A graph inside a family is required, so
+/// its operation, name and descriptor must still agree exactly.
 #[must_use]
 pub fn is_served_graph_name(name: &str) -> bool {
-    if name.starts_with("coexec_prefill")
-        || name.starts_with("cp4_prefill")
-        || name.starts_with("cp2_prefill")
-        || is_cp_decode_graph_name(name)
-    {
+    if super::validate::is_wide_coexec_or_cp_prefill_name(name) || is_cp_decode_graph_name(name) {
         return true;
     }
     const FAMILIES: [&str; 18] = [
@@ -539,25 +533,6 @@ pub fn is_served_graph_name(name: &str) -> bool {
     FAMILIES.iter().any(|family| logical.starts_with(family))
 }
 
-fn parse_coexec_prefill_capacity(rest: &str) -> Option<u64> {
-    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
-    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let cap = rest.parse::<u64>().ok()?;
-    (cap > 0).then_some(cap)
-}
-
-fn parse_cp_prefill_capacity(rest: &str, cp_group: u64) -> Option<u64> {
-    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
-    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let cap = rest.parse::<u64>().ok()?;
-    let align = 2 * cp_group;
-    (cap > 0 && cap.is_multiple_of(align)).then_some(cap)
-}
-
 fn parse_compact_packed_prefill(logical: &str, prefix: &str) -> Option<(u64, u64, u64)> {
     let rest = logical.strip_prefix(prefix)?;
     let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
@@ -581,52 +556,7 @@ pub(super) fn validate_packed_capacity(
     tokens: u64,
     packed: u64,
 ) -> Result<()> {
-    if let Some(rest) = name.strip_prefix("coexec_prefill") {
-        let Some(name_tokens) = parse_coexec_prefill_capacity(rest) else {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} must follow coexec_prefill{{T}}[-no-mtp]"
-            )));
-        };
-        if kind != "prefill" {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} must declare kind \"prefill\", got {kind:?}"
-            )));
-        }
-        if batch != 1 || tokens != name_tokens || packed != 0 {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
-                 packed_token_capacity {packed}) disagrees with coexec_prefill geometry \
-                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
-            )));
-        }
-        return Ok(());
-    }
-    if let Some((cp_group, prefix, rest)) = name
-        .strip_prefix("cp4_prefill")
-        .map(|r| (4u64, "cp4_prefill", r))
-        .or_else(|| {
-            name.strip_prefix("cp2_prefill")
-                .map(|r| (2u64, "cp2_prefill", r))
-        })
-    {
-        let Some(name_tokens) = parse_cp_prefill_capacity(rest, cp_group) else {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} must follow {prefix}{{T}}[-no-mtp] with T > 0 divisible by {}",
-                2 * cp_group
-            )));
-        };
-        if kind != "prefill" {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} must declare kind \"prefill\", got {kind:?}"
-            )));
-        }
-        if batch != 1 || tokens != name_tokens || packed != 0 {
-            return Err(Error::Manifest(format!(
-                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
-                 packed_token_capacity {packed}) disagrees with {prefix} geometry \
-                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
-            )));
-        }
+    if super::validate::validate_wide_coexec_or_cp_capacity(name, kind, batch, tokens, packed)? {
         return Ok(());
     }
     if let Some((_, cp_tail)) = strip_cp_decode_graph_prefix(name) {
@@ -763,10 +693,11 @@ pub(super) fn validate_execution_shape(
         // operation in the execution row itself: the name is only a locator,
         // the descriptor is the signed geometry. Require them to agree so a
         // graph cannot be selected by a name the package did not prepare.
-        if matches!(scheduler.abi_version, 5 | 6)
+        let speculative = matches!(scheduler.abi_version, 5 | 6)
             && contract.version == 3
-            && graph.kind == "speculative"
-        {
+            && graph.kind == "speculative";
+        let required_op = super::validate::required_wide_ember_semantic_op(&graph.name);
+        if speculative || required_op.is_some() {
             let map = contract_by_name.get_or_insert_with(|| {
                 let mut m = fast_map_with_capacity(contract.graphs.len());
                 for candidate in &contract.graphs {
@@ -775,7 +706,16 @@ pub(super) fn validate_execution_shape(
                 m
             });
             let semantic_graph = map.get(graph.name.as_str()).copied();
-            validate_speculative_agreement_with(graph, semantic_graph)?;
+            if speculative {
+                validate_speculative_agreement_with(graph, semantic_graph)?;
+            } else if let Some(expected_op) = required_op {
+                if semantic_graph.map(|g| g.kind) != Some(expected_op) {
+                    return Err(Error::Manifest(format!(
+                        "execution graph {} requires a matching signed GraphOperation ({expected_op})",
+                        graph.name
+                    )));
+                }
+            }
         }
     }
     let mut contract_names: FastSet<&str> = fast_set_with_capacity(contract.graphs.len());
@@ -787,6 +727,14 @@ pub(super) fn validate_execution_shape(
         }
         if !is_served_graph_name(&graph.name) {
             continue;
+        }
+        if let Some(expected_op) = super::validate::required_wide_ember_semantic_op(&graph.name) {
+            if graph.kind != expected_op || !graph_names.contains(graph.name.as_str()) {
+                return Err(Error::Manifest(format!(
+                    "signed graph {} requires a matching execution descriptor and GraphOperation ({expected_op})",
+                    graph.name
+                )));
+            }
         }
         if !matches!(graph.kind, 1..=9 | 12 | 14) {
             return Err(Error::Unsupported {

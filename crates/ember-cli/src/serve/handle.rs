@@ -120,12 +120,9 @@ impl Serving {
         // `/anthropic/v1/messages` is answered for `/v1/messages`.
         let deepseek_surface = path.starts_with("/anthropic/");
         // The Files API is the one prefix route that carries an id after the
-        // mount point, so its alias is rewritten by prefix rather than by the
-        // exact-path table below.
-        let path = match path.strip_prefix("/anthropic/v1/files") {
-            Some(rest) => format!("/v1/files{rest}"),
-            None => canonical_route(&path).to_string(),
-        };
+        // mount point, so its alias is rewritten alongside the exact-path table
+        // via `canonical_route_cow` (shared with `world_proxy`).
+        let path = canonical_route_cow(&path).into_owned();
         // Browser access is opt-in per origin (`--cors-origin`). Record the
         // grant on the connection so every writer (JSON, error, SSE, NDJSON)
         // carries it, and answer a preflight before auth and before the route's
@@ -292,6 +289,11 @@ impl Serving {
                 }
             }
         }
+        let _host_pin_pause = if generation {
+            serving.enter_host_pin_serve_pause_if_pending()
+        } else {
+            None
+        };
         if generation
             && crate::rank_group::installed().is_none()
             && !self_test::internal_request(serving.self_test.as_deref(), &headers)
@@ -344,6 +346,8 @@ impl Serving {
             && method == "POST"
             && path != "/v1/messages/count_tokens"
             && path != "/v1/files"
+            && path != "/v1/continuations"
+            && !path.starts_with("/v1/continuations/")
             && path != "/tokenize"
             && path != "/detokenize"
         {
@@ -375,18 +379,19 @@ impl Serving {
         // `helios/src/server/http.rs:70-107`; the decoded bound is the same
         // 32 MiB encoded bound (`helios/src/server.rs:427`).
         let decodes_body = method == "POST"
-            && matches!(
+            && (matches!(
                 path.as_str(),
                 "/v1/chat/completions"
                     | "/v1/completions"
                     | "/v1/responses"
                     | "/v1/messages"
                     | "/v1/messages/count_tokens"
+                    | "/v1/continuations"
                     | "/tokenize"
                     | "/detokenize"
                     | "/api/chat"
                     | "/api/generate"
-            );
+            ) || path.starts_with("/v1/continuations/"));
         let mut body_in_direct = false;
         if decodes_body {
             let decoded = if let Some(direct) = conn.direct.as_ref() {
@@ -549,9 +554,10 @@ impl Serving {
                     // The public contract (`serve/drain.rs`): the same answer
                     // the front writes for a one-shot probe.
                     let answer = super::drain::GLOBAL.health(serving.context_dead, || {
-                        health_ok_body_self_test(
+                        health_ok_body_self_test_with_telemetry(
                             serving.graphs_ready.report(),
                             serving.self_test.as_deref(),
+                            serving.health_telemetry(),
                         )
                     });
                     let answer = if answer.status == "200 OK" {
@@ -584,9 +590,10 @@ impl Serving {
                 } else {
                     conn.reply(
                         "200 OK",
-                        &health_ok_body_self_test(
+                        &health_ok_body_self_test_with_telemetry(
                             serving.graphs_ready.report(),
                             serving.self_test.as_deref(),
+                            serving.health_telemetry(),
                         ),
                     );
                 }
@@ -756,6 +763,7 @@ impl Serving {
                 // this boot must refuse.
                 TestControls::carry(&req, &mut canonical);
                 carry_cache_salt(&req, &mut canonical);
+                carry_prefix_requirement(&req, &mut canonical);
                 drop(req);
                 match chat_input(serving, &tokenizer, &canonical, "/v1/messages") {
                     Ok(input) => {
@@ -818,6 +826,157 @@ impl Serving {
                         status_line(error.status),
                         &error.message,
                         error.code,
+                    ),
+                }
+            }
+            ("DELETE", name) if name.starts_with("/v1/sessions/") => {
+                serving.handle_session_delete_route(conn, name, &headers);
+            }
+            ("POST", "/v1/continuations") => {
+                let raw_body: &[u8] = if body_in_direct {
+                    conn.direct.as_ref().map_or(&body[..], |d| &d.body[..])
+                } else {
+                    &body[..]
+                };
+                let parsed: serde_json::Value = match serde_json::from_slice(raw_body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reject_request(
+                            conn,
+                            &mut serving.metrics,
+                            "400 Bad Request",
+                            &format!("invalid JSON request: {e}"),
+                            "invalid_json",
+                        );
+                        return Ok(());
+                    }
+                };
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                let store = std::sync::Arc::clone(&serving.continuations);
+                match store.create_or_append_with_raw(
+                    &parsed,
+                    Some(raw_body),
+                    None,
+                    &scope,
+                    &headers,
+                    now_ms,
+                    |msgs, tools, salt, pin, explicit_ids| {
+                        continuations::compute_pin_basis(
+                            serving,
+                            msgs,
+                            tools,
+                            salt,
+                            pin,
+                            explicit_ids,
+                        )
+                    },
+                ) {
+                    Ok(meta) => conn.reply("201 Created", &meta.to_string()),
+                    Err(error) => reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        WireProtocol::Chat,
+                        error.status,
+                        &error.message,
+                        "invalid_request_error",
+                        error.code.unwrap_or("invalid_request"),
+                    ),
+                }
+            }
+            ("GET", "/v1/continuations") => {
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                let list = serving.continuations.list(&scope, now_ms);
+                conn.reply("200 OK", &list.to_string());
+            }
+            ("POST", name)
+                if name.starts_with("/v1/continuations/") && name.ends_with("/append") =>
+            {
+                let parent_raw = &name["/v1/continuations/".len()..name.len() - "/append".len()];
+                let parent_id = percent_decode(parent_raw);
+                let raw_body: &[u8] = if body_in_direct {
+                    conn.direct.as_ref().map_or(&body[..], |d| &d.body[..])
+                } else {
+                    &body[..]
+                };
+                let parsed: serde_json::Value = match serde_json::from_slice(raw_body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reject_request(
+                            conn,
+                            &mut serving.metrics,
+                            "400 Bad Request",
+                            &format!("invalid JSON request: {e}"),
+                            "invalid_json",
+                        );
+                        return Ok(());
+                    }
+                };
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                let store = std::sync::Arc::clone(&serving.continuations);
+                match store.create_or_append_with_raw(
+                    &parsed,
+                    Some(raw_body),
+                    Some(&parent_id),
+                    &scope,
+                    &headers,
+                    now_ms,
+                    |msgs, tools, salt, pin, explicit_ids| {
+                        continuations::compute_pin_basis(
+                            serving,
+                            msgs,
+                            tools,
+                            salt,
+                            pin,
+                            explicit_ids,
+                        )
+                    },
+                ) {
+                    Ok(meta) => conn.reply("201 Created", &meta.to_string()),
+                    Err(error) => reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        WireProtocol::Chat,
+                        error.status,
+                        &error.message,
+                        "invalid_request_error",
+                        error.code.unwrap_or("invalid_request"),
+                    ),
+                }
+            }
+            ("GET", name) if name.starts_with("/v1/continuations/") => {
+                let id = percent_decode(&name["/v1/continuations/".len()..]);
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                match serving.continuations.get(&id, &scope, now_ms) {
+                    Ok(meta) => conn.reply("200 OK", &meta.to_string()),
+                    Err(error) => reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        WireProtocol::Chat,
+                        error.status,
+                        &error.message,
+                        "invalid_request_error",
+                        error.code.unwrap_or("not_found"),
+                    ),
+                }
+            }
+            ("DELETE", name) if name.starts_with("/v1/continuations/") => {
+                let id = percent_decode(&name["/v1/continuations/".len()..]);
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                match serving.continuations.delete(&id, &scope, now_ms) {
+                    Ok(body) => conn.reply("200 OK", &body.to_string()),
+                    Err(error) => reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        WireProtocol::Chat,
+                        error.status,
+                        &error.message,
+                        "invalid_request_error",
+                        error.code.unwrap_or("not_found"),
                     ),
                 }
             }
@@ -1000,6 +1159,33 @@ impl Serving {
                         }
                     },
                 };
+                let mut expanded_continuation = false;
+                let mut continuation_delta_tokens_saved = 0u64;
+                if chat_only_route && preadmitted_chat.is_none() {
+                    match serving.continuations.expand_chat_request_measured(
+                        &mut req,
+                        &files::scope(&headers),
+                        &headers,
+                        serving.continuation_now_ms(&headers),
+                    ) {
+                        Ok(saved) => {
+                            expanded_continuation = saved.is_some();
+                            continuation_delta_tokens_saved = saved.unwrap_or(0);
+                        }
+                        Err(error) => {
+                            reply_generation_error(
+                                conn,
+                                &mut serving.metrics,
+                                protocol,
+                                error.status,
+                                &error.message,
+                                "invalid_request_error",
+                                error.code.unwrap_or("invalid_request"),
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
                 if messages_route && preadmitted_messages.is_none() {
                     // A `document` block that names a Files API upload becomes
                     // a text block before the Messages parser and tokenizer see
@@ -1146,6 +1332,7 @@ impl Serving {
                     let mut canonical = body.clone();
                     TestControls::carry(&req, &mut canonical);
                     carry_cache_salt(&req, &mut canonical);
+                    carry_prefix_requirement(&req, &mut canonical);
                     req = canonical;
                 }
                 // No SSE `id:` is emitted, so a `Last-Event-ID` cannot name
@@ -1279,38 +1466,45 @@ impl Serving {
                         &req,
                         input_path,
                         None,
-                        !keep_payload,
+                        !keep_payload && !expanded_continuation,
                     ) {
                         Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
-                            if let Err(refusal) =
-                                ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                                    &req, raw_body,
-                                )
-                            {
-                                prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
-                                let error = anyhow::Error::new(
-                                    crate::grammar_serve::GrammarRefusal::unsupported_schema(
-                                        &refusal,
-                                    ),
-                                );
-                                crate::serve_log::log_request_rejected(format_args!("{error:#}"));
-                                reject_generation_input(
-                                    conn,
-                                    &mut serving.metrics,
-                                    protocol,
-                                    &error,
-                                );
-                                return Ok(());
-                            }
-                            if let Some(hint) = hint.as_ref() {
-                                super::raw_body_cache::record_chat_raw_body_from_full(
-                                    &serving.raw_body_cache,
-                                    raw_body,
-                                    &req,
-                                    hint,
-                                    &input,
-                                    keep_payload,
-                                );
+                            if !expanded_continuation {
+                                if let Err(refusal) =
+                                    ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                        &req, raw_body,
+                                    )
+                                {
+                                    prof.add(
+                                        "tokenize_template",
+                                        t_input.elapsed().as_micros() as u64,
+                                    );
+                                    let error = anyhow::Error::new(
+                                        crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                            &refusal,
+                                        ),
+                                    );
+                                    crate::serve_log::log_request_rejected(format_args!(
+                                        "{error:#}"
+                                    ));
+                                    reject_generation_input(
+                                        conn,
+                                        &mut serving.metrics,
+                                        protocol,
+                                        &error,
+                                    );
+                                    return Ok(());
+                                }
+                                if let Some(hint) = hint.as_ref() {
+                                    super::raw_body_cache::record_chat_raw_body_from_full(
+                                        &serving.raw_body_cache,
+                                        raw_body,
+                                        &req,
+                                        hint,
+                                        &input,
+                                        keep_payload,
+                                    );
+                                }
                             }
                             (input, None)
                         }
@@ -1422,6 +1616,21 @@ impl Serving {
                 prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
                 apply_header_cache_salt(&mut input, &headers);
                 apply_header_timings(&mut input, &headers);
+                if let Err(msg) = apply_header_prefix_requirement(&mut input, &headers) {
+                    reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        protocol,
+                        400,
+                        &msg,
+                        "invalid_request_error",
+                        "invalid_request",
+                    );
+                    return Ok(());
+                }
+                serving
+                    .continuations
+                    .record_delta_tokens_saved(continuation_delta_tokens_saved);
                 if chat_only_route && input.n > 1 {
                     let chat_n = input.n;
                     return serving.run_chat_group(conn, req, input, &stamp, chat_n);
@@ -1434,6 +1643,7 @@ impl Serving {
                     sampling,
                     logprobs: chat_logprobs,
                     mut grammar,
+                    packed_grammar,
                     tool,
                     native,
                     reasoning_expected,
@@ -1452,6 +1662,7 @@ impl Serving {
                     continuous_usage_stats,
                     test,
                     cache_salt,
+                    prefix_requirement,
                     n: _,
                 } = input;
                 let elided_tools_declared = elided_body.tools_declared;
@@ -1739,7 +1950,7 @@ impl Serving {
                         // ladder (`mtp_request_eligible`), so a dense
                         // checkpoint is its own arm under the cohort mask.
                         logprobs.is_some(),
-                        serving.masks_native_request(native.as_deref()),
+                        packed_grammar.is_some() || serving.masks_native_request(native.as_deref()),
                         PrefixOwnership::Single,
                         // A single request has no wave admission plan. Under a
                         // world every rank would otherwise restore whatever its
@@ -1765,6 +1976,21 @@ impl Serving {
                         }
                     };
                     let mut resume = admission.resume;
+                    if let Some(miss) = prefix_requirement.check(
+                        resume.prefix_len,
+                        ids.len(),
+                        serving.page_tokens,
+                        serving.exact_continue,
+                    ) {
+                        serving.prefix_abandon_prelaunch_lane(
+                            0,
+                            admission.ticket,
+                            resume.prefix_slot,
+                            resume.snapshot_slot,
+                        );
+                        reply_prefix_cache_miss(conn, &mut serving.metrics, protocol, miss);
+                        return Ok(());
+                    }
                     let checkpoint = serving.resolve_admission_checkpoint(
                         &ids,
                         budget.max(1) as u32,
@@ -1941,19 +2167,12 @@ impl Serving {
                         test,
                         &sampling,
                     );
-                    let mask =
-                        serving
-                            .packed_masks
-                            .as_ref()
-                            .and(native.as_ref())
-                            .and_then(|config| {
-                                mtp::packed_mask::MaskLane::new(
-                                    config,
-                                    reasoning_expected,
-                                    &serving.eos,
-                                    &token_stops,
-                                )
-                            });
+                    let mask = serving.build_admission_mask_lane(
+                        native.as_deref(),
+                        packed_grammar,
+                        reasoning_expected,
+                        &token_stops,
+                    )?;
                     let (mtp_arm, mtp_arm_reason) = if mtp_eligible && mask.is_some() {
                         (
                             crate::mtp_serve::SpecArm::Speculative,
@@ -2773,6 +2992,11 @@ impl Serving {
                         &ids,
                         checkpoint.probed_trailing_anchor,
                         checkpoint.suppressed_trailing_anchor,
+                    );
+                    serving.note_session_slot(
+                        crate::serve_log::session_header(&headers),
+                        cache_salt,
+                        resume.snapshot_slot,
                     );
                     // The store took the prefix pages; the answer tail's pages
                     // are not read again, so return them before the tail.

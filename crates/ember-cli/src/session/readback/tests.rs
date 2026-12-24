@@ -948,3 +948,119 @@ fn completion_header_writer_stream_recovery_budget_fires_at_most_once() {
         assert_eq!(dst, fresh_good);
     }
 }
+
+#[test]
+fn unlanded_recopy_backoff_is_zero_on_first_retry_bounded_and_skipped_for_ready_or_sentinel_data() {
+    use std::time::Duration;
+
+    // 1. Schedule bounds: zero on attempt 0/1, geometric up to 1 ms cap, total 2.575 ms.
+    let expected = [
+        (0, Duration::ZERO),
+        (1, Duration::ZERO),
+        (2, Duration::from_micros(25)),
+        (3, Duration::from_micros(50)),
+        (4, Duration::from_micros(100)),
+        (5, Duration::from_micros(200)),
+        (6, Duration::from_micros(400)),
+        (7, Duration::from_micros(800)),
+        (8, Duration::from_micros(1_000)),
+        (99, Duration::from_micros(1_000)),
+    ];
+    for (attempt, delay) in expected {
+        assert_eq!(unlanded_recopy_backoff(attempt), delay, "attempt={attempt}");
+    }
+    let total_budget: Duration = (1..=RECOPY_LIMIT).map(unlanded_recopy_backoff).sum();
+    assert_eq!(total_budget, Duration::from_micros(2_575));
+
+    // 2. Healthy Agree read: 0 backoff invocations.
+    let clean = bytes(0x21, 32);
+    let mut low = vec![0u8; 32];
+    let mut high = vec![0u8; 32];
+    let mut attempts = Vec::new();
+    let accepted = settle_two_slices_with_backoff(
+        Site::SchedulerBytes,
+        &mut low,
+        &mut high,
+        0,
+        0,
+        |slot| {
+            slot.copy_from_slice(&clean);
+            Ok(())
+        },
+        |a| attempts.push(a),
+    )
+    .expect("healthy read settles");
+    assert_eq!(if accepted == 0 { &low } else { &high }, &clean);
+    assert!(attempts.is_empty());
+
+    // 3. Static payload containing BOTH sentinels settles in 3 copies with only
+    //    attempt=1 (zero sleep delay), proving static sentinel collisions never stall
+    //    or exhaust RECOPY_LIMIT.
+    let mut sentinel_payload = bytes(0x44, 32);
+    sentinel_payload[0..4].copy_from_slice(&SENTINELS[0].to_le_bytes());
+    sentinel_payload[8..12].copy_from_slice(&SENTINELS[1].to_le_bytes());
+    let mut low = vec![0u8; 32];
+    let mut high = vec![0u8; 32];
+    let mut attempts = Vec::new();
+    let accepted = settle_two_slices_with_backoff(
+        Site::SchedulerBytes,
+        &mut low,
+        &mut high,
+        0,
+        0,
+        |slot| {
+            slot.copy_from_slice(&sentinel_payload);
+            Ok(())
+        },
+        |a| attempts.push(a),
+    )
+    .expect("static sentinel payload settles on copy 2");
+    assert_eq!(if accepted == 0 { &low } else { &high }, &sentinel_payload);
+    assert_eq!(attempts, vec![1]);
+    assert_eq!(unlanded_recopy_backoff(attempts[0]), Duration::ZERO);
+
+    // 4. Persistent unlanded copies invoke backoff on retries 1..=RECOPY_LIMIT
+    //    and do NOT sleep after the final failed copy (`copies == RECOPY_LIMIT + 1`).
+    let mut low = vec![0u8; 32];
+    let mut high = vec![0u8; 32];
+    let mut attempts = Vec::new();
+    let err = settle_two_slices_with_backoff(
+        Site::SchedulerBytes,
+        &mut low,
+        &mut high,
+        0,
+        0,
+        |_| Ok(()), // leaves sentinel untouched -> unlanded every copy
+        |a| attempts.push(a),
+    )
+    .expect_err("persistent unlanded must fail closed");
+    let unsettled = err.downcast_ref::<Unsettled>().expect("Unsettled");
+    assert_eq!(unsettled.copies, RECOPY_LIMIT + 1);
+    assert_eq!(attempts, (1..=RECOPY_LIMIT).collect::<Vec<_>>());
+
+    // 5. Read-ahead (`ready = 2`) skips backoff while inspecting already-copied
+    //    halves (`copies == 1 < ready`), then backs off only before live recopies.
+    let mut low = vec![0u8; 32];
+    let mut high = vec![0u8; 32];
+    fill_with(&mut low, &SENTINELS[0].to_le_bytes()); // copy 0 unlanded
+    high.copy_from_slice(&clean); // copy 1 already landed in memory
+    let mut attempts = Vec::new();
+    let accepted = settle_two_slices_with_backoff(
+        Site::SchedulerBytes,
+        &mut low,
+        &mut high,
+        2,
+        0,
+        |slot| {
+            slot.copy_from_slice(&clean);
+            Ok(())
+        },
+        |a| attempts.push(a),
+    )
+    .expect("read-ahead settles after one live recopy");
+    assert_eq!(if accepted == 0 { &low } else { &high }, &clean);
+    assert!(
+        attempts.is_empty(),
+        "must not sleep while checking pre-copied ready halves, got {attempts:?}"
+    );
+}

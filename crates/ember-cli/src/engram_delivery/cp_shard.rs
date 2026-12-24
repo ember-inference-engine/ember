@@ -1,5 +1,5 @@
 //! Zig-Zag shard-only Engram gather and direct-offset upload for context-parallel
-//! prefill (`cp4_prefill{T}[-no-mtp]` and `cp2_prefill{T}[-no-mtp]`, `Refs #2516`).
+//! prefill (`cp{2,4}_prefill{T}`, `coexec_cp2_prefill{T}`, `cp4_terminal_prefill{T}`, and `-no-mtp` twins).
 //!
 //! In DP4-EP4 context-parallel prefill (`deepseek41/decoder.py`, `engram.py`),
 //! each rank's `PreparedEngram` runs `_lookup` (`COMPACT=True`, strictly
@@ -51,7 +51,7 @@ pub(crate) struct CpShardSpan {
     pub(crate) token_len: usize,
 }
 
-/// Validated per-rank Zig-Zag token slices for one `cp{2,4}_prefill{T}` launch.
+/// Validated per-rank Zig-Zag token slices for one CP prefill launch.
 ///
 /// Adjacent halves (e.g., `CP4` rank 3 `[6144..10240)` or `CP2` cp_rank 1
 /// `[2048..6144)` under Zig-Zag) coalesce into a single contiguous span.
@@ -88,7 +88,7 @@ impl CpRowSpans {
 impl CpShardPlan {
     /// Resolve the rank-local Zig-Zag Engram shard plan for `(graph, tokens, live_tokens)`.
     ///
-    /// Fails closed (`None`) unless `graph` is a signed `cp{2,4}_prefill{T}[-no-mtp]`
+    /// Fails closed (`None`) unless `graph` is a signed CP prefill (encoder, co-exec CP2, or terminal)
     /// graph whose capacity matches `tokens`, fits `ctx.contract`, and divides
     /// cleanly across `ctx.world_size`.
     #[must_use]
@@ -635,6 +635,8 @@ mod tests {
             ("cp4_prefill8192", 8192),
             ("cp4_prefill16384", 16_384),
             ("cp4_prefill16384-no-mtp", 16_384),
+            ("cp4_terminal_prefill2048", 2048),
+            ("cp4_terminal_prefill4096-no-mtp", 4096),
         ] {
             let mut covered = BTreeSet::new();
             for rank in 0..4 {
@@ -714,6 +716,56 @@ mod tests {
     }
 
     #[test]
+    fn cp4_terminal_shards_clip_at_the_last_live_token_not_the_padded_end() {
+        let contract = cp_contract(4096, &[4], true);
+        let live = 1537;
+        for rank in 0..4 {
+            let ctx = CpEngramContext {
+                rank,
+                world_size: 4,
+                contract,
+            };
+            let terminal = CpShardPlan::resolve(ctx, "cp4_terminal_prefill2048", 2048, live)
+                .expect("partial terminal shard");
+            assert_eq!(
+                Some(terminal),
+                CpShardPlan::resolve(ctx, "cp4_prefill2048", 2048, live)
+            );
+            // Rank 1 owns the back half [1536, 1792), of which only the
+            // sampling token is live. Rank 0's back half is entirely padding.
+            if rank == 1 {
+                assert_eq!(
+                    terminal.spans()[1],
+                    CpShardSpan {
+                        token_start: 1536,
+                        token_len: 1
+                    }
+                );
+            } else if rank == 0 {
+                assert_eq!(terminal.total_tokens(), 256);
+            }
+        }
+    }
+
+    #[test]
+    fn coexec_cp2_shards_match_ordinary_cp2_on_either_pair() {
+        let contract = cp_contract(2048, &[2], true);
+        for rank in 0..4 {
+            let ctx = CpEngramContext {
+                rank,
+                world_size: 4,
+                contract,
+            };
+            for live in [0, 129, 1537, 2048] {
+                let expected = CpShardPlan::resolve(ctx, "cp2_prefill2048", 2048, live).unwrap();
+                for name in ["coexec_cp2_prefill2048", "coexec_cp2_prefill2048-no-mtp"] {
+                    assert_eq!(CpShardPlan::resolve(ctx, name, 2048, live), Some(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cp_shard_resolve_fails_closed_on_non_cp_or_mismatched_contract() {
         let contract = cp_contract(8192, &[4], true);
         let ctx = CpEngramContext {
@@ -732,6 +784,7 @@ mod tests {
         }
         // Group 2 not declared in contract -> None.
         assert!(CpShardPlan::resolve(ctx, "cp2_prefill4096", 4096, 4096).is_none());
+        assert!(CpShardPlan::resolve(ctx, "coexec_cp2_prefill4096", 4096, 4096).is_none());
         // Capacity above contract.max_tokens -> None.
         assert!(CpShardPlan::resolve(ctx, "cp4_prefill16384", 16_384, 16_384).is_none());
         // Packed tokens mismatch -> None.

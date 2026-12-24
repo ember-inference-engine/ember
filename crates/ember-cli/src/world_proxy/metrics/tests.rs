@@ -665,6 +665,158 @@ fn unknown_series_fail_closed_even_inside_former_wildcard_prefixes() {
 }
 
 #[test]
+fn area02_telemetry_scopes_max_shared_counters_and_sum_rank_owned_values() {
+    let rank0 = "\
+ember_keep_alive_reused_total 4\n\
+ember_keep_alive_connections_closed_total 1\n\
+ember_prefix_guard_rejects_total 2\n\
+ember_anchors_active 3\n\
+ember_continuations_delta_tokens_saved_total 100\n\
+ember_continuations_stored_count 25\n\
+ember_continuations_stored_bytes 8192\n\
+ember_continuations_evictions_total 6\n\
+ember_continuations_budget_rejects_total 1\n\
+ember_quarantined_unmapped_graphs_total 5\n\
+ember_prompt_token_cache_bytes 1048576\n\
+ember_prompt_token_cache_limit_bytes 3221225472\n\
+ember_raw_prefix_cache_bytes 2097152\n\
+ember_raw_prefix_cache_limit_bytes 4294967296\n";
+    let rank1 = "\
+ember_keep_alive_reused_total 4\n\
+ember_keep_alive_connections_closed_total 1\n\
+ember_prefix_guard_rejects_total 3\n\
+ember_anchors_active 4\n\
+ember_continuations_delta_tokens_saved_total 200\n\
+ember_continuations_stored_count 26\n\
+ember_continuations_stored_bytes 9000\n\
+ember_continuations_evictions_total 7\n\
+ember_continuations_budget_rejects_total 2\n\
+ember_quarantined_unmapped_graphs_total 5\n\
+ember_prompt_token_cache_bytes 1048576\n\
+ember_prompt_token_cache_limit_bytes 3221225472\n\
+ember_raw_prefix_cache_bytes 2097152\n\
+ember_raw_prefix_cache_limit_bytes 4294967296\n";
+    let responses = [
+        parse_response(http_response("GET", "text/plain; version=0.0.4", rank0).into_bytes())
+            .unwrap(),
+        parse_response(http_response("GET", "text/plain; version=0.0.4", rank1).into_bytes())
+            .unwrap(),
+    ];
+    let merged = merge_prometheus(&responses).expect("merge area-02 telemetry");
+    assert_eq!(
+        prometheus_value(&merged, "ember_keep_alive_reused_total"),
+        "4"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_keep_alive_connections_closed_total"),
+        "1"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_prefix_guard_rejects_total"),
+        "5"
+    );
+    assert_eq!(prometheus_value(&merged, "ember_anchors_active"), "3");
+    assert_eq!(
+        prometheus_value(&merged, "ember_continuations_delta_tokens_saved_total"),
+        "300"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_continuations_stored_count"),
+        "25"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_continuations_stored_bytes"),
+        "8192"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_continuations_evictions_total"),
+        "6"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_continuations_budget_rejects_total"),
+        "1"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_quarantined_unmapped_graphs_total"),
+        "5"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_prompt_token_cache_bytes"),
+        "1048576"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_prompt_token_cache_limit_bytes"),
+        "3221225472"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_raw_prefix_cache_bytes"),
+        "2097152"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_raw_prefix_cache_limit_bytes"),
+        "4294967296"
+    );
+
+    let json0 = "{\"ember_keep_alive_reused_total\":4,\
+\"ember_keep_alive_connections_closed_total\":1,\
+\"ember_prefix_guard_rejects_total\":2,\
+\"ember_anchors_active\":3,\
+\"ember_continuations_delta_tokens_saved_total\":100,\
+\"ember_continuations_stored_count\":25,\
+\"ember_continuations_stored_bytes\":8192,\
+\"ember_continuations_evictions_total\":6,\
+\"ember_continuations_budget_rejects_total\":1,\
+\"ember_quarantined_unmapped_graphs_total\":5,\
+\"ember_prompt_token_cache_bytes\":1048576,\
+\"ember_prompt_token_cache_limit_bytes\":3221225472,\
+\"ember_raw_prefix_cache_bytes\":2097152,\
+\"ember_raw_prefix_cache_limit_bytes\":4294967296}";
+    let json1 = "{\"ember_keep_alive_reused_total\":4,\
+\"ember_keep_alive_connections_closed_total\":1,\
+\"ember_prefix_guard_rejects_total\":3,\
+\"ember_anchors_active\":4,\
+\"ember_continuations_delta_tokens_saved_total\":200,\
+\"ember_continuations_stored_count\":26,\
+\"ember_continuations_stored_bytes\":9000,\
+\"ember_continuations_evictions_total\":7,\
+\"ember_continuations_budget_rejects_total\":2,\
+\"ember_quarantined_unmapped_graphs_total\":5,\
+\"ember_prompt_token_cache_bytes\":1048576,\
+\"ember_prompt_token_cache_limit_bytes\":3221225472,\
+\"ember_raw_prefix_cache_bytes\":2097152,\
+\"ember_raw_prefix_cache_limit_bytes\":4294967296}";
+    let json_responses = [
+        parse_response(http_response("GET", "application/json", json0).into_bytes()).unwrap(),
+        parse_response(http_response("GET", "application/json", json1).into_bytes()).unwrap(),
+    ];
+    let merged_json: serde_json::Value =
+        serde_json::from_str(&merge_json(&json_responses).expect("merge area-02 JSON"))
+            .expect("valid merged JSON");
+    assert_eq!(merged_json["ember_keep_alive_reused_total"], 4);
+    assert_eq!(merged_json["ember_prefix_guard_rejects_total"], 5);
+    assert_eq!(merged_json["ember_anchors_active"], 3);
+    assert_eq!(
+        merged_json["ember_continuations_delta_tokens_saved_total"],
+        300
+    );
+    assert_eq!(merged_json["ember_continuations_stored_count"], 25);
+    assert_eq!(merged_json["ember_continuations_stored_bytes"], 8192);
+    assert_eq!(merged_json["ember_continuations_evictions_total"], 6);
+    assert_eq!(merged_json["ember_continuations_budget_rejects_total"], 1);
+    assert_eq!(merged_json["ember_quarantined_unmapped_graphs_total"], 5);
+    assert_eq!(merged_json["ember_prompt_token_cache_bytes"], 1_048_576);
+    assert_eq!(
+        merged_json["ember_prompt_token_cache_limit_bytes"],
+        3_221_225_472u64
+    );
+    assert_eq!(merged_json["ember_raw_prefix_cache_bytes"], 2_097_152);
+    assert_eq!(
+        merged_json["ember_raw_prefix_cache_limit_bytes"],
+        4_294_967_296u64
+    );
+}
+
+#[test]
 fn dp_ep_metrics_merge_lane_phase_and_snapshot_backing_without_inflating_pending() {
     // 4 ranks sharing a process-global admission queue (`PENDING_JOBS = 10` on
     // rank 0, slightly stale `12` on rank 1). Each rank's `ember_queued_prefill_lanes`
@@ -1694,6 +1846,11 @@ fn cursor_lockstep_and_lazy_metadata_match_across_interleaved_scopes_and_drift()
 #[test]
 fn shadow_metrics_merge_world_gauges_from_rank0_and_sum_probe_counters() {
     let make_prom = |rank: u64, launches: u64, hits: u64, elim: u64, oracle: u64| {
+        let remote_deflected_bps = 400 + rank * 10;
+        let wire_sends_eliminated_bps = 200 + rank * 5;
+        let epoch_latency = 0.010 + rank as f64 * 0.001;
+        let elapsed_total = 0.100 + rank as f64 * 0.010;
+        let swap_mibs = 100.0 + rank as f64 * 10.0;
         format!(
             "\
 ember_shadow_mode 2\n\
@@ -1714,6 +1871,11 @@ ember_shadow_oracle_elastic_k8_bps 7350\n\
 ember_shadow_refresh_epochs_total 4\n\
 ember_shadow_swaps_applied_total 128\n\
 ember_shadow_swap_p2p_bytes_total 2264924160\n\
+ember_shadow_remote_deflected_bps {remote_deflected_bps}\n\
+ember_shadow_wire_sends_eliminated_bps {wire_sends_eliminated_bps}\n\
+ember_shadow_refresh_epoch_latency_seconds {epoch_latency:.6}\n\
+ember_shadow_refresh_elapsed_seconds_total {elapsed_total:.6}\n\
+ember_shadow_swap_p2p_mib_per_second {swap_mibs:.6}\n\
 ember_shadow_probe_graphs_patched 10\n\
 ember_shadow_probe_nodes_patched 400\n\
 ember_shadow_route_launches_total {launches}\n\
@@ -1836,6 +1998,26 @@ ember_shadow_eliminated_remote_sends_total {elim}\n",
     assert_eq!(
         prometheus_value(&merged, "ember_shadow_swap_p2p_bytes_total"),
         "2264924160"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_shadow_remote_deflected_bps"),
+        "400"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_shadow_wire_sends_eliminated_bps"),
+        "200"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_shadow_refresh_epoch_latency_seconds"),
+        "0.01"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_shadow_refresh_elapsed_seconds_total"),
+        "0.1"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_shadow_swap_p2p_mib_per_second"),
+        "100.0"
     );
     // Per-rank counters sum across all 4 ranks.
     assert_eq!(
@@ -2140,5 +2322,205 @@ fn vmm_tier_metrics_merge_cleanly_when_only_a_subset_of_ranks_enabled_vmm() {
     assert!(
         err_b.contains("missing required metric"),
         "unexpected error: {err_b}"
+    );
+}
+
+#[test]
+fn host_tier_metrics_sum_across_dp_ep_ranks_in_prometheus_and_json() {
+    let make_prom = |reqs: u64, mul: Option<u64>| {
+        let mut body = format!(
+            "# HELP ember_requests_total Requests completed.\n\
+             # TYPE ember_requests_total counter\n\
+             ember_requests_total {reqs}\n"
+        );
+        if let Some(m) = mul {
+            body.push_str(&format!(
+                "# HELP ember_host_tier_records Live parked records.\n\
+                 # TYPE ember_host_tier_records gauge\n\
+                 ember_host_tier_records {}\n\
+                 # HELP ember_host_tier_bytes Live charged bytes.\n\
+                 # TYPE ember_host_tier_bytes gauge\n\
+                 ember_host_tier_bytes {}\n\
+                 # HELP ember_host_tier_records_bytes Live record bytes.\n\
+                 # TYPE ember_host_tier_records_bytes gauge\n\
+                 ember_host_tier_records_bytes {}\n\
+                 # HELP ember_host_tier_preparked_records Preparked records.\n\
+                 # TYPE ember_host_tier_preparked_records gauge\n\
+                 ember_host_tier_preparked_records {}\n\
+                 # HELP ember_host_tier_preparked_bytes Preparked bytes.\n\
+                 # TYPE ember_host_tier_preparked_bytes gauge\n\
+                 ember_host_tier_preparked_bytes {}\n\
+                 # HELP ember_host_tier_bound_bytes Effective bound.\n\
+                 # TYPE ember_host_tier_bound_bytes gauge\n\
+                 ember_host_tier_bound_bytes {}\n\
+                 # HELP ember_host_tier_configured_bound_bytes Configured bound.\n\
+                 # TYPE ember_host_tier_configured_bound_bytes gauge\n\
+                 ember_host_tier_configured_bound_bytes {}\n\
+                 # HELP ember_host_tier_parks_total Parks.\n\
+                 # TYPE ember_host_tier_parks_total counter\n\
+                 ember_host_tier_parks_total {}\n\
+                 # HELP ember_host_tier_parked_bytes_total Parked bytes.\n\
+                 # TYPE ember_host_tier_parked_bytes_total counter\n\
+                 ember_host_tier_parked_bytes_total {}\n\
+                 # HELP ember_host_tier_restores_total Restores.\n\
+                 # TYPE ember_host_tier_restores_total counter\n\
+                 ember_host_tier_restores_total {}\n\
+                 # HELP ember_host_tier_restored_bytes_total Restored bytes.\n\
+                 # TYPE ember_host_tier_restored_bytes_total counter\n\
+                 ember_host_tier_restored_bytes_total {}\n\
+                 # HELP ember_host_tier_evictions_total Evictions.\n\
+                 # TYPE ember_host_tier_evictions_total counter\n\
+                 ember_host_tier_evictions_total {}\n\
+                 # HELP ember_host_tier_headroom_trims_total Headroom trims.\n\
+                 # TYPE ember_host_tier_headroom_trims_total counter\n\
+                 ember_host_tier_headroom_trims_total {}\n\
+                 # HELP ember_host_tier_headroom_declines_total Headroom declines.\n\
+                 # TYPE ember_host_tier_headroom_declines_total counter\n\
+                 ember_host_tier_headroom_declines_total {}\n",
+                m * 10,
+                m * 1_000_000,
+                m * 800_000,
+                m,
+                m * 100_000,
+                m * 4_000_000,
+                m * 8_000_000,
+                m * 30,
+                m * 5_000_000,
+                m * 15,
+                m * 2_500_000,
+                m * 12,
+                m * 4,
+                m * 2,
+            ));
+        }
+        parse_response(http_response("GET", "text/plain; version=0.0.4", &body).into_bytes())
+            .unwrap()
+    };
+    let make_json = |reqs: u64, mul: Option<u64>| {
+        let mut obj = serde_json::json!({ "ember_requests_total": reqs });
+        if let Some(m) = mul {
+            let map = obj.as_object_mut().unwrap();
+            map.insert("ember_host_tier_records".into(), (m * 10).into());
+            map.insert("ember_host_tier_bytes".into(), (m * 1_000_000).into());
+            map.insert("ember_host_tier_records_bytes".into(), (m * 800_000).into());
+            map.insert("ember_host_tier_preparked_records".into(), m.into());
+            map.insert(
+                "ember_host_tier_preparked_bytes".into(),
+                (m * 100_000).into(),
+            );
+            map.insert("ember_host_tier_bound_bytes".into(), (m * 4_000_000).into());
+            map.insert(
+                "ember_host_tier_configured_bound_bytes".into(),
+                (m * 8_000_000).into(),
+            );
+            map.insert("ember_host_tier_parks_total".into(), (m * 30).into());
+            map.insert(
+                "ember_host_tier_parked_bytes_total".into(),
+                (m * 5_000_000).into(),
+            );
+            map.insert("ember_host_tier_restores_total".into(), (m * 15).into());
+            map.insert(
+                "ember_host_tier_restored_bytes_total".into(),
+                (m * 2_500_000).into(),
+            );
+            map.insert("ember_host_tier_evictions_total".into(), (m * 12).into());
+            map.insert(
+                "ember_host_tier_headroom_trims_total".into(),
+                (m * 4).into(),
+            );
+            map.insert(
+                "ember_host_tier_headroom_declines_total".into(),
+                (m * 2).into(),
+            );
+        }
+        parse_response(http_response("GET", "application/json", &obj.to_string()).into_bytes())
+            .unwrap()
+    };
+
+    // 4-rank DP-EP world: all ranks active (multipliers 1+2+3+4 = 10).
+    let prom_all = vec![
+        make_prom(10, Some(1)),
+        make_prom(20, Some(2)),
+        make_prom(30, Some(3)),
+        make_prom(40, Some(4)),
+    ];
+    let merged = merge_prometheus(&prom_all).expect("4-rank host_tier merge");
+    assert_eq!(prometheus_value(&merged, "ember_host_tier_records"), "100");
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_bytes"),
+        "10000000"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_bound_bytes"),
+        "40000000"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_configured_bound_bytes"),
+        "80000000"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_parks_total"),
+        "300"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_restores_total"),
+        "150"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_headroom_trims_total"),
+        "40"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_host_tier_headroom_declines_total"),
+        "20"
+    );
+
+    let json_all = vec![
+        make_json(10, Some(1)),
+        make_json(20, Some(2)),
+        make_json(30, Some(3)),
+        make_json(40, Some(4)),
+    ];
+    let merged_json: Value =
+        serde_json::from_str(&merge_json(&json_all).expect("4-rank host_tier JSON merge")).unwrap();
+    assert_eq!(merged_json["ember_host_tier_records"], 100);
+    assert_eq!(merged_json["ember_host_tier_bytes"], 10_000_000);
+    assert_eq!(merged_json["ember_host_tier_records_bytes"], 8_000_000);
+    assert_eq!(merged_json["ember_host_tier_preparked_records"], 10);
+    assert_eq!(merged_json["ember_host_tier_preparked_bytes"], 1_000_000);
+    assert_eq!(merged_json["ember_host_tier_bound_bytes"], 40_000_000);
+    assert_eq!(
+        merged_json["ember_host_tier_configured_bound_bytes"],
+        80_000_000
+    );
+    assert_eq!(merged_json["ember_host_tier_parks_total"], 300);
+    assert_eq!(
+        merged_json["ember_host_tier_parked_bytes_total"],
+        50_000_000
+    );
+    assert_eq!(merged_json["ember_host_tier_restores_total"], 150);
+    assert_eq!(
+        merged_json["ember_host_tier_restored_bytes_total"],
+        25_000_000
+    );
+    assert_eq!(merged_json["ember_host_tier_evictions_total"], 120);
+    assert_eq!(merged_json["ember_host_tier_headroom_trims_total"], 40);
+    assert_eq!(merged_json["ember_host_tier_headroom_declines_total"], 20);
+
+    // Partial-rank presence (optional per-rank series must not fail closed).
+    let prom_partial = vec![
+        make_prom(10, None),
+        make_prom(20, Some(2)),
+        make_prom(30, None),
+        make_prom(40, Some(3)),
+    ];
+    let merged_partial = merge_prometheus(&prom_partial).expect("partial-rank host_tier merge");
+    assert_eq!(
+        prometheus_value(&merged_partial, "ember_host_tier_records"),
+        "50"
+    );
+    assert_eq!(
+        prometheus_value(&merged_partial, "ember_host_tier_headroom_trims_total"),
+        "20"
     );
 }

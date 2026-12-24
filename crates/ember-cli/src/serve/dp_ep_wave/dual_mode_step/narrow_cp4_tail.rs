@@ -55,8 +55,8 @@ pub(super) struct NarrowCp4Span<'a> {
     pub(super) graph: &'a str,
     pub(super) prompt_start: usize,
     pub(super) prompt_end: usize,
-    /// Number of full reports starting at `start_idx` strictly before
-    /// `prompt_end` (or exact count when `closing_terminal.is_none()`).
+    /// Full reports consumed, including the sampling report for a signed
+    /// terminal (`prompt_end == ids_len`), excluding a partially split report.
     pub(super) consumed_reports: usize,
     /// When `Some((term_graph, term_start, term_end))`, `prompt_end` lands
     /// strictly inside the closing sampling report and the immediate next rung
@@ -148,11 +148,7 @@ pub(super) fn plan_narrow_cp4_coalesce_span<'a>(
     prompt_logprobs: bool,
     cp4_max_tokens_cap: Option<usize>,
 ) -> Option<NarrowCp4Span<'a>> {
-    if is_media
-        || prompt_logprobs
-        || !parallelism.supports_cp_group(4)
-        || !graph_index.has_wide_cp4_prefills()
-    {
+    if is_media || prompt_logprobs || !parallelism.supports_cp_group(4) {
         return None;
     }
     let first = reports.get(start_idx)?;
@@ -173,6 +169,11 @@ pub(super) fn plan_narrow_cp4_coalesce_span<'a>(
     let mut effective_max = max_cp_tokens.min(base_chunk.saturating_mul(4));
     if let Some(cap) = cp4_max_tokens_cap {
         effective_max = effective_max.min(cap);
+    }
+
+    let terminal = graph_index.cp4_terminal_for(remaining_tokens, effective_max, no_mtp);
+    if terminal.is_none() && !graph_index.has_wide_cp4_prefills() {
+        return None;
     }
 
     // Check whether contiguous reports from `start_idx` reach `ids_len` cleanly
@@ -208,6 +209,17 @@ pub(super) fn plan_narrow_cp4_coalesce_span<'a>(
     }
 
     if tail_reaches_end {
+        // A signed terminal consumes the closing report itself, including
+        // its sample and any final cache boundary. No synthetic split.
+        if let Some(graph) = terminal {
+            return Some(NarrowCp4Span {
+                graph,
+                prompt_start: first.prompt_start,
+                prompt_end: ids_len,
+                consumed_reports: closing_offset + 1,
+                closing_terminal: None,
+            });
+        }
         if let Some((cp4_graph, enc_tokens, term_graph)) = select_partial_cp4_tail(
             parallelism,
             graph_index,

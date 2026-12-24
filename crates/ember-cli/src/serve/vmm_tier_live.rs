@@ -293,6 +293,7 @@ impl VmmLiveScratch {
         self.entry_slot_u16.reserve(n);
 
         let mut max_dense_slot = 0usize;
+        let mut has_aliases = false;
         let (s0, s1) = cached.as_slices();
         for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
             let Ok(slot_idx) = usize::try_from(entry.slot) else {
@@ -341,6 +342,7 @@ impl VmmLiveScratch {
                 node.entry_head = idx_u32;
                 node.entry_tail = idx_u32;
             } else {
+                has_aliases = true;
                 let prev = node.entry_tail as usize;
                 self.next_same_slot[prev] = idx_u32;
                 node.entry_tail = idx_u32;
@@ -398,25 +400,67 @@ impl VmmLiveScratch {
         }
 
         if let Some(dm_ref) = dm {
-            if dm_ref.pinned_parked_checkpoint_count() > 0 {
-                for i in 0..self.entry_slot_u16.len() {
-                    let slot_u16 = self.entry_slot_u16[i];
-                    let slot_idx = slot_u16 as usize;
-                    if (self.nodes[slot_idx].flags & LIVE_FLAG_P2P) != 0 {
-                        continue;
+            // Snapshot active peer-reader pins once for the whole graph build
+            // (O(1) when no P2P pins exist) instead of taking the global
+            // live-state lock once per cached entry on every wave-boundary VMM
+            // maintenance pass. `try_retire_parked_subtree` remains the
+            // authoritative atomic pin gate before any page swap.
+            let pinned_rows = dm_ref.pinned_parked_snapshot_rows_for_rank(rank);
+            for row in pinned_rows {
+                // Skip stale-generation nodes and parent-only nodes (a pinned
+                // snapshot row with no resident cached entry), matching the
+                // per-entry loop this replaces. `LIVE_DENSE_SLOT_LIMIT` fits
+                // in `u16`.
+                let Some(node) = self.nodes.get(row) else {
+                    continue;
+                };
+                if node.gen != g
+                    || (node.flags & LIVE_FLAG_HAS_ENTRY) == 0
+                    || (node.flags & LIVE_FLAG_P2P) != 0
+                {
+                    continue;
+                }
+                let Ok(mut cur) = u16::try_from(row) else {
+                    continue;
+                };
+                while cur != LIVE_NO_PARENT_U16 {
+                    let node = &mut self.nodes[cur as usize];
+                    if node.gen != g || (node.flags & LIVE_FLAG_P2P) != 0 {
+                        break;
                     }
-                    if !dm_ref.is_parked_slot_p2p_pinned(rank, slot_idx) {
-                        continue;
-                    }
-                    let mut cur = slot_u16;
-                    while cur != LIVE_NO_PARENT_U16 {
-                        let node = &mut self.nodes[cur as usize];
-                        if node.gen != g || (node.flags & LIVE_FLAG_P2P) != 0 {
-                            break;
+                    node.flags |= LIVE_FLAG_P2P;
+                    cur = node.parent_last;
+                }
+            }
+        }
+
+        // First/last links are sufficient on unique rings. On aliases, each
+        // marked slot must propagate its own reasons over *all* parent edges.
+        if has_aliases {
+            let reasons = LIVE_FLAG_ACTIVE | LIVE_FLAG_UNSETTLED_PROMO | LIVE_FLAG_P2P;
+            self.active_roots.clear();
+            for (idx, &slot) in self.entry_slot_u16.iter().enumerate() {
+                let node = &self.nodes[slot as usize];
+                if node.entry_head as usize == idx
+                    && node.entry_head != node.entry_tail
+                    && node.flags & reasons != 0
+                {
+                    self.active_roots.push(slot);
+                }
+            }
+            while let Some(slot) = self.active_roots.pop() {
+                let node = &self.nodes[slot as usize];
+                let flags = node.flags & reasons;
+                let mut idx = node.entry_head;
+                while idx != LIVE_NONE {
+                    if let Some(parent) = cached[idx as usize].parent_slot() {
+                        let ancestor = &mut self.nodes[parent as usize];
+                        if ancestor.flags & flags != flags {
+                            ancestor.flags |= flags;
+                            self.active_roots.push(parent as u16);
                         }
-                        node.flags |= LIVE_FLAG_P2P;
-                        cur = node.parent_last;
                     }
+                    idx = self.next_same_slot[idx as usize];
                 }
             }
         }
@@ -450,6 +494,41 @@ impl VmmLiveScratch {
             && (node.visit_gen == excluded_gen
                 || (node.flags & (LIVE_FLAG_ACTIVE | LIVE_FLAG_P2P | LIVE_FLAG_UNSETTLED_PROMO))
                     != 0)
+    }
+
+    /// Dense-graph counterpart to [`SparseSlotGraph::mark_pinned_anchor_subtrees`]:
+    /// stamp each pinned continuation anchor and its ancestor slots with
+    /// `excluded_gen` so `select_cold_vram_demote_actions` cannot demote a
+    /// pinned chain's parent/root checkpoints to Host-VMM.
+    fn mark_pinned_anchor_ancestors_dense(
+        &mut self,
+        cached: &VecDeque<CachedPrefix>,
+        evict_ctx: &EvictionContext<'_>,
+        excluded_gen: u32,
+    ) {
+        if !evict_ctx.has_anchor_pins() {
+            return;
+        }
+        // The graph indexes every parent and every alias. A protected
+        // descendant can reach an alias without that alias itself being pinned.
+        self.subtree_slots.clear();
+        for entry in cached.iter().filter(|e| evict_ctx.is_pinned(e)) {
+            self.subtree_slots.push(entry.slot);
+        }
+        while let Some(slot) = self.subtree_slots.pop() {
+            let node = &mut self.nodes[slot as usize];
+            if node.visit_gen == excluded_gen {
+                continue;
+            }
+            node.visit_gen = excluded_gen;
+            let mut idx = node.entry_head;
+            while idx != LIVE_NONE {
+                if let Some(parent) = cached[idx as usize].parent_slot() {
+                    self.subtree_slots.push(parent);
+                }
+                idx = self.next_same_slot[idx as usize];
+            }
+        }
     }
 
     #[inline]
@@ -740,6 +819,7 @@ struct SparseSlotGraph {
     active_subtrees: HashSet<i64, SeededU64BuildHasher>,
     unsettled_promo_subtrees: HashSet<i64, SeededU64BuildHasher>,
     p2p_pinned_subtrees: HashSet<i64, SeededU64BuildHasher>,
+    pinned_anchor_subtrees: HashSet<i64, SeededU64BuildHasher>,
     parent_first: HashMap<i64, Option<i64>, SeededU64BuildHasher>,
     children: HashMap<i64, SlotBucket<i64>, SeededU64BuildHasher>,
     entries_by_slot: HashMap<i64, SlotBucket<usize>, SeededU64BuildHasher>,
@@ -755,7 +835,10 @@ impl SparseSlotGraph {
         host_prepark_slot: Option<i64>,
         runtime: &VmmTierRuntime,
     ) -> Self {
-        let has_p2p_pins = dm.is_some_and(|dm_ref| dm_ref.pinned_parked_checkpoint_count() > 0);
+        let pinned_rows: Vec<usize> = dm.map_or_else(Vec::new, |dm_ref| {
+            dm_ref.pinned_parked_snapshot_rows_for_rank(rank)
+        });
+        let has_p2p_pins = !pinned_rows.is_empty();
         let has_unsettled_promos = runtime.has_unsettled_promotions();
         let cap = cached.len();
         let mut parent_first: HashMap<i64, Option<i64>, SeededU64BuildHasher> =
@@ -803,7 +886,7 @@ impl SparseSlotGraph {
 
         let mut active_subtrees: HashSet<i64, SeededU64BuildHasher> =
             HashSet::with_hasher(SeededU64BuildHasher::default());
-        for root in active_roots {
+        for &root in &active_roots {
             let mut cur = Some(root);
             while let Some(slot) = cur {
                 if !active_subtrees.insert(slot) {
@@ -828,22 +911,48 @@ impl SparseSlotGraph {
         let mut p2p_pinned_subtrees: HashSet<i64, SeededU64BuildHasher> =
             HashSet::with_hasher(SeededU64BuildHasher::default());
         if has_p2p_pins {
-            if let Some(dm_ref) = dm {
-                for entry in s0.iter().chain(s1.iter()) {
-                    let Ok(row) = usize::try_from(entry.slot) else {
-                        continue;
-                    };
-                    if p2p_pinned_subtrees.contains(&entry.slot)
-                        || !dm_ref.is_parked_slot_p2p_pinned(rank, row)
-                    {
-                        continue;
+            for row in pinned_rows {
+                let Ok(row_slot) = i64::try_from(row) else {
+                    continue;
+                };
+                // Match the per-entry loop this replaces: a pinned snapshot row
+                // with no resident cached entry marks nothing in the sparse graph.
+                if !entries_by_slot.contains_key(&row_slot)
+                    || p2p_pinned_subtrees.contains(&row_slot)
+                {
+                    continue;
+                }
+                let mut cur = Some(row_slot);
+                while let Some(slot) = cur {
+                    if !p2p_pinned_subtrees.insert(slot) {
+                        break;
                     }
-                    let mut cur = Some(entry.slot);
-                    while let Some(slot) = cur {
-                        if !p2p_pinned_subtrees.insert(slot) {
-                            break;
+                    cur = parent_last.get(&slot).copied().flatten();
+                }
+            }
+        }
+
+        if entries_by_slot.len() < cached.len() {
+            for protected in [
+                &mut active_subtrees,
+                &mut unsettled_promo_subtrees,
+                &mut p2p_pinned_subtrees,
+            ] {
+                active_roots.clear();
+                active_roots.extend(
+                    protected.iter().copied().filter(|slot| {
+                        matches!(entries_by_slot.get(slot), Some(SlotBucket::Many(_)))
+                    }),
+                );
+                while let Some(slot) = active_roots.pop() {
+                    if let Some(entries) = entries_by_slot.get(&slot) {
+                        for &idx in entries {
+                            if let Some(parent) = cached[idx].parent_slot() {
+                                if protected.insert(parent) {
+                                    active_roots.push(parent);
+                                }
+                            }
                         }
-                        cur = parent_last.get(&slot).copied().flatten();
                     }
                 }
             }
@@ -853,6 +962,7 @@ impl SparseSlotGraph {
             active_subtrees,
             unsettled_promo_subtrees,
             p2p_pinned_subtrees,
+            pinned_anchor_subtrees: HashSet::with_hasher(SeededU64BuildHasher::default()),
             parent_first,
             children,
             entries_by_slot,
@@ -868,7 +978,46 @@ impl SparseSlotGraph {
 
     #[inline]
     fn is_demote_blocked(&self, slot: i64) -> bool {
-        self.is_blocked(slot) || self.unsettled_promo_subtrees.contains(&slot)
+        self.is_blocked(slot)
+            || self.unsettled_promo_subtrees.contains(&slot)
+            || self.pinned_anchor_subtrees.contains(&slot)
+    }
+
+    /// Mark every pinned continuation anchor and its ancestor slots so cold
+    /// VRAM demotion keeps a pinned chain's parent checkpoints resident too. A
+    /// pinned child's logical page table names its ancestors' pages, and the
+    /// #2658 contract promises matching entries *and* ancestors stay protected
+    /// until unpinned or TTL-expired (host-VMM eviction already propagates
+    /// `blocked` upward the same way).
+    fn mark_pinned_anchor_subtrees(
+        &mut self,
+        cached: &VecDeque<CachedPrefix>,
+        evict_ctx: &EvictionContext<'_>,
+        pending: &mut Vec<i64>,
+    ) {
+        self.pinned_anchor_subtrees.clear();
+        pending.clear();
+        if !evict_ctx.has_anchor_pins() {
+            return;
+        }
+        pending.extend(
+            cached
+                .iter()
+                .filter(|e| evict_ctx.is_pinned(e))
+                .map(|e| e.slot),
+        );
+        while let Some(slot) = pending.pop() {
+            if !self.pinned_anchor_subtrees.insert(slot) {
+                continue;
+            }
+            if let Some(entries) = self.entries_by_slot.get(&slot) {
+                pending.extend(
+                    entries
+                        .into_iter()
+                        .filter_map(|&idx| cached[idx].parent_slot()),
+                );
+            }
+        }
     }
 
     #[inline]
@@ -947,6 +1096,17 @@ impl SparseSlotGraph {
             }
         }
     }
+}
+
+// Tier counts establish how many pages can move, not whether the cached
+// logical tail still names the lease. Never migrate a stale or truncated row.
+#[inline]
+fn aligned_lease_tail(owned: &[u64], tail: &[i32]) -> bool {
+    owned.len() == tail.len()
+        && owned
+            .iter()
+            .zip(tail)
+            .all(|(&pid, &logical)| i32::try_from(pid).ok() == Some(logical))
 }
 
 #[inline]
@@ -1207,19 +1367,15 @@ impl Serving {
     /// Cross-GPU BAR1 fence right before `DualModeWorldState::agree_step`:
     /// settles unsettled VMM promotions only when this rank's report advertises
     /// VRAM pages that sibling GPUs may P2P-read (`NarrowJoin` or
-    /// `Wide -> Narrow` mirror), aborting the world cleanly on driver failure.
+    /// `Wide -> Narrow` mirror) AND at least one of those pages is an exact
+    /// destination written by an unsettled promoted cached-prefix entry,
+    /// aborting the world cleanly on driver failure.
     pub(in crate::serve) fn settle_vmm_promotions_for_dual_mode_report(
         &mut self,
         report: &crate::dual_mode::live::DualModeRankReport,
         world: &crate::rank_group::RankWorld,
     ) -> anyhow::Result<()> {
-        if self.has_unsettled_vmm_promotions()
-            && (report
-                .new_joins
-                .iter()
-                .any(|j| !j.owner_local_prefix_pages.is_empty())
-                || report.lanes.iter().any(|l| !l.page_ids.is_empty()))
-        {
+        if self.vmm_report_requires_promotion_peer_read_fence(report) {
             self.settle_vmm_promotions_for_peer_read()
                 .inspect_err(|e| {
                     world.abort_in_wave(
@@ -1230,6 +1386,84 @@ impl Serving {
                 })?;
         }
         Ok(())
+    }
+
+    /// Whether `report` requires settling unsettled Host-VMM -> VRAM
+    /// promotions before a cross-rank BAR1 peer read.
+    ///
+    /// The report advertises cross-rank BAR1-readable KV pages only through
+    /// `DualModeLaneReport::page_ids` and
+    /// `NarrowJoinAnnouncement::owner_local_prefix_pages`. An in-flight
+    /// promotion of an idle cached prefix whose pages appear in neither field
+    /// cannot be read by a sibling rank on this step, so blocking the host on
+    /// `cuEventSynchronize` for it is unnecessary wave-boundary work.
+    ///
+    /// Exact destination page ids are captured on each in-flight promotion
+    /// event at enqueue, so no `Serving::cached` slot/alias scan is needed and
+    /// stale slot reuse cannot hide a promoted page.
+    ///
+    /// Fails closed (`true`): if any unsettled promotion lacks exact
+    /// destination page evidence or a permanently unsettled `event_sync`
+    /// taint exists, the report cannot be proven disjoint from that promotion
+    /// DMA and the caller must settle every promotion. When the report
+    /// advertises no pages at all, returns `false` before allocating any
+    /// snapshot, matching the prior empty-report fast path.
+    pub(in crate::serve) fn vmm_report_requires_promotion_peer_read_fence(
+        &self,
+        report: &crate::dual_mode::live::DualModeRankReport,
+    ) -> bool {
+        let report_has_pages = report.lanes.iter().any(|lane| !lane.page_ids.is_empty())
+            || report
+                .new_joins
+                .iter()
+                .any(|join| !join.owner_local_prefix_pages.is_empty());
+        if !report_has_pages || !self.has_unsettled_vmm_promotions() {
+            return false;
+        }
+        let (promoted_pages, complete) = self.unsettled_promoted_page_ids_snapshot();
+        if !complete || promoted_pages.is_empty() {
+            return true;
+        }
+        Self::report_references_promoted_pages(&promoted_pages, report)
+    }
+
+    /// Snapshot of exact unsettled promoted destination page ids visible to
+    /// this serving rank (the injected test runtime in unit tests, otherwise
+    /// the attached [`VmmTierRuntime`]).
+    fn unsettled_promoted_page_ids_snapshot(&self) -> (std::borrow::Cow<'_, [u32]>, bool) {
+        #[cfg(test)]
+        if let Some(rt) = self.s.test_vmm_runtime.as_ref() {
+            return rt.unsettled_promoted_page_ids();
+        }
+        self.s
+            .session
+            .as_ref()
+            .and_then(|s| s.vmm_runtime.as_ref())
+            .map_or_else(
+                || (std::borrow::Cow::Borrowed(&[] as &[u32]), true),
+                VmmTierRuntime::unsettled_promoted_page_ids,
+            )
+    }
+
+    /// Whether any report lane or new join advertises one of `promoted_pages`.
+    /// `promoted_pages` is sorted and deduplicated by the queue snapshot.
+    fn report_references_promoted_pages(
+        promoted_pages: &[u32],
+        report: &crate::dual_mode::live::DualModeRankReport,
+    ) -> bool {
+        if promoted_pages.is_empty() {
+            return false;
+        }
+        let contains = |pid: u32| promoted_pages.binary_search(&pid).is_ok();
+        report
+            .lanes
+            .iter()
+            .any(|lane| lane.page_ids.iter().any(|&pid| contains(pid)))
+            || report.new_joins.iter().any(|join| {
+                join.owner_local_prefix_pages
+                    .iter()
+                    .any(|&pid| contains(pid))
+            })
     }
 
     /// Backend-generic core of [`Self::settle_vmm_promotions_for_peer_read`]
@@ -2115,27 +2349,15 @@ impl Serving {
                     let Some(lease) = entry.lease.as_ref() else {
                         continue;
                     };
-                    let lease_pages = lease.pages();
-                    let own_len = lease_pages.len();
-                    if own_len == 0 {
+                    let eligible_pages =
+                        lease.host_vmm_pages_in_range(vram_boundary, total_capacity);
+                    if eligible_pages == 0 {
                         continue;
                     }
-                    let Some(own_offset) = entry.pages.len().checked_sub(own_len) else {
+                    let Some(own_offset) = entry.pages.len().checked_sub(lease.len()) else {
                         continue;
                     };
-                    let tail_pages = &entry.pages[own_offset..];
-                    let mut eligible_pages = 0usize;
-                    let mut aligned = true;
-                    for (&pid, &entry_pid) in lease_pages.iter().zip(tail_pages.iter()) {
-                        if i32::try_from(pid).ok() != Some(entry_pid) {
-                            aligned = false;
-                            break;
-                        }
-                        if pid >= vram_boundary && pid < total_capacity {
-                            eligible_pages += 1;
-                        }
-                    }
-                    if !aligned || eligible_pages == 0 {
+                    if !aligned_lease_tail(lease.pages(), &entry.pages[own_offset..]) {
                         continue;
                     }
                     out.push((cand_idx, own_offset, eligible_pages));
@@ -2215,10 +2437,12 @@ impl Serving {
                     if extra_needed == 0 {
                         can_satisfy_swap = false;
                     } else {
+                        let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
                         let evict_ctx = EvictionContext::new(
                             &preparked_buf[..preparked_len],
                             Some(&self.host_tier.prefix_hits),
-                        );
+                        )
+                        .with_pinned_anchors(pinned_anchors.as_deref());
                         self.select_cold_vram_demote_actions(
                             scratch,
                             sparse.as_mut(),
@@ -2256,10 +2480,12 @@ impl Serving {
                 }
                 if can_satisfy_swap && swap_target > 0 {
                     if !preselected_demote {
+                        let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
                         let evict_ctx = EvictionContext::new(
                             &preparked_buf[..preparked_len],
                             Some(&self.host_tier.prefix_hits),
-                        );
+                        )
+                        .with_pinned_anchors(pinned_anchors.as_deref());
                         self.select_cold_vram_demote_actions(
                             scratch,
                             sparse.as_mut(),
@@ -2294,7 +2520,7 @@ impl Serving {
                                     .min(stats.host_vmm_in_use);
                                 if need_l2 > 0 {
                                     let ring_key_before_evict =
-                                        (self.cached.ring_id(), self.cached.epoch());
+                                        (self.cached.ring_id(), self.cached.digest_epoch());
                                     let evicted_slots = self
                                         .evict_idle_host_vmm_pages_with_fence_slots(
                                             need_l2,
@@ -2394,10 +2620,13 @@ impl Serving {
                             && (!require_full_vram || stats.host_vmm_free >= swap_target)
                         {
                             if reselect_needed {
+                                let pinned_anchors =
+                                    self.continuations.snapshot_pinned_anchors(now_ms);
                                 let evict_ctx = EvictionContext::new(
                                     &preparked_buf[..preparked_len],
                                     Some(&self.host_tier.prefix_hits),
-                                );
+                                )
+                                .with_pinned_anchors(pinned_anchors.as_deref());
                                 let swap_budget = swap_target.min(stats.host_vmm_free);
                                 self.select_cold_vram_demote_actions(
                                     scratch,
@@ -2729,14 +2958,30 @@ impl Serving {
                 stats = pool.tier_stats();
             }
         }
-        let in_flight_vram = runtime.in_flight_displaced_vram_pages();
-        if stats.vram_free < want_vram_free && in_flight_vram > 0 {
-            if require_full_vram {
-                if in_flight_vram >= want_vram_free.saturating_sub(stats.vram_free) {
-                    // In-flight async D2H demotions already cover the deficit;
-                    // let the running GPU wave overlap their completion rather
-                    // than blocking on synchronous `drain_all(backend)`.
-                    runtime.metrics().record_tier_stats(stats);
+        let mut in_flight_vram = runtime.in_flight_displaced_vram_pages();
+        let deficit = want_vram_free.saturating_sub(stats.vram_free);
+        let covered = in_flight_vram >= deficit;
+        // Live reclaim needs actual free pages. Tagged promotions can hide
+        // the only demotable source (or its ancestors) until settlement,
+        // even when there is plenty of destination space.
+        if !require_full_vram
+            && deficit > 0
+            && (covered
+                || (in_flight_vram > 0 && self.cached.is_empty())
+                || (!self.cached.is_empty()
+                    && ((in_flight_vram > 0 && runtime.has_unsettled_promotions())
+                        || (stats.host_vmm_free < deficit.saturating_sub(in_flight_vram)
+                            && runtime.retirements().held_displaced_pages() > in_flight_vram))))
+        {
+            match runtime.drain_all(backend) {
+                Ok(retired) => {
+                    report.retired_leases = report.retired_leases.saturating_add(retired);
+                    stats = pool.tier_stats();
+                    in_flight_vram = runtime.in_flight_displaced_vram_pages();
+                }
+                Err(err) => {
+                    serve_err!("[  warn  ] VMM tier. live VRAM reclaim drain failed: {err:#}");
+                    runtime.metrics().record_tier_stats(pool.tier_stats());
                     if runtime.parked_resync_epoch() != resync_before {
                         self.sync_wide_parked_after_vmm_maintenance(
                             runtime,
@@ -2745,22 +2990,12 @@ impl Serving {
                     }
                     return report;
                 }
-            } else {
-                match runtime.drain_all(backend) {
-                    Ok(retired) => {
-                        report.retired_leases = report.retired_leases.saturating_add(retired);
-                        stats = pool.tier_stats();
-                    }
-                    Err(err) => {
-                        serve_err!("[  warn  ] VMM tier. live VRAM reclaim drain failed: {err:#}");
-                        runtime.metrics().record_tier_stats(stats);
-                        return report;
-                    }
-                }
             }
         }
-        let in_flight_vram = runtime.in_flight_displaced_vram_pages();
-        if stats.vram_free >= want_vram_free || self.cached.is_empty() {
+        if stats.vram_free >= want_vram_free
+            || self.cached.is_empty()
+            || (require_full_vram && covered)
+        {
             runtime.metrics().record_tier_stats(stats);
             if runtime.parked_resync_epoch() != resync_before {
                 self.sync_wide_parked_after_vmm_maintenance(runtime, runtime.migration_epoch());
@@ -2804,16 +3039,18 @@ impl Serving {
                     runtime,
                 ))
             };
+            let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
             let evict_ctx = EvictionContext::new(
                 &preparked_buf[..preparked_len],
                 Some(&self.host_tier.prefix_hits),
-            );
+            )
+            .with_pinned_anchors(pinned_anchors.as_deref());
             let vram_deficit = want_vram_free.saturating_sub(stats.vram_free);
-            let extra_needed = if require_full_vram {
-                vram_deficit.saturating_sub(in_flight_vram)
-            } else {
-                vram_deficit
-            };
+            // Pending async D2H source leases still count as in use and will
+            // return to VRAM once the copy event retires, so both admission
+            // (`require_full_vram`) and live reclaim (`!require_full_vram`)
+            // discount them from the pages that still need a new demotion.
+            let extra_needed = vram_deficit.saturating_sub(in_flight_vram);
             self.select_cold_vram_demote_actions(
                 scratch,
                 sparse.as_mut(),
@@ -2832,18 +3069,11 @@ impl Serving {
                 scratch.trim_after_wave(cached_len, used_dense);
                 return;
             }
-            let remaining_deficit = if require_full_vram {
-                want_vram_free
-                    .saturating_sub(stats.vram_free)
-                    .saturating_sub(in_flight_vram)
-            } else {
-                want_vram_free.saturating_sub(stats.vram_free)
-            };
             // Only evict cold idle L2 Host-VMM entries when cold idle VRAM
             // actually exists to demote into the freed L2 space, so an
             // active-saturated rank waiting on `VramTierBusy` never evicts warm
             // L2 history for zero reclaimed VRAM.
-            let mut reselect_needed = demotable_vram_pages > remaining_deficit;
+            let mut reselect_needed = demotable_vram_pages > extra_needed;
             if stats.host_vmm_free < demotable_vram_pages {
                 let need_l2 = demotable_vram_pages.saturating_sub(stats.host_vmm_free);
                 if !self.peer_block_cache.is_empty()
@@ -2859,7 +3089,8 @@ impl Serving {
                         .saturating_sub(stats.host_vmm_free)
                         .min(stats.host_vmm_in_use);
                     if need_l2 > 0 {
-                        let ring_key_before_evict = (self.cached.ring_id(), self.cached.epoch());
+                        let ring_key_before_evict =
+                            (self.cached.ring_id(), self.cached.digest_epoch());
                         let evicted_slots = self.evict_idle_host_vmm_pages_with_fence_slots(
                             need_l2,
                             &chain_slots,
@@ -2893,6 +3124,13 @@ impl Serving {
                             report.evicted_host_vmm_entries =
                                 report.evicted_host_vmm_entries.saturating_add(evicted);
                             stats = pool.tier_stats();
+                            // A targeted fence callback can fail closed into
+                            // `runtime.drain_all`, retiring pre-existing
+                            // displaced VRAM leases while L2 eviction runs.
+                            // Refresh the pending-return credit alongside the
+                            // post-eviction tier stats so it is never
+                            // double-subtracted from the remaining deficit.
+                            in_flight_vram = runtime.in_flight_displaced_vram_pages();
                             if let Some((target_slot, target_seq)) = target_identity {
                                 let Some(new_idx) = self
                                     .cached
@@ -2932,13 +3170,9 @@ impl Serving {
                     reselect_needed = true;
                 }
             }
-            let post_evict_deficit = if require_full_vram {
-                want_vram_free
-                    .saturating_sub(stats.vram_free)
-                    .saturating_sub(in_flight_vram)
-            } else {
-                want_vram_free.saturating_sub(stats.vram_free)
-            };
+            let post_evict_deficit = want_vram_free
+                .saturating_sub(stats.vram_free)
+                .saturating_sub(in_flight_vram);
             if post_evict_deficit == 0
                 || stats.host_vmm_free == 0
                 || (require_full_vram && stats.host_vmm_free < post_evict_deficit)
@@ -2947,10 +3181,12 @@ impl Serving {
                 return;
             }
             if reselect_needed {
+                let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
                 let evict_ctx = EvictionContext::new(
                     &preparked_buf[..preparked_len],
                     Some(&self.host_tier.prefix_hits),
-                );
+                )
+                .with_pinned_anchors(pinned_anchors.as_deref());
                 let need = post_evict_deficit.min(stats.host_vmm_free);
                 self.select_cold_vram_demote_actions(
                     scratch,
@@ -2978,24 +3214,27 @@ impl Serving {
                     None,
                     &mut report,
                 );
-                // Only synchronous-drain for live decode growth / idle ranks
-                // (`!require_full_vram`); admission probes (`require_full_vram`)
-                // let the running GPU wave overlap the async D2H demotion.
-                if !require_full_vram && report.pages_demoted > 0 {
-                    match runtime.drain_all(backend) {
-                        Ok(retired) => {
-                            report.retired_leases = report.retired_leases.saturating_add(retired);
-                        }
-                        Err(err) => {
-                            serve_err!(
-                                "[  warn  ] VMM tier. live VRAM reclaim sync drain failed closed: {err:#}"
-                            );
-                        }
-                    }
-                }
             }
             scratch.trim_after_wave(cached_len, used_dense);
         });
+
+        // Only live decode growth / idle ranks (`!require_full_vram`) need the
+        // displaced page leases returned before returning; admission probes
+        // (`require_full_vram`) let the running GPU wave overlap async D2H
+        // demotion. One FIFO drain phase after selection still synchronizes
+        // each outstanding event before releasing its displaced leases.
+        if !require_full_vram && (report.pages_demoted > 0 || in_flight_vram > 0) {
+            match runtime.drain_all(backend) {
+                Ok(retired) => {
+                    report.retired_leases = report.retired_leases.saturating_add(retired);
+                }
+                Err(err) => {
+                    serve_err!(
+                        "[  warn  ] VMM tier. live VRAM reclaim sync drain failed closed: {err:#}"
+                    );
+                }
+            }
+        }
 
         runtime.metrics().record_tier_stats(pool.tier_stats());
         if runtime.parked_resync_epoch() != resync_before {
@@ -3023,7 +3262,7 @@ impl Serving {
         };
         evicted_slots.sort_unstable();
         evicted_slots.dedup();
-        let ring_key_after = (self.cached.ring_id(), self.cached.epoch());
+        let ring_key_after = (self.cached.ring_id(), self.cached.digest_epoch());
         let epoch = runtime.migration_epoch();
         dm_ref.retire_rank_wide_parked_demoted_slots(
             self.rank,
@@ -3059,7 +3298,7 @@ impl Serving {
         dm.sync_rank_wide_parked_checkpoints_with_sources(
             self.rank,
             sig,
-            (self.cached.ring_id(), self.cached.epoch()),
+            (self.cached.ring_id(), self.cached.digest_epoch()),
             &self.cached,
             page_tokens,
             self.mtp,
@@ -3187,7 +3426,7 @@ impl Serving {
                     need_l2_evict = target_free.saturating_sub(stats.host_vmm_free);
                 }
                 if need_l2_evict > 0 && !self.cached.is_empty() {
-                    let ring_key_before_evict = (self.cached.ring_id(), self.cached.epoch());
+                    let ring_key_before_evict = (self.cached.ring_id(), self.cached.digest_epoch());
                     let evicted_slots = self.evict_idle_host_vmm_pages_with_fence_slots(
                         need_l2_evict,
                         &[],
@@ -3329,10 +3568,12 @@ impl Serving {
                 ))
             };
 
+            let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
             let evict_ctx = EvictionContext::new(
                 &preparked_buf[..preparked_len],
                 Some(&self.host_tier.prefix_hits),
-            );
+            )
+            .with_pinned_anchors(pinned_anchors.as_deref());
             if want_demote {
                 let usable_vram = stats.vram_capacity.saturating_sub(stats.vram_reserved);
                 let vram_used_bps = if usable_vram == 0 {
@@ -3421,12 +3662,12 @@ impl Serving {
                     let Some(lease) = entry.lease.as_ref() else {
                         continue;
                     };
-                    let lease_pages = lease.pages();
-                    let own_len = lease_pages.len();
-                    if own_len == 0 {
+                    let eligible_pages =
+                        lease.host_vmm_pages_in_range(vram_boundary, total_capacity);
+                    if eligible_pages == 0 {
                         continue;
                     }
-                    let Some(own_offset) = entry.pages.len().checked_sub(own_len) else {
+                    let Some(own_offset) = entry.pages.len().checked_sub(lease.len()) else {
                         continue;
                     };
 
@@ -3454,19 +3695,7 @@ impl Serving {
                         }
                     }
 
-                    let tail_pages = &entry.pages[own_offset..];
-                    let mut eligible_pages = 0usize;
-                    let mut aligned = true;
-                    for (&pid, &entry_pid) in lease_pages.iter().zip(tail_pages.iter()) {
-                        if i32::try_from(pid).ok() != Some(entry_pid) {
-                            aligned = false;
-                            break;
-                        }
-                        if pid >= vram_boundary && pid < total_capacity {
-                            eligible_pages += 1;
-                        }
-                    }
-                    if !aligned || eligible_pages == 0 {
+                    if !aligned_lease_tail(lease.pages(), &entry.pages[own_offset..]) {
                         continue;
                     }
 
@@ -3554,11 +3783,12 @@ impl Serving {
         let excluded_gen = scratch.next_visit_gen();
         if let Some(sp) = sparse.as_deref_mut() {
             sp.ensure_subtree_heat(&self.cached, now_ms, evict_ctx);
-            scratch.subtree_slots.clear();
+            sp.mark_pinned_anchor_subtrees(&self.cached, evict_ctx, &mut scratch.subtree_slots);
             scratch.subtree_slots.extend_from_slice(excluded_slots);
             scratch.subtree_slots.sort_unstable();
         } else {
             scratch.ensure_subtree_heat_dense(&self.cached, now_ms, evict_ctx);
+            scratch.mark_pinned_anchor_ancestors_dense(&self.cached, evict_ctx, excluded_gen);
             for &slot in excluded_slots {
                 if let Ok(idx) = usize::try_from(slot) {
                     if let Some(node) = scratch.nodes.get_mut(idx) {
@@ -3593,12 +3823,11 @@ impl Serving {
             let Some(lease) = entry.lease.as_ref() else {
                 continue;
             };
-            let lease_pages = lease.pages();
-            let own_len = lease_pages.len();
-            if own_len == 0 {
+            let eligible_pages = lease.pages_below(vram_boundary);
+            if eligible_pages == 0 {
                 continue;
             }
-            let Some(own_offset) = entry.pages.len().checked_sub(own_len) else {
+            let Some(own_offset) = entry.pages.len().checked_sub(lease.len()) else {
                 continue;
             };
 
@@ -3619,8 +3848,8 @@ impl Serving {
                         Ordering::Greater => continue,
                         Ordering::Equal => {
                             let worst_pages = worst.rev_eligible_pages.0;
-                            if own_len < worst_pages
-                                || (own_len == worst_pages
+                            if eligible_pages < worst_pages
+                                || (eligible_pages == worst_pages
                                     && (seq, slot, idx) > (worst.seq, worst.slot, worst.deque_idx))
                             {
                                 continue;
@@ -3631,19 +3860,7 @@ impl Serving {
                 }
             }
 
-            let tail_pages = &entry.pages[own_offset..];
-            let mut eligible_pages = 0usize;
-            let mut aligned = true;
-            for (&pid, &entry_pid) in lease_pages.iter().zip(tail_pages.iter()) {
-                if i32::try_from(pid).ok() != Some(entry_pid) {
-                    aligned = false;
-                    break;
-                }
-                if pid < vram_boundary {
-                    eligible_pages += 1;
-                }
-            }
-            if !aligned || eligible_pages == 0 {
+            if !aligned_lease_tail(lease.pages(), &entry.pages[own_offset..]) {
                 continue;
             }
 
@@ -3695,11 +3912,13 @@ impl Serving {
         report: &mut VmmLiveMaintenanceReport,
     ) {
         let epoch_before = runtime.migration_epoch();
-        let ring_key_before = (self.cached.ring_id(), self.cached.epoch());
+        let ring_key_before = (self.cached.ring_id(), self.cached.digest_epoch());
         scratch.invalidated_slots.clear();
         scratch.demoted_slots.clear();
         scratch.unsettled_demoted_slots.clear();
         scratch.promoted_slots.clear();
+        let mut promoted_pages = Vec::new();
+        let mut promoted_pages_complete = true;
         let mut wave_displaced: Vec<PageLease> = Vec::with_capacity(scratch.selected_actions.len());
 
         for action_idx in 0..scratch.selected_actions.len() {
@@ -3850,6 +4069,10 @@ impl Serving {
                         );
                         continue;
                     }
+                    // Ensure strictly interior in-place page-ID swaps (indices
+                    // `0 < idx < len - 1`, outside `DigestRelevantFields`'s
+                    // endpoint sample) still invalidate `digest_epoch`.
+                    self.cached.bump_digest_epoch();
 
                     // Include the root slot itself: `CachedPrefix.slot` is not
                     // unique (the dense/sparse graphs maintain per-slot entry
@@ -3943,6 +4166,16 @@ impl Serving {
                                 scratch
                                     .promoted_slots
                                     .extend_from_slice(&scratch.subtree_slots);
+                                let before = promoted_pages.len();
+                                promoted_pages.extend(
+                                    scratch
+                                        .swaps
+                                        .iter()
+                                        .filter_map(|&(_, _, new_pid)| u32::try_from(new_pid).ok()),
+                                );
+                                promoted_pages_complete &= scratch.swaps.len()
+                                    == receipt.pages_migrated
+                                    && promoted_pages.len() - before == receipt.pages_migrated;
                             }
                         }
                     }
@@ -3991,10 +4224,16 @@ impl Serving {
             scratch.unsettled_demoted_slots.dedup();
             scratch.unsettled_demoted_slots.clone()
         };
+        let promoted_pages = promoted_pages_complete.then_some(promoted_pages);
         let mut unsettled_promotions_recorded = false;
         if !wave_displaced.is_empty() || !promoted_slots.is_empty() || !demoted_slots.is_empty() {
-            match runtime.commit_wave_event(wave_displaced, promoted_slots, demoted_slots, backend)
-            {
+            match runtime.commit_wave_event(
+                wave_displaced,
+                promoted_slots,
+                promoted_pages,
+                demoted_slots,
+                backend,
+            ) {
                 Ok(VmmWaveCommitOutcome::Empty) => {}
                 Ok(VmmWaveCommitOutcome::Recorded(_)) => {
                     unsettled_promotions_recorded = true;
@@ -4050,7 +4289,7 @@ impl Serving {
             if let Some(dm_ref) = dm {
                 scratch.demoted_slots.sort_unstable();
                 scratch.demoted_slots.dedup();
-                let ring_key_after = (self.cached.ring_id(), self.cached.epoch());
+                let ring_key_after = (self.cached.ring_id(), self.cached.digest_epoch());
                 dm_ref.retire_rank_wide_parked_demoted_slots(
                     self.rank,
                     &scratch.demoted_slots,

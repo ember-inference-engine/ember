@@ -26,10 +26,11 @@
 //! - **Pre-clock deterministic fixtures (`last_active_ms == 0`)** always map to
 //!   band `0`, preserving exact legacy LRU order bit-for-bit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::CachedPrefix;
+use crate::serve::continuations::AnchorPinKey;
 
 /// Depth scaling constant (in tokens) for the quadratic attention recompute
 /// term: `prefill_cost = span + span^2 / (2 * GDSF_DEPTH_QUAD_SCALE)`.
@@ -145,6 +146,7 @@ impl PrefixHitCounts {
 pub(crate) struct EvictionContext<'a> {
     preparked_seqs: &'a [u64],
     hit_counts: Option<&'a PrefixHitCounts>,
+    pinned_anchors: Option<&'a HashSet<AnchorPinKey>>,
 }
 
 impl<'a> EvictionContext<'a> {
@@ -157,7 +159,42 @@ impl<'a> EvictionContext<'a> {
         Self {
             preparked_seqs,
             hit_counts,
+            pinned_anchors: None,
         }
+    }
+
+    /// Attach explicitly pinned Brain Anchor keys (`(domain, tip_hash)`).
+    /// Matching `CachedPrefix` entries are excluded from idle VRAM/Host-VMM
+    /// eviction and cold VRAM demotion until unpinned or TTL-expired.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_pinned_anchors(
+        mut self,
+        pinned_anchors: Option<&'a HashSet<AnchorPinKey>>,
+    ) -> Self {
+        self.pinned_anchors = pinned_anchors;
+        self
+    }
+
+    pub(crate) fn has_anchor_pins(&self) -> bool {
+        self.pinned_anchors.is_some_and(|pins| !pins.is_empty())
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_pinned(&self, entry: &CachedPrefix) -> bool {
+        let Some(pinned) = self.pinned_anchors else {
+            return false;
+        };
+        if pinned.is_empty() {
+            return false;
+        }
+        entry.chain.as_ref().is_some_and(|chain| {
+            chain
+                .hashes()
+                .last()
+                .is_some_and(|&tip| pinned.contains(&(chain.domain(), tip)))
+        })
     }
 
     #[inline]

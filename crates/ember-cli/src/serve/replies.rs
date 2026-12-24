@@ -299,11 +299,14 @@ pub(crate) fn reply_generation_error(
 pub(crate) fn status_line(status: u16) -> &'static str {
     match status {
         200 => "200 OK",
+        201 => "201 Created",
+        204 => "204 No Content",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
+        409 => "409 Conflict",
         413 => "413 Payload Too Large",
         415 => "415 Unsupported Media Type",
         422 => "422 Unprocessable Entity",
@@ -362,6 +365,10 @@ pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
         "/internal/record" | "/internal/lane" => Some("GET, HEAD"),
         "/v1/files" => Some("POST"),
         _ if path.starts_with("/v1/files/") => Some("DELETE"),
+        _ if path.starts_with("/v1/sessions/") => Some("DELETE"),
+        "/v1/continuations" => Some("GET, HEAD, POST"),
+        _ if path.starts_with("/v1/continuations/") && path.ends_with("/append") => Some("POST"),
+        _ if path.starts_with("/v1/continuations/") => Some("GET, HEAD, DELETE"),
         _ if path.starts_with("/v1/models/") => Some("GET, HEAD"),
         _ => None,
     }
@@ -446,6 +453,16 @@ pub(crate) fn canonical_route(path: &str) -> &str {
         "/v1/tokenize" => "/tokenize",
         "/v1/detokenize" => "/detokenize",
         _ => path,
+    }
+}
+
+/// Canonicalise one request path (query already stripped), including the
+/// `/anthropic/v1/files*` prefix alias used by the Anthropic Files API.
+pub(crate) fn canonical_route_cow(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix("/anthropic/v1/files") {
+        std::borrow::Cow::Owned(format!("/v1/files{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(canonical_route(path))
     }
 }
 
@@ -677,6 +694,60 @@ impl GraphSeedStatus {
     }
 }
 
+/// Live shared handles for the area-02 health counters (#2656/#2657/#2658/#2662).
+#[derive(Clone, Debug)]
+pub(crate) struct HealthTelemetry {
+    pub(crate) prefix_guard_rejects: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) quarantined_unmapped_graphs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) continuations: std::sync::Arc<super::continuations::ContinuationStore>,
+    pub(crate) cache_started: std::time::Instant,
+}
+
+/// Point-in-time values of the area-02 health counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HealthTelemetrySnapshot {
+    pub(crate) keep_alive_reused_total: u64,
+    pub(crate) keep_alive_connections_closed_total: u64,
+    pub(crate) prefix_guard_rejects_total: u64,
+    pub(crate) anchors_active: u64,
+    pub(crate) continuations_delta_tokens_saved_total: u64,
+    pub(crate) quarantined_unmapped_graphs_total: u64,
+}
+
+impl HealthTelemetry {
+    pub(crate) fn snapshot(&self) -> HealthTelemetrySnapshot {
+        use std::sync::atomic::Ordering;
+        let keep_alive = crate::world_proxy::keep_alive::keep_alive_metrics_snapshot();
+        let now_ms = u64::try_from(self.cache_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let anchors_active = self.continuations.anchors_active_at(now_ms);
+        HealthTelemetrySnapshot {
+            keep_alive_reused_total: keep_alive.reused_total,
+            keep_alive_connections_closed_total: keep_alive.connections_closed_total,
+            prefix_guard_rejects_total: self.prefix_guard_rejects.load(Ordering::Relaxed),
+            anchors_active,
+            continuations_delta_tokens_saved_total: self.continuations.delta_tokens_saved(),
+            quarantined_unmapped_graphs_total: self
+                .quarantined_unmapped_graphs
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Serving {
+    /// Live area-02 health counters for the direct dispatch health route.
+    pub(crate) fn health_telemetry(&self) -> HealthTelemetrySnapshot {
+        HealthTelemetry {
+            prefix_guard_rejects: std::sync::Arc::clone(&self.metrics.prefix_guard_rejects),
+            quarantined_unmapped_graphs: std::sync::Arc::clone(
+                &self.metrics.quarantined_unmapped_graphs,
+            ),
+            continuations: std::sync::Arc::clone(&self.continuations),
+            cache_started: self.cache_epoch,
+        }
+        .snapshot()
+    }
+}
+
 /// The reference's `/health` success body, plus this boot's Engram warm state
 /// and graph readiness.
 ///
@@ -698,10 +769,26 @@ impl GraphSeedStatus {
 /// front merges the rank bodies (seeded = min, lazy = max, ready = all ready)
 /// and cannot do that from a body that drops its counts when ready. The reason
 /// is `none` on a complete pass and the worst local refusal otherwise.
+#[cfg(test)]
 pub(crate) fn health_ok_body_with_self_test(
     resident: crate::engram_resident::EngramResidentCounters,
     graphs: GraphsReady,
     self_test: Option<&crate::serve::self_test::SelfTest>,
+) -> String {
+    health_ok_body_with_self_test_and_telemetry(
+        resident,
+        graphs,
+        self_test,
+        HealthTelemetrySnapshot::default(),
+    )
+}
+
+/// [`health_ok_body_with_self_test`] with the live area-02 counters attached.
+pub(crate) fn health_ok_body_with_self_test_and_telemetry(
+    resident: crate::engram_resident::EngramResidentCounters,
+    graphs: GraphsReady,
+    self_test: Option<&crate::serve::self_test::SelfTest>,
+    telemetry: HealthTelemetrySnapshot,
 ) -> String {
     serde_json::json!({
         "status": "ok",
@@ -710,6 +797,12 @@ pub(crate) fn health_ok_body_with_self_test(
         "graphs_seeded": graphs.seeded,
         "graphs_lazy": graphs.lazy,
         "graphs_lazy_reason": graphs.reason,
+        "ember_keep_alive_reused_total": telemetry.keep_alive_reused_total,
+        "ember_keep_alive_connections_closed_total": telemetry.keep_alive_connections_closed_total,
+        "ember_prefix_guard_rejects_total": telemetry.prefix_guard_rejects_total,
+        "ember_anchors_active": telemetry.anchors_active,
+        "ember_continuations_delta_tokens_saved_total": telemetry.continuations_delta_tokens_saved_total,
+        "ember_quarantined_unmapped_graphs_total": telemetry.quarantined_unmapped_graphs_total,
         "self_test": crate::serve::self_test::health_object(self_test),
     })
     .to_string()
@@ -731,15 +824,18 @@ pub(crate) fn health_ok_body_with(
 /// poll front's own thread and must not walk a mapped plane's page tables.
 /// `state` is live; `resident_bytes` is as of the pass's last published
 /// sample.
-/// [`health_ok_body`] with the boot's own self-test state.
-pub(crate) fn health_ok_body_self_test(
+/// [`health_ok_body`] with the boot's own self-test state and live area-02
+/// counters attached.
+pub(crate) fn health_ok_body_self_test_with_telemetry(
     graphs: GraphsReady,
     self_test: Option<&crate::serve::self_test::SelfTest>,
+    telemetry: HealthTelemetrySnapshot,
 ) -> String {
-    health_ok_body_with_self_test(
+    health_ok_body_with_self_test_and_telemetry(
         crate::engram_resident::published_counters(),
         graphs,
         self_test,
+        telemetry,
     )
 }
 
@@ -808,8 +904,20 @@ pub(crate) fn advertises_audio(
 /// necessary but not sufficient: template replay (`--contract` off) and `--mtp`
 /// refuse every grammar request before admission (`grammar_request_refusal`), so
 /// neither may be advertised. This matches `advertises_vision`'s contract gate.
+#[cfg(test)]
 pub(crate) fn advertises_structured_output(contract: bool, mtp: bool, grammar_boot: bool) -> bool {
-    contract && !mtp && grammar_boot
+    advertises_structured_output_with_packed(contract, mtp, grammar_boot, false)
+}
+
+/// Like [`advertises_structured_output`], also advertising structured outputs
+/// when speculative packed grammar masks are active (`packed_grammar_boot`).
+pub(crate) fn advertises_structured_output_with_packed(
+    contract: bool,
+    mtp: bool,
+    grammar_boot: bool,
+    packed_grammar_boot: bool,
+) -> bool {
+    contract && ((!mtp && grammar_boot) || (mtp && packed_grammar_boot))
 }
 
 /// Whether this boot can serve chat tool calls.
@@ -971,7 +1079,15 @@ pub(crate) fn model_card(serving: &Serving) -> serde_json::Value {
             serving.render.style.format,
             serving.chat.native_format().is_some() && serving.chat.refusal().is_none(),
         ),
-        advertises_structured_output(serving.contract, serving.mtp, serving.grammar.is_some()),
+        advertises_structured_output_with_packed(
+            serving.contract,
+            serving.mtp,
+            serving.grammar.is_some(),
+            serving
+                .packed_masks
+                .as_ref()
+                .is_some_and(|pm| pm.grammar_engine().is_some()),
+        ),
         serving.engram_mode.as_str(),
         serving.engram_mode.conformant(),
     );
@@ -1571,5 +1687,47 @@ pub(crate) fn decode_refusal(model: &ember_core::ModelContract, lanes: usize) ->
              (decode{width}); lower --max-batch or the wave width"
         ),
         _ => "the package declares no decode graph for a batch".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod area02_health_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn health_body_reports_area02_telemetry_counters() {
+        let continuations =
+            std::sync::Arc::new(super::super::continuations::ContinuationStore::default());
+        continuations
+            .delta_tokens_saved_handle()
+            .fetch_add(42, Ordering::Relaxed);
+        let telemetry = HealthTelemetry {
+            prefix_guard_rejects: std::sync::Arc::new(AtomicU64::new(7)),
+            quarantined_unmapped_graphs: std::sync::Arc::new(AtomicU64::new(3)),
+            continuations,
+            cache_started: std::time::Instant::now(),
+        };
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.prefix_guard_rejects_total, 7);
+        assert_eq!(snapshot.quarantined_unmapped_graphs_total, 3);
+        assert_eq!(snapshot.anchors_active, 0);
+        assert_eq!(snapshot.continuations_delta_tokens_saved_total, 42);
+        let body: serde_json::Value =
+            serde_json::from_str(&health_ok_body_with_self_test_and_telemetry(
+                crate::engram_resident::EngramResidentCounters::default(),
+                GraphsReady::complete(),
+                None,
+                snapshot,
+            ))
+            .expect("health JSON");
+        assert_eq!(body["ember_prefix_guard_rejects_total"], 7);
+        assert_eq!(body["ember_anchors_active"], 0);
+        assert_eq!(body["ember_continuations_delta_tokens_saved_total"], 42);
+        assert_eq!(body["ember_quarantined_unmapped_graphs_total"], 3);
+        assert!(body["ember_keep_alive_reused_total"].as_u64().is_some());
+        assert!(body["ember_keep_alive_connections_closed_total"]
+            .as_u64()
+            .is_some());
     }
 }

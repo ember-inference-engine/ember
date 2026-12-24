@@ -647,6 +647,25 @@ fn select_local_rung_sweep_choice(
     }
 }
 
+/// Only the first user of the carved transfer row can move ahead of packing.
+/// A snapshot writes it, and even a device restore must consume it before a
+/// later host copy can overwrite it. Consume only the burst-local descriptor;
+/// the ladder remains intact if preparation has to be retried.
+fn take_leading_host_restore<'a>(
+    transfers: impl Iterator<Item = (&'a mut Option<(i64, i64)>, bool)>,
+    is_host: impl Fn(i64) -> bool,
+) -> Option<(i64, i64)> {
+    for (restore, snapshot) in transfers {
+        if snapshot {
+            return None;
+        }
+        if let Some((src, _)) = *restore {
+            return if is_host(src) { restore.take() } else { None };
+        }
+    }
+    None
+}
+
 struct PreparedBurstLane {
     lane_idx: usize,
     is_mtp: bool,
@@ -739,12 +758,7 @@ impl Serving {
     /// with `is_resume == true` may join a multi-lane wide `resume{B}` (`B >= 2`)
     /// launch instead of individual `resume1` launches.
     fn eligible_wide_batched_resume_lane(live: &Live) -> bool {
-        if live
-            .native
-            .as_ref()
-            .and_then(|native| native.mask.as_deref())
-            .is_some()
-        {
+        if live.packed_mask().is_some() {
             return false;
         }
         live.mtp_prefill
@@ -953,11 +967,7 @@ impl Serving {
             || self.grammar.is_some()
             || live.grammar.is_some()
             || live.logprobs.is_some()
-            || live
-                .native
-                .as_ref()
-                .and_then(|native| native.mask.as_deref())
-                .is_some()
+            || live.packed_mask().is_some()
         {
             return false;
         }
@@ -1120,6 +1130,54 @@ impl Serving {
         Ok(())
     }
 
+    /// Stage any packed-mask prefill overlay for `state` and surgically evict
+    /// ONLY `sampling_grammar_mask[state.slot]` from `WaveResident` when an
+    /// overlay or width-1 admission arm was applied.
+    ///
+    /// `stage_prefill` only mutates host-side writes (`admission_grammar_mask`,
+    /// `admission_grammar_enabled`, and/or `sampling_grammar_mask[state.slot]`),
+    /// which flow through `AdmissionResident` and `invalidate_spans(copies)`,
+    /// plus the device-side `_admission_copy` into `sampling_grammar_mask[slot]`.
+    /// Evicting only `state.slot` preserves `AdmissionResident` (517 KiB
+    /// `admission_histogram` + 16 KiB `admission_grammar_mask`),
+    /// `LocalStateResident`, and all sibling active lanes' `WaveResident`.
+    pub(in crate::serve) fn stage_prefill_packed_mask_surgical(
+        &mut self,
+        state: &mut MtpPrefillState,
+        mask: &crate::serve::mtp::packed_mask::MaskLane,
+    ) -> Result<bool> {
+        let grammar_mask = self
+            .s
+            .session
+            .as_ref()
+            .map(|session| session.staging.grammar_mask);
+        self.stage_prefill_packed_mask_with_grammar_mask(state, mask, grammar_mask)
+    }
+
+    fn stage_prefill_packed_mask_with_grammar_mask(
+        &mut self,
+        state: &mut MtpPrefillState,
+        mask: &crate::serve::mtp::packed_mask::MaskLane,
+        session_grammar_mask: Option<Option<(u64, usize, u64)>>,
+    ) -> Result<bool> {
+        let Some(boot) = self.packed_masks.as_mut() else {
+            return Ok(false);
+        };
+        let slot = state.slot;
+        let staged = boot.stage_prefill(state, mask, &self.contracts)?;
+        if staged {
+            match session_grammar_mask {
+                Some(grammar_mask) => {
+                    self.wave_resident
+                        .invalidate_sampling_grammar_mask_span(grammar_mask, slot);
+                }
+                // Sessionless CPU replay has no StagingIndex VA geometry: fail closed.
+                None => self.wave_resident.invalidate(),
+            }
+        }
+        Ok(staged)
+    }
+
     /// Prepare, enqueue, sync once, and validate one horizontal sweep of
     /// `candidates` (`candidates.len() >= 2`). Returns `Ok(false)` only when
     /// pinned arena locking is unavailable and the caller should fall back to
@@ -1148,11 +1206,12 @@ impl Serving {
         let mut max_uniform_zero = 0usize;
         let mut max_uniform_ones = 0usize;
         // Stage any packed-mask prefill overlays BEFORE snapshotting the
-        // `WaveResident` admission/local shadows so a `wave_resident.invalidate()`
-        // on lane `j > 0` can never invalidate assumptions already used by lanes
-        // `0..j`.
-        if let Some(boot) = self.packed_masks.as_mut() {
-            let mut staged_mask = false;
+        // `WaveResident` admission/local shadows, surgically evicting only each
+        // staged lane's `sampling_grammar_mask[slot]` row so `AdmissionResident`
+        // (517 KiB `admission_histogram` + 16 KiB `admission_grammar_mask`),
+        // `LocalStateResident`, and all sibling active lanes' `WaveResident`
+        // survive intact.
+        if self.packed_masks.is_some() {
             for &(lane_idx, is_mtp, _, _) in candidates {
                 if !is_mtp {
                     continue;
@@ -1160,17 +1219,14 @@ impl Serving {
                 let live = &mut lives[lane_idx];
                 if let (Some(state), Some(mask)) = (
                     live.mtp_prefill.as_mut(),
-                    live.native
-                        .as_ref()
-                        .and_then(|native| native.mask.as_deref()),
+                    live.packed_mask.as_deref().or_else(|| {
+                        live.native
+                            .as_ref()
+                            .and_then(|native| native.mask.as_deref())
+                    }),
                 ) {
-                    if boot.stage_prefill(state, mask, &self.contracts)? {
-                        staged_mask = true;
-                    }
+                    self.stage_prefill_packed_mask_surgical(state, mask)?;
                 }
-            }
-            if staged_mask {
-                self.wave_resident.invalidate();
             }
         }
 
@@ -1542,13 +1598,13 @@ impl Serving {
             }
         }
 
-        if burst_has_unprotected_frame_collision(
+        let Some(frame_overwritten) = burst_frame_overwrites(
             prepared
                 .iter()
                 .map(|item| (item.frame, true, item.header_span.is_some())),
-        ) {
+        ) else {
             return Ok(false);
-        }
+        };
         if !self.local_state_burst.begin_upload_with_uniform(
             non_uniform_bytes,
             max_uniform_zero,
@@ -1574,95 +1630,115 @@ impl Serving {
             }
         }
 
-        // Pack all `M` lanes into the contiguous pinned upload slab in one pass
-        // using the device VAs already resolved in Phase 1.
-        for (i, item) in prepared.iter().enumerate() {
-            let live = &lives[item.lane_idx];
-            let entries = &prepared_writes[item.writes_range.0..item.writes_range.1];
-            if item.is_mtp {
-                let state = live
-                    .mtp_prefill
-                    .as_ref()
-                    .expect("prepared MTP lane requires mtp_prefill");
-                // Preparation validated this prefix; the lease is unchanged until enqueue.
-                let pt_slice = per_lane_pt[i].and_then(|(va, entries, diff)| {
-                    crate::serve::mtp::wave_upload::local_resident::PageTableUploadSlice::from_diff(
-                        va,
-                        &live.pages[..state.page_table_window_len],
-                        entries,
-                        diff,
-                    )
-                });
-                if item.use_local_writes {
-                    let local_writes = state
-                        .local_launches
-                        .get(item.k)
-                        .expect("prepared local MTP lane requires local_launches entry");
-                    self.local_state_burst.pack_lane_payloads_with_pt_slice(
-                        pt_slice,
-                        entries,
-                        |write_idx| {
-                            BurstPayload::from_local_payload(&local_writes[write_idx].payload)
-                        },
-                        per_lane_extra[i],
-                    )?;
-                } else {
-                    self.local_state_burst.pack_lane_with_pt_slice(
-                        pt_slice,
-                        entries,
-                        |write_idx| state.frame.writes[write_idx].data.as_deref(),
-                        per_lane_extra[i],
-                    )?;
-                }
-            } else {
-                let state = live
-                    .prefill
-                    .as_ref()
-                    .expect("prepared dense lane requires prefill");
-                let pt_slice = per_lane_pt[i].and_then(|(va, entries, diff)| {
-                    crate::serve::mtp::wave_upload::local_resident::PageTableUploadSlice::from_diff(
-                        va,
-                        &live.pages[..state.page_table_window_len],
-                        entries,
-                        diff,
-                    )
-                });
-                if item.use_local_writes {
-                    let local_writes = state
-                        .local_launches
-                        .get(item.k)
-                        .expect("prepared local dense lane requires local_launches entry");
-                    self.local_state_burst.pack_lane_payloads_with_pt_slice(
-                        pt_slice,
-                        entries,
-                        |write_idx| {
-                            BurstPayload::from_local_payload(&local_writes[write_idx].payload)
-                        },
-                        per_lane_extra[i],
-                    )?;
-                } else {
-                    self.local_state_burst.pack_lane_with_pt_slice(
-                        pt_slice,
-                        entries,
-                        |write_idx| state.frame.writes[write_idx].data.as_deref(),
-                        per_lane_extra[i],
-                    )?;
-                }
-            }
-        }
-
-        // Phase 2: Enqueue all `M` H2D batches, rank-local graph launches, and
-        // stream-ordered `CompletionHeader` read-aheads onto `self.stream`
-        // back-to-back with zero intermediate stream syncs.
-        let burst_started = std::time::Instant::now();
-        self.spec_ready_at = None;
-        self.retired_timeline_end = None;
-        self.local_state_burst.mark_unsynced();
+        // All serial fallback decisions are behind us. Only the independent
+        // overflow allocation is read by DMA while the CPU fills the arena.
+        let early_restore = self
+            .overflow
+            .as_ref()
+            .filter(|tier| tier.host_rows() > 0 && tier.scratch_available())
+            .and_then(|tier| {
+                take_leading_host_restore(
+                    prepared
+                        .iter_mut()
+                        .map(|lane| (&mut lane.virtual_restore, lane.virtual_snapshot.is_some())),
+                    |src| tier.is_host(src),
+                )
+            });
+        let first_record = prepared.first().map(|item| (item.frame, item.slot));
         let mut aheads: Vec<Option<Ahead>> = (0..m).map(|_| None).collect();
         let mut enqueued_any = false;
-        let first_record = prepared.first().map(|item| (item.frame, item.slot));
+        self.local_state_burst.mark_unsynced();
+        let enqueue_res = (|| -> Result<std::time::Instant> {
+            if let Some((src, transfer)) = early_restore {
+                enqueued_any = true;
+                self.enqueue_virtual_overflow_restore(src, transfer)?;
+            }
 
-        let enqueue_res: Result<()> = (|| {
+            // Pack all `M` lanes into the contiguous pinned upload slab in one pass
+            // using the device VAs already resolved in Phase 1.
+            for (i, item) in prepared.iter().enumerate() {
+                let live = &lives[item.lane_idx];
+                let entries = &prepared_writes[item.writes_range.0..item.writes_range.1];
+                if item.is_mtp {
+                    let state = live
+                        .mtp_prefill
+                        .as_ref()
+                        .expect("prepared MTP lane requires mtp_prefill");
+                    // Preparation validated this prefix; the lease is unchanged until enqueue.
+                    let pt_slice = per_lane_pt[i].and_then(|(va, entries, diff)| {
+                    crate::serve::mtp::wave_upload::local_resident::PageTableUploadSlice::from_diff(
+                        va,
+                        &live.pages[..state.page_table_window_len],
+                        entries,
+                        diff,
+                    )
+                });
+                    if item.use_local_writes {
+                        let local_writes = state
+                            .local_launches
+                            .get(item.k)
+                            .expect("prepared local MTP lane requires local_launches entry");
+                        self.local_state_burst.pack_lane_payloads_with_pt_slice(
+                            pt_slice,
+                            entries,
+                            |write_idx| {
+                                BurstPayload::from_local_payload(&local_writes[write_idx].payload)
+                            },
+                            per_lane_extra[i],
+                        )?;
+                    } else {
+                        self.local_state_burst.pack_lane_with_pt_slice(
+                            pt_slice,
+                            entries,
+                            |write_idx| state.frame.writes[write_idx].data.as_deref(),
+                            per_lane_extra[i],
+                        )?;
+                    }
+                } else {
+                    let state = live
+                        .prefill
+                        .as_ref()
+                        .expect("prepared dense lane requires prefill");
+                    let pt_slice = per_lane_pt[i].and_then(|(va, entries, diff)| {
+                    crate::serve::mtp::wave_upload::local_resident::PageTableUploadSlice::from_diff(
+                        va,
+                        &live.pages[..state.page_table_window_len],
+                        entries,
+                        diff,
+                    )
+                });
+                    if item.use_local_writes {
+                        let local_writes = state
+                            .local_launches
+                            .get(item.k)
+                            .expect("prepared local dense lane requires local_launches entry");
+                        self.local_state_burst.pack_lane_payloads_with_pt_slice(
+                            pt_slice,
+                            entries,
+                            |write_idx| {
+                                BurstPayload::from_local_payload(&local_writes[write_idx].payload)
+                            },
+                            per_lane_extra[i],
+                        )?;
+                    } else {
+                        self.local_state_burst.pack_lane_with_pt_slice(
+                            pt_slice,
+                            entries,
+                            |write_idx| state.frame.writes[write_idx].data.as_deref(),
+                            per_lane_extra[i],
+                        )?;
+                    }
+                }
+            }
+
+            // Phase 2: Enqueue all `M` H2D batches, rank-local graph launches, and
+            // stream-ordered `CompletionHeader` read-aheads onto `self.stream`
+            // back-to-back with zero intermediate stream syncs.
+            // Keep the admission sample post-pack in both cohorts: any
+            // unfinished restore contributes only its remaining wait.
+            let burst_started = std::time::Instant::now();
+            self.spec_ready_at = None;
+            self.retired_timeline_end = None;
             for (i, item) in prepared.iter().enumerate() {
                 let copies = self.local_state_burst.lane_copies(i);
                 if !copies.is_empty() {
@@ -1718,26 +1794,29 @@ impl Serving {
                     )?;
                 }
             }
-            Ok(())
+            Ok(burst_started)
         })();
 
-        if let Err(error) = enqueue_res {
-            self.wave_resident.invalidate();
-            if enqueued_any && !super::shutdown::requested() {
-                if self
-                    .sync_stream_watched(
-                        "dp-ep local state burst error drain",
-                        super::stall::RoundShape::prefill(first_record),
-                    )
-                    .is_ok()
-                {
+        let burst_started = match enqueue_res {
+            Ok(start) => start,
+            Err(error) => {
+                self.wave_resident.invalidate();
+                if enqueued_any && !super::shutdown::requested() {
+                    if self
+                        .sync_stream_watched(
+                            "dp-ep local state burst error drain",
+                            super::stall::RoundShape::prefill(first_record),
+                        )
+                        .is_ok()
+                    {
+                        self.local_state_burst.mark_synced();
+                    }
+                } else if !enqueued_any {
                     self.local_state_burst.mark_synced();
                 }
-            } else if !enqueued_any {
-                self.local_state_burst.mark_synced();
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
         // Phase 2b: While the GPU executes the enqueued `init*`/`restore*`/
         // `snapshot*` burst (and any `--snapshot-overflow` DtoD copies), rescue
@@ -1887,12 +1966,6 @@ impl Serving {
         let per_lane_us = burst_us / (m as u64).max(1);
         self.note_plan_progress();
 
-        let frame_overwritten: Vec<bool> = (0..prepared.len())
-            .map(|i| {
-                let f = prepared[i].frame;
-                prepared[i + 1..].iter().any(|later| later.frame == f)
-            })
-            .collect();
         for (i, item) in prepared.into_iter().enumerate() {
             let live = &mut lives[item.lane_idx];
             self.note_gap_prefill(live.slot, per_lane_us);
@@ -2099,6 +2172,43 @@ impl Serving {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn host_restore_prefetch_preserves_shared_transfer_row_order() {
+        for width in [2, 64, 128] {
+            for first in [None, Some(1), Some(100), Some(101)] {
+                let mut transfers = vec![(None, false); width];
+                transfers[width - 2] = (first.map(|src| (src, 8)), first.is_none());
+                transfers[width - 1] = (Some((102, 8)), false);
+                let original = transfers.clone();
+                let early = take_leading_host_restore(
+                    transfers
+                        .iter_mut()
+                        .map(|(copy, snapshot)| (copy, *snapshot)),
+                    |src| src >= 100,
+                );
+                assert_eq!(early, first.filter(|&src| src >= 100).map(|src| (src, 8)));
+                let mut scratch = early.map(|(src, _)| src);
+                let mut copies = usize::from(early.is_some());
+                let mut reads = 0;
+                for ((copy, snapshot), (planned, _)) in transfers.into_iter().zip(original) {
+                    if snapshot {
+                        scratch = Some(9);
+                    }
+                    if let Some((src, _)) = copy {
+                        copies += 1;
+                        scratch = Some(src);
+                    }
+                    if let Some((expected, _)) = planned {
+                        assert_eq!(scratch, Some(expected));
+                        reads += 1;
+                    }
+                }
+                assert_eq!(copies, reads);
+                assert_eq!(scratch, Some(102));
+            }
+        }
+    }
 
     #[derive(Clone)]
     struct SimLane {
@@ -3364,5 +3474,297 @@ mod tests {
         hit.logprobs = None;
         hit.mtp_prefill.as_mut().unwrap().media = true;
         assert!(!serving.state_transfer_feeds_wide_batched_resume(&hit, true, 0));
+    }
+
+    #[test]
+    fn stage_prefill_packed_mask_surgical_evicts_only_admitted_slot_and_preserves_admission_resident(
+    ) {
+        use crate::packed_mask_contract::Layout;
+        use crate::serve::mtp::packed_mask::{MaskLane, PackedMasks};
+        use crate::serve::mtp::wave_upload::WaveResident;
+        use ember_core::stage_contract::{LocalStageWrite, LocalWritePayload};
+        use ember_core::tool_parser::{NativeToolFormat, ParserConfig};
+
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        let mask_len = 16_384usize;
+        let hist_len = 517_120usize;
+        let pt_len = 16_384usize;
+        let mask_base_va = 0x5000_0000u64;
+        let mask_va_slot0 = mask_base_va;
+        let mask_va_slot2 = mask_base_va + 2 * mask_len as u64;
+        let pt_va_slot0 = 0x5100_0000u64;
+        let hist_va = 0x6000_0000u64;
+        let adm_mask_va = 0x6010_0000u64;
+        let grammar_mask = Some((mask_base_va, mask_len, 32));
+        serving.wave_resident = WaveResident::new(true);
+
+        // Pre-seed `AdmissionResident` with neutral `admission_histogram` (517 KiB)
+        // + unconstrained `admission_grammar_mask` (16 KiB) AND `LocalStateResident`
+        // with sibling slot 0's `page_tables` + `sampling_grammar_mask[0]` and
+        // admitted slot 2's `sampling_grammar_mask[2]`.
+        {
+            let mut adm = serving.wave_resident.begin_admission_burst();
+            assert!(adm.filter_local_write(
+                "admission_histogram",
+                hist_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0x00,
+                    len: hist_len,
+                },
+            ));
+            assert!(adm.filter_local_write(
+                "admission_grammar_mask",
+                adm_mask_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0xFF,
+                    len: mask_len,
+                },
+            ));
+            serving.wave_resident.commit_admission_burst(adm);
+        }
+        {
+            let mut local = serving.wave_resident.begin_local_state_burst();
+            assert!(local.filter_local_write(
+                &serving.wave_resident,
+                "page_tables",
+                pt_va_slot0,
+                &LocalWritePayload::Uniform {
+                    byte: 0xFF,
+                    len: pt_len,
+                },
+            ));
+            serving.wave_resident.commit_local_state_burst(local);
+        }
+        serving
+            .wave_resident
+            .seed_committed_all_ones_for_test(mask_va_slot0, mask_len);
+        serving
+            .wave_resident
+            .seed_committed_all_ones_for_test(mask_va_slot2, mask_len);
+        assert_eq!(serving.wave_resident.admission_committed_len(), 2);
+        let epoch_before = serving.wave_resident.epoch();
+
+        let tokenizer = Arc::new(
+            ember_core::Tokenizer::from_json(
+                r#"{"model":{"type":"BPE","vocab":{"<":0,"ĠinvokeĠname='run'>":1,"</":2,"Ġinvoke>":3,"Ġcalls>":4,"x":5}},"added_tokens":[{"id":6,"content":"｜DSML｜","special":false}]}"#.as_bytes(),
+            )
+            .unwrap(),
+        );
+        let mut config = ParserConfig::new(NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        });
+        config.starts_in_tool_calls = false;
+        config.declared_tools = Some(vec!["run".into()]);
+        let layout = Layout {
+            batch: 4,
+            depth: 3,
+            width: 4,
+            words: mask_len / 4,
+            drafts_va: 1024,
+            mask_va: 2048,
+        };
+        serving.packed_masks =
+            PackedMasks::for_boot_with_width_one(Some(layout), true, true, &tokenizer).unwrap();
+        serving.contracts.model.graphs = vec![ember_core::GraphContract {
+            name: "init1".into(),
+            kind: crate::contract_stage::kind::INIT,
+            state_rows_per_request: 1,
+            draft_cursor_lag: None,
+            pending_token: None,
+            inputs: Vec::new(),
+        }];
+
+        let mut prefill_state = MtpPrefillState {
+            frame: ember_core::Frame::default(),
+            local_launches: Default::default(),
+            reports: vec![crate::contract_stage::Report {
+                graph: "init1".into(),
+                bytes: 0,
+                skipped: Vec::new(),
+                sample: false,
+                pending_input: false,
+                prompt_start: 0,
+                prompt_end: 0,
+                frame: 0,
+                sequence: 1,
+                boundary: None,
+            }],
+            next: 0,
+            last_prefill: 0,
+            resume: crate::contract_stage::Resume {
+                prefix_len: 0,
+                prefix_slot: 0,
+                snapshot_slot: 0,
+                generation: 3,
+                page_base: 0,
+            },
+            slot: 2,
+            state_slot: 2,
+            execution_rows: 1,
+            prompt_len: 1,
+            budget: 8,
+            eos: EosPolicy::default(),
+            host_stop: false,
+            cache_boundary: 0,
+            admission: None,
+            first_token: -1,
+            engram_rows: Vec::new(),
+            prearmed: None,
+            whole_ladder: false,
+            cohort: 1,
+            hit_refused: false,
+            refusal: None,
+            media: false,
+            published: None,
+            page_table_window_len: 0,
+            virtual_transfers: Default::default(),
+        };
+        prefill_state.local_launches.push(
+            0,
+            vec![
+                LocalStageWrite {
+                    buffer: Arc::from("admission_histogram"),
+                    offset: 0,
+                    alloc: None,
+                    payload: LocalWritePayload::Uniform {
+                        byte: 0x00,
+                        len: hist_len,
+                    },
+                    addr: 0,
+                },
+                LocalStageWrite {
+                    buffer: Arc::from("admission_grammar_mask"),
+                    offset: 0,
+                    alloc: None,
+                    payload: LocalWritePayload::Uniform {
+                        byte: 0xFF,
+                        len: mask_len,
+                    },
+                    addr: 0,
+                },
+            ],
+        );
+
+        // 1. Plain-prose `init1` on width-1 attested package: `stage_prefill` returns
+        //    `true`, bumps epoch via surgical slot-2 eviction (dropping slot 2's
+        //    `sampling_grammar_mask[2]` while keeping slot 0's mask, slot 0's
+        //    `page_tables`, and BOTH `AdmissionResident` spans intact).
+        let plain_lane = MaskLane::new(&config, false, &[5], &[]).unwrap();
+        assert!(!plain_lane.needs_prefill_overlay());
+        assert!(serving
+            .stage_prefill_packed_mask_with_grammar_mask(
+                &mut prefill_state,
+                &plain_lane,
+                Some(grammar_mask),
+            )
+            .unwrap());
+        assert_eq!(serving.wave_resident.epoch(), epoch_before.wrapping_add(1));
+        assert_eq!(
+            serving.wave_resident.admission_committed_len(),
+            2,
+            "AdmissionResident must survive stage_prefill"
+        );
+        let mut local_after = serving.wave_resident.begin_local_state_burst();
+        assert!(
+            !local_after.filter_local_write(
+                &serving.wave_resident,
+                "page_tables",
+                pt_va_slot0,
+                &LocalWritePayload::Uniform {
+                    byte: 0xFF,
+                    len: pt_len,
+                },
+            ),
+            "sibling slot 0 page_tables must stay resident after slot-2 stage_prefill"
+        );
+        assert!(
+            serving.wave_resident.has_committed_for_test(mask_va_slot0),
+            "sibling slot 0 sampling_grammar_mask must stay resident after slot-2 stage_prefill"
+        );
+        assert!(
+            !serving.wave_resident.has_committed_for_test(mask_va_slot2),
+            "admitted slot 2 sampling_grammar_mask must be evicted after stage_prefill"
+        );
+        let mut adm_plain = serving.wave_resident.begin_admission_burst();
+        assert!(
+            !adm_plain.filter_local_write(
+                "admission_histogram",
+                hist_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0x00,
+                    len: hist_len,
+                },
+            ),
+            "517 KiB admission_histogram must stay elided after stage_prefill"
+        );
+        assert!(
+            !adm_plain.filter_local_write(
+                "admission_grammar_mask",
+                adm_mask_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0xFF,
+                    len: mask_len,
+                },
+            ),
+            "16 KiB uniform admission_grammar_mask must stay elided on plain-prose init"
+        );
+
+        // 2. Forced-opener constrained `init1`: overlays non-uniform `Bytes` on
+        //    `admission_grammar_mask`; `adm_shadow` must still elide the 517 KiB
+        //    histogram, upload the constrained mask, and evict `admission_grammar_mask`
+        //    so a subsequent unconstrained lane re-uploads `0xFF`.
+        let mut constrained_cfg = config;
+        constrained_cfg.starts_in_tool_calls = true;
+        let constrained_lane = MaskLane::new(&constrained_cfg, false, &[5], &[]).unwrap();
+        assert!(constrained_lane.needs_prefill_overlay());
+        assert!(serving
+            .stage_prefill_packed_mask_with_grammar_mask(
+                &mut prefill_state,
+                &constrained_lane,
+                Some(grammar_mask),
+            )
+            .unwrap());
+        let writes = prefill_state.local_launches.get(0).unwrap();
+        let mask_write = writes
+            .iter()
+            .find(|w| w.buffer.as_ref() == "admission_grammar_mask")
+            .expect("overlaid admission_grammar_mask");
+        let mut adm_constrained = serving.wave_resident.begin_admission_burst();
+        assert!(
+            !adm_constrained.filter_local_write(
+                "admission_histogram",
+                hist_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0x00,
+                    len: hist_len,
+                },
+            ),
+            "517 KiB admission_histogram must stay elided even on constrained forced-opener init"
+        );
+        assert!(
+            adm_constrained.filter_local_write(
+                "admission_grammar_mask",
+                adm_mask_va,
+                &mask_write.payload,
+            ),
+            "non-uniform constrained mask must upload and evict AdmissionResident mask span"
+        );
+        assert!(
+            adm_constrained.filter_local_write(
+                "admission_grammar_mask",
+                adm_mask_va,
+                &LocalWritePayload::Uniform {
+                    byte: 0xFF,
+                    len: mask_len,
+                },
+            ),
+            "next unconstrained lane must re-seed 0xFF after constrained mask upload"
+        );
+
+        // 3. Sessionless CPU replay fails closed without panicking.
+        assert!(serving
+            .stage_prefill_packed_mask_surgical(&mut prefill_state, &plain_lane)
+            .unwrap());
+        assert_eq!(serving.wave_resident.admission_committed_len(), 0);
     }
 }

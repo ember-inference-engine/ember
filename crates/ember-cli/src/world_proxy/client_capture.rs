@@ -220,12 +220,13 @@ pub(super) fn authenticated(world: &super::RankWorld, request: &Request) -> bool
 
 /// The replay-relevant client headers. Authorization, cookies and arbitrary
 /// client metadata are deliberately absent.
-const SAFE_HEADERS: [&str; 9] = [
+const SAFE_HEADERS: [&str; 10] = [
     "content-type",
     "accept",
     "user-agent",
     "x-agent-replay-session",
     "x-session-id",
+    "x-deepseek-harness-session-id",
     "x-request-id",
     "anthropic-version",
     "anthropic-beta",
@@ -457,6 +458,7 @@ pub(super) fn finish(
         let encoded_body = request.content_coding().is_some();
         let session = header_value(&request.headers, "x-agent-replay-session")
             .or_else(|| header_value(&request.headers, "x-session-id"))
+            .or_else(|| header_value(&request.headers, "x-deepseek-harness-session-id"))
             .map(str::to_owned);
         let safe_headers = request
             .headers
@@ -1124,5 +1126,42 @@ mod tests {
             total.as_micros()
         );
         assert!(bytes >= 32 * (prompt.len() + wire.len()) as u64 / 2);
+    }
+
+    #[test]
+    fn public_capture_records_dsh_session_id_header_as_session_fallback() {
+        let temp = Temp::new();
+        let journal = Journal::open_in(&temp.0).unwrap();
+        let mut req = request(
+            serde_json::json!({
+                "model": "DeepSeek-V4.1",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            }),
+            vec![("X-DeepSeek-Harness-Session-Id", "dsh-sess-9")],
+        );
+        let wire = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"id\":\"msg_1\"}";
+        finish(
+            &journal,
+            "wire-dsh",
+            &mut req,
+            None,
+            Some("msg_1"),
+            Some("msg_1"),
+            Some("1a2b.dsh"),
+            true,
+            "complete",
+            true,
+            (wire.to_vec(), false),
+        );
+        let events = events(&temp, journal);
+        let [body, _reply] = events.as_slice() else {
+            panic!("expected body and reply");
+        };
+        assert_eq!(body["data"]["session"], "dsh-sess-9");
+        assert_eq!(
+            body["data"]["headers"],
+            serde_json::json!([["x-deepseek-harness-session-id", "dsh-sess-9"]])
+        );
     }
 }

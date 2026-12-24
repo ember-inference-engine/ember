@@ -1,4 +1,4 @@
-Derived-Lines: 1962
+Derived-Lines: 1910
 
 Ember
 Copyright 2026 The Ember Authors
@@ -196,14 +196,131 @@ DeepSeek V4.1 Engram n-gram hash
 Data, fixtures and templates
 ----------------------------
 
-Upstream Flare contract excerpt
+Upstream Flare contract excerpt and stage-dump probe
   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
   Copyright (c) 2026 Flare community contributors
   Apache License, Version 2.0
   Inventory: fixtures/upstream-90b5c6d3-contract.proto.txt
+  Inventory: docs/history/receipts/staged-input-diff-2026-11-09/flare-probe.patch
   fixtures/upstream-90b5c6d3-contract.proto.txt is a verbatim excerpt of
   helios/proto/runtime_package.proto at 90b5c6d3
   (NVIDIA/spark-local-inference).
+  docs/history/receipts/staged-input-diff-2026-11-09/flare-probe.patch retains the
+  upstream helios/src/model/stage_dump.rs from NVIDIA/flare-local-inference at
+  18b16e17, with its SPDX header.
+
+b12x reference audio fixtures
+  Copyright 2025 the b12x authors
+  Apache License, Version 2.0
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/beeps3.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/beeps5.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/noisewords4.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/silence.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/tonepair.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap29_9.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap30_5.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap30-30.1s.wav
+  Inventory: !docs/history/receipts/acceptance-2026-10-29/fixtures/MANIFEST.json
+  docs/history/receipts/acceptance-2026-10-29/fixtures/MANIFEST.json records eight
+  audio files in that receipt as b12x material ("kind": "copy": six from the
+  b12x audio-ref set and two derived from the same cap30 source), and recovers
+  a ninth, cap30-30.1s.wav, from the same rendering. b12x's repository licence
+  is Apache-2.0, as recorded for its source above; the WAVs carry no per-file
+  notice. The six direct copies are byte-identical to b12x
+  pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/ at oracle
+  19fa5881:
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/beeps3.wav (28,204 B)
+      from pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/beeps3.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/beeps5.wav (39,084 B)
+      from pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/beeps5.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/noisewords4.wav
+      (32,684 B) from
+      pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/noisewords4.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/silence.wav (28,204 B)
+      from pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/silence.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/tonepair.wav (24,044 B)
+      from pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/tonepair.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5.wav
+      (60,748 B, sha256 59282169...) is b12x's espeak recording "one two three
+      four five", not the 73915 pass clip, from
+      pytorch-transformers-b12x-kernels/artifacts/audio-ref/fixtures/speechdigits5.wav.
+  The cap30 renderings come from b12x's cap30.f32.npy:
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap29_9.wav (956,844 B)
+      is the first 478,400 samples, copied from
+      /artifacts/audio-edge/fixtures/cap29_9.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap30_5.wav (976,044 B)
+      is all 481,600 samples plus 6,400 zeros, copied from
+      /artifacts/audio-edge/fixtures/cap30_5.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/cap30-30.1s.wav
+      (963,244 B) recovers the 481,600-sample rendering from the base64 body in
+      /artifacts/audio-gate/requests/cap30.request.json.
+
+Copied Ember acceptance audio fixtures
+  Ember-authored; Apache License, Version 2.0.
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/silence-1s.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-73915.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-8k.wav
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-stereo.wav
+  The same MANIFEST.json labels four more audio files "kind": "copy"; their
+  sources are Ember's own acceptance artifacts, not third-party recordings:
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/silence-1s.wav
+      (32,044 B) from /artifacts/audio-gate/audio-silence.wav, the 1.0 s
+      digital-zeros clip recovered from
+      docs/history/receipts/acceptance-2026-10-26/requests/audio-silence.sent.json;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-73915.wav
+      (92,204 B) from /artifacts/audio-gate/audio-digits.wav, the piper TTS
+      (en-us-lessac-medium) "seven three nine one five" clip committed at
+      docs/history/receipts/format6-e2e-48db002/fixtures/speechdigits5.wav;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-8k.wav
+      (46,124 B) from /artifacts/audio-edge/fixtures/speechdigits5-8k.wav, the
+      even-sample 8 kHz copy of that clip;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/audio/speechdigits5-stereo.wav
+      (184,364 B) from /artifacts/audio-edge/fixtures/speechdigits5-stereo.wav,
+      that clip with both channels equal.
+
+Copied Ember vision fixtures
+  Ember-authored; Apache License, Version 2.0.
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/blue_green-256.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/green_yellow-512.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/green_yellow-768.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-240.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-384.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-512.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-768.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-240.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-240-dup.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-768.png
+  Inventory: docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-768-dup.png
+  The same MANIFEST.json labels eleven vision files "kind": "copy"; each is a
+  byte-identical copy of an Ember receipt fixture (this receipt generated none
+  of them):
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/blue_green-256.png
+      from docs/history/receipts/vision-buckets/fixtures/blue_green-256.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/green_yellow-512.png
+      from docs/history/receipts/vision-buckets/fixtures/green_yellow-512.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/green_yellow-768.png
+      from docs/history/receipts/vision-buckets/fixtures/green_yellow-768.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-240.png
+      from docs/history/receipts/format6-vision-48db002/fixtures/half_left-240.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-384.png
+      from docs/history/receipts/vision-buckets/fixtures/half_left-384.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-512.png
+      from docs/history/receipts/vision-buckets/fixtures/half_left-512.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/half_left-768.png
+      from docs/history/receipts/vision-buckets/fixtures/half_left-768.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-240.png
+      from docs/history/receipts/vision-limits-ca985b7/fixtures/solid-red-240.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-240-dup.png
+      from docs/history/receipts/vision-limits-ca985b7/fixtures/solid-red-240-dup.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-768.png
+      from docs/history/receipts/vision-limits-ca985b7/fixtures/solid-red-768.png;
+    docs/history/receipts/acceptance-2026-10-29/fixtures/vision/solid-red-768-dup.png
+      from docs/history/receipts/vision-limits-ca985b7/fixtures/solid-red-768-dup.png.
+  The half_left images are nearest-neighbour resizes of the Ember gate fixture
+  half_left.png; the solid-red images come from the vision-limits receipt's
+  make_fixtures.py; the green/yellow and blue/green images are synthetic
+  two-colour PNGs generated with the vision-buckets fixtures.
 
 Upstream package test vectors
   Terms not stated in this repository.
@@ -235,10 +352,12 @@ Publisher package graphs and key profile
   Inventory: fixtures/graph-0-vision16384.bin
   Inventory: fixtures/graph-28-decode1.bin
   Inventory: fixtures/publisher.json
+  Inventory: !docs/02-crypto.md
   Inventory: !fixtures/README.md
   fixtures/graph-0-vision16384.bin and fixtures/graph-28-decode1.bin are the
-  decrypted graph-0.bin and graph-28.bin of the published package.
-  fixtures/publisher.json is the publisher key profile.
+  decrypted graph-0.bin and graph-28.bin of the published package, decrypted
+  with the HKDF recipe in docs/02-crypto.md. fixtures/publisher.json is the
+  publisher key profile from goldenstar_flare/metadata/publisher_keys.json.
   No licence accompanies them (fixtures/README.md).
 
 Publisher package extracts
@@ -305,13 +424,29 @@ Gemma, Qwen and GLM chat templates
   providers' template terms are not stated in this repository, and Ember's
   Apache-2.0 grant does not cover them.
 
+Benchmark harness patches
+  Terms not stated in this repository.
+  Inventory: docs/history/receipts/acceptance-c16192c/harness.diff
+  Inventory: docs/history/receipts/http-front-assembly-2026-11-07/harness.diff
+  docs/history/receipts/acceptance-c16192c/harness.diff and
+  docs/history/receipts/http-front-assembly-2026-11-07/harness.diff are Ember's
+  transport patches against llm-inference-bench/llm_decode_bench.py at
+  52216d70; only the changed hunks and their context are retained. No licence
+  accompanies the harness in this repository.
+
 GSM8K
   Copyright (c) 2021 OpenAI
   MIT License
   Inventory: tools/gsm8k-stable64.json
+  Inventory: docs/history/receipts/acceptance-c16192c/**
+  Inventory: !docs/history/receipts/acceptance-c16192c/harness.diff
+  Inventory: docs/history/receipts/*gsm8k*
   tools/gsm8k-stable64.json selects 64 items of the GSM8K test split
-  (openai/grade-school-math, MIT). No MIT licence file or copyright line sits
-  beside the data; the permission notice below applies.
+  (openai/grade-school-math, MIT). docs/history/receipts/gsm8k-thinking-default-2026-11-08/prompts/
+  holds four rendered prompt files for items 0 and 1; docs/history/receipts/acceptance-c16192c/
+  (107 files) and the docs/history/receipts/*gsm8k* records (70 files, including those
+  four prompts) are runs over that split. No MIT licence file or copyright
+  line sits beside the data; the permission notice below applies.
 
 Synthetic and Ember-generated fixtures
   Ember-authored; not third-party material.

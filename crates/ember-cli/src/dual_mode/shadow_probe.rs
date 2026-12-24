@@ -17,10 +17,12 @@
 //!    exists).
 //! 3. In default `--ep-shadow=auto` on `AdaptiveReady` non-deterministic boots,
 //!    sampling runs during convergence and duty-cycles `*sample_gate = 0` once
-//!    converged (~0% steady-state overhead); in `--ep-shadow=probe`, `*sample_gate`
-//!    stays `1` permanently for 100% continuous telemetry.
-//! 4. In `--ep-shadow=static` and `--ep-shadow=off`, this module performs zero
-//!    observer allocations, zero PTX loads, and zero graph rewrites.
+//!    converged (~0% steady-state overhead); in `--ep-shadow=probe`, `--ep-shadow=static`,
+//!    and `Auto` `StaticOnly` fallback on non-deterministic multi-rank DP-EP boots,
+//!    `*sample_gate` stays `1` for continuous read-only deflection and oracle telemetry
+//!    (with zero runtime P2P swaps when `Static` / `StaticOnly`).
+//! 4. In `--ep-shadow=off`, this module performs zero observer allocations,
+//!    zero PTX loads, and zero graph rewrites.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -29,11 +31,13 @@ use anyhow::{bail, ensure, Context, Result};
 use ember_core::{CatalogRow, EpExpertLayout, Graph, LoadPlan, Memory, Node, Record};
 use ember_cuda::Cuda;
 
+#[cfg(test)]
+use super::shadow_eplb::discover_shadow_rank_bindings;
 use super::shadow_eplb::{
     compute_shadow_vram_bytes_per_rank, disable_shadow_tables_on_device,
-    discover_shadow_rank_bindings, discover_shadow_tables_named,
-    read_initial_shadow_slots_from_readback, read_shadow_slots_from_tables,
-    shadow_tables_from_registration, EpShadowMode, ShadowRankDiscovery, ShadowTableLocation,
+    discover_shadow_rank_bindings_with_csf_reader, discover_shadow_tables_named,
+    read_shadow_slots_from_tables, shadow_tables_from_registration, validate_shadow_layers,
+    EpShadowMode, ShadowRankDiscovery, ShadowRankRegistration, ShadowTableLocation,
     SHADOW_TABLE_ENTRY_BYTES,
 };
 
@@ -111,10 +115,14 @@ pub(crate) fn resolve_kernel(
 }
 
 /// Reject variable-stride or compressed expert payload fields whose per-expert
-/// slices cannot be P2P-copied at a fixed stride (`csf*`, `expert_base*`,
-/// `trellis*`, `*_seeds`).
+/// slices cannot be P2P-copied at a fixed stride (`csf*` other than canonical
+/// `nvfp4_csf.{first,second}.scales.storage`, `expert_base*`, `trellis*`,
+/// `*_seeds`).
 #[inline]
 pub(super) fn is_unsupported_variable_stride_plane(field: &str) -> bool {
+    if super::shadow_csf::CsfProjection::parse_field(field).is_some() {
+        return false;
+    }
     let lower = field.to_ascii_lowercase();
     lower.contains("csf")
         || lower.contains("expert_base")
@@ -139,9 +147,22 @@ pub(super) fn plane_leaf_name(field: &str) -> &str {
 /// where `w1_blockscale`/`w2_blockscale` are shared runtime scratch buffers omitted
 /// from `PreparedWeightCatalog` while real scales live in CSF `InitialState`),
 /// preventing P2P shadow swaps from copying FP4 mantissas without their exponents.
+#[cfg(test)]
 pub(super) fn validate_shadow_layer_planes(
     model_layer: usize,
     leaf_strides: &[(&str, usize)],
+) -> Option<String> {
+    validate_shadow_layer_planes_with_csf(model_layer, leaf_strides, false)
+}
+
+/// Variant of [`validate_shadow_layer_planes`] that also accepts a complete
+/// `w1_fp4` + `w2_fp4` pair when both canonical CSF scale storage buffers
+/// (`nvfp4_csf.{first,second}.scales.storage`) have already been validated
+/// against signed `ep_shadow_csf_{w13,w2}_record_capacity` (`has_validated_csf`).
+pub(super) fn validate_shadow_layer_planes_with_csf(
+    model_layer: usize,
+    leaf_strides: &[(&str, usize)],
+    has_validated_csf: bool,
 ) -> Option<String> {
     let find_stride = |target: &str| -> Option<usize> {
         leaf_strides
@@ -156,6 +177,36 @@ pub(super) fn validate_shadow_layer_planes(
                 "layer {model_layer} uses compressed/unverified expert plane '{leaf}'"
             ));
         }
+    }
+
+    if has_validated_csf {
+        if find_stride("w1_blockscale").is_some() || find_stride("w2_blockscale").is_some() {
+            return Some(format!(
+                "layer {model_layer} mixes fixed-stride blockscale planes with CSF scale storage"
+            ));
+        }
+        if find_stride("w1_fp4").is_none() || find_stride("w2_fp4").is_none() {
+            return Some(format!(
+                "layer {model_layer} validated CSF scale storage is missing paired w1_fp4/w2_fp4 weights"
+            ));
+        }
+        for other in [
+            "w13",
+            "w13_block_scales",
+            "w2",
+            "w2_block_scales",
+            "w13_rp",
+            "w13_sfb",
+            "w2_rp",
+            "w2_sfb",
+        ] {
+            if find_stride(other).is_some() {
+                return Some(format!(
+                    "layer {model_layer} mixes unverified FP4 plane '{other}' with CSF scale storage"
+                ));
+            }
+        }
+        return None;
     }
 
     // Complete 4-plane `(fc1_weight, fc1_blockscale, fc2_weight, fc2_blockscale)` sets
@@ -271,6 +322,125 @@ pub(crate) fn detect_csf_scale_kernel_in_catalog(catalog: &[CatalogRow]) -> Opti
     None
 }
 
+/// Return the first non-CSF compressed kernel name (e.g. TrellisMX) in
+/// `catalog` that must stay `StaticOnly` even when CSF scale storage is validated.
+#[must_use]
+pub(crate) fn detect_non_csf_compressed_kernel_in_catalog(catalog: &[CatalogRow]) -> Option<&str> {
+    catalog
+        .iter()
+        .find(|row| row.function.to_ascii_lowercase().contains("trellismx"))
+        .map(|row| row.function.as_str())
+}
+
+/// Read the 8-byte `values_offset` header and immutable native `page_bases`
+/// table (`local_experts * layout.page_bases_expert_bytes`) from every
+/// discovered CSF scale storage buffer on device, verifying exact agreement
+/// with the solved [`super::shadow_csf::CsfStorageLayout`] and caching the
+/// native `page_bases` bytes on the host so live Phase 1/2 swaps rebase on CPU
+/// + `HtoD` with zero live serving-time D2H readback (`david/ember#2641
+/// c149574`/`c149585`).
+///
+/// Returns `Err(reason)` on any readback failure or header/geometry mismatch so
+/// boot fails closed to `StaticOnly`.
+fn verify_and_cache_csf_storage_on_device(
+    readback: crate::session::readback::Device<'_>,
+    reg: &mut super::shadow_eplb::ShadowRankRegistration,
+) -> std::result::Result<(), String> {
+    let mut reader = |va: u64, dst: &mut [u8]| -> Result<()> {
+        readback.read(crate::session::readback::Site::SchedulerBytes, dst, va)
+    };
+    verify_and_cache_csf_storage_with_reader(&mut reader, reg)
+}
+
+/// Reader-generic core of [`verify_and_cache_csf_storage_on_device`] so CPU
+/// tests exercise the exact boot header verification, native `page_bases`
+/// caching, and fail-closed `StaticOnly` fallback.
+pub(super) fn verify_and_cache_csf_storage_with_reader(
+    read_device: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+    reg: &mut super::shadow_eplb::ShadowRankRegistration,
+) -> std::result::Result<(), String> {
+    let local_experts = reg.local_experts;
+    for (binding, &model_layer) in reg.bindings.iter_mut().zip(&reg.model_layer_ids) {
+        for csf in &mut binding.csf_planes {
+            let mut hdr = [0u8; 8];
+            if let Err(err) = read_device(csf.base_va, &mut hdr) {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} storage header readback failed: {err}",
+                    csf.projection
+                ));
+            }
+            if let Err(err) = super::shadow_csf::validate_csf_storage_header(&hdr, &csf.layout) {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} {err}",
+                    csf.projection
+                ));
+            }
+            let Some(native_bytes) = local_experts.checked_mul(csf.layout.page_bases_expert_bytes)
+            else {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} native page_bases size overflow",
+                    csf.projection
+                ));
+            };
+            let Some(region_end) = csf.layout.page_bases_offset.checked_add(native_bytes) else {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} native page_bases offset overflow",
+                    csf.projection
+                ));
+            };
+            if region_end > csf.layout.total_bytes {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} native page_bases end ({region_end}) exceeds \
+                     storage size ({})",
+                    csf.projection, csf.layout.total_bytes
+                ));
+            }
+            let Some(page_bases_va) = csf.base_va.checked_add(csf.layout.page_bases_offset as u64)
+            else {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} native page_bases VA overflow",
+                    csf.projection
+                ));
+            };
+            let mut native_buf = vec![0u8; native_bytes];
+            if let Err(err) = read_device(page_bases_va, &mut native_buf) {
+                return Err(format!(
+                    "layer {model_layer} CSF {:?} native page_bases cache readback failed: {err}",
+                    csf.projection
+                ));
+            }
+            csf.host_native_page_bases = Some(std::sync::Arc::from(native_buf));
+        }
+    }
+    Ok(())
+}
+
+/// Pure policy check for whether boot should arm the in-graph parallel routing
+/// observer (`ember_shadow_route_probe`).
+///
+/// - `Off`: never armed (pure A/B baseline).
+/// - `Probe`: always armed (100% continuous telemetry).
+/// - `Auto`: armed on non-deterministic multi-rank DP-EP boots whenever either
+///   adaptive P2P bindings OR static shadow tables were discovered (keeping
+///   `StaticOnly` CSF/legacy packages observable via `/health` and `/metrics`).
+/// - `Static`: armed read-only on non-deterministic multi-rank DP-EP boots when
+///   shadow tables are present (zero runtime P2P swaps).
+#[must_use]
+pub(crate) fn should_arm_shadow_observer(
+    mode: EpShadowMode,
+    rank_adaptive_registered: bool,
+    has_tables: bool,
+    deterministic: bool,
+    has_dm: bool,
+) -> bool {
+    match mode {
+        EpShadowMode::Off => false,
+        EpShadowMode::Probe => true,
+        EpShadowMode::Auto => (rank_adaptive_registered || has_tables) && !deterministic && has_dm,
+        EpShadowMode::Static => has_tables && !deterministic && has_dm,
+    }
+}
+
 /// Whether a catalog function name belongs to `_EpShadowRoutePlanLaunch`.
 #[inline]
 #[must_use]
@@ -339,6 +509,20 @@ pub(crate) fn load_sibling_moe_config(package: &Path) -> ModelMoeConfig {
         }
     }
     ModelMoeConfig::default()
+}
+
+/// Total model MoE layer count used for fallback `topk` geometry inference.
+///
+/// Uniform shadow packages discover one table per MoE layer (`active_layers ==
+/// 40` on DSV4.1), whereas elastic presets (`k4`) omit zero-budget layers so
+/// `active_layers < 40` (e.g. `34`) while the signed `ep_shadow.layer_experts`
+/// schedule still declares all `40` model MoE layers.
+#[inline]
+pub(crate) fn probe_topk_model_layers(
+    active_shadow_layers: usize,
+    layer_experts: Option<&[u8; 40]>,
+) -> usize {
+    layer_experts.map_or(active_shadow_layers, |layers| layers.len())
 }
 
 /// Resolve MoE `topk` for `--ep-shadow=probe` from sibling `config.json` or
@@ -1065,8 +1249,13 @@ fn discover_shadow_tables_from_session_graphs(
     package: &Path,
     namespace: &str,
     world_size: usize,
+    shadow: &ember_core::EpShadowContract,
 ) -> Result<Vec<ShadowTableLocation>> {
-    let hint_experts = load_sibling_moe_config(package).total_experts;
+    let hint_experts = if shadow.layer_experts.is_some() {
+        Some(384)
+    } else {
+        load_sibling_moe_config(package).total_experts
+    };
     let candidates = select_fallback_wide_graph_candidates(&s.dir);
     let mut last_err: Option<anyhow::Error> = None;
     for name in candidates {
@@ -1080,7 +1269,22 @@ fn discover_shadow_tables_from_session_graphs(
             world_size,
             hint_experts,
         ) {
-            Ok(tables) if !tables.is_empty() => return Ok(tables),
+            Ok(mut tables) if !tables.is_empty() => {
+                if let Some(budgets) = &shadow.layer_experts {
+                    // A prefix graph may only expose a subset of the maps.
+                    // Only a full traversal can name anonymous tables in order.
+                    if tables.len() != budgets.iter().filter(|&&k| k != 0).count() {
+                        continue;
+                    }
+                    for (table, (layer, _)) in tables
+                        .iter_mut()
+                        .zip(budgets.iter().enumerate().filter(|(_, k)| **k != 0))
+                    {
+                        table.model_layer = layer;
+                    }
+                }
+                return Ok(tables);
+            }
             Ok(_) => {}
             Err(err) => last_err = Some(err),
         }
@@ -1121,31 +1325,82 @@ pub(crate) fn init_boot_ep_shadow(
     let world_size = parallelism.dp_world_size;
     let shadow_k = ep_shadow.experts_per_rank;
     let dm = crate::rank_group::installed_ref().and_then(|w| w.dual_mode());
+    let tensors = s.rank_ctx.as_ref().map(|ctx| ctx.tensors.as_slice());
+    if ep_shadow.layer_experts == Some([0; 40]) {
+        ensure!(
+            discover_shadow_tables_named(&s.plan, tensors)?.is_empty()
+                && discover_shadow_tables_from_session_graphs(
+                    s, package, namespace, world_size, &ep_shadow
+                )?
+                .is_empty(),
+            "all-zero ep_shadow_layer_experts cannot declare shadow maps"
+        );
+        if matches!(mode, EpShadowMode::Off | EpShadowMode::Probe) {
+            return Err(crate::serve::config_refusal(anyhow::anyhow!(
+                "--ep-shadow={} requires non-zero ep_shadow_layer_experts shadow slots",
+                mode.as_str()
+            )));
+        }
+        if let Some(dm) = dm {
+            dm.set_shadow_runtime_config(mode, ep_shadow);
+            dm.register_shadow_static_only(shadow_k, "all layers have zero shadow slots".into());
+        }
+        return Ok(Some(BootShadowInit {
+            mode,
+            slots_per_rank: shadow_k,
+            vram_bytes_per_rank: 0,
+            populated_slots: 0,
+            total_slots: 0,
+        }));
+    }
     if let Some(dm) = dm {
         dm.set_shadow_runtime_config(mode, ep_shadow);
     }
 
-    let tensors = s.rank_ctx.as_ref().map(|ctx| ctx.tensors.as_slice());
-    let discovery = match discover_shadow_rank_bindings(
-        &s.plan,
-        tensors,
-        rank_idx,
-        world_size,
-        s.cuda.context_handle(),
-        0,
-        ep_shadow,
-    ) {
-        Ok(ShadowRankDiscovery::AdaptiveReady(reg)) => {
-            if let Some(csf_kernel) = detect_csf_scale_kernel_in_catalog(&s.dir.catalog) {
-                Ok(ShadowRankDiscovery::StaticOnly(format!(
-                    "package graph catalog invokes compressed/CSF scale kernel '{csf_kernel}'; \
-                     online P2P shadow swaps disabled to preserve scale integrity"
-                )))
-            } else {
-                Ok(ShadowRankDiscovery::AdaptiveReady(reg))
+    let discovery = {
+        let readback = s.readback();
+        let mut read_csf_device = |va: u64, dst: &mut [u8]| -> Result<()> {
+            readback.read(crate::session::readback::Site::SchedulerBytes, dst, va)
+        };
+        match discover_shadow_rank_bindings_with_csf_reader(
+            &s.plan,
+            tensors,
+            rank_idx,
+            world_size,
+            s.cuda.context_handle(),
+            0,
+            ep_shadow,
+            Some(&mut read_csf_device),
+        ) {
+            Ok(ShadowRankDiscovery::AdaptiveReady(mut reg)) => {
+                let has_validated_csf = !reg.bindings.is_empty()
+                    && reg.bindings.iter().all(|b| !b.csf_planes.is_empty());
+                if has_validated_csf {
+                    if let Some(trellis_kernel) =
+                        detect_non_csf_compressed_kernel_in_catalog(&s.dir.catalog)
+                    {
+                        Ok(ShadowRankDiscovery::StaticOnly(format!(
+                            "package graph catalog invokes compressed kernel '{trellis_kernel}'; \
+                             online P2P shadow swaps disabled to preserve weight integrity"
+                        )))
+                    } else {
+                        match verify_and_cache_csf_storage_on_device(s.readback(), &mut reg) {
+                            Ok(()) => Ok(ShadowRankDiscovery::AdaptiveReady(reg)),
+                            Err(reason) => Ok(ShadowRankDiscovery::StaticOnly(reason)),
+                        }
+                    }
+                } else if let Some(csf_kernel) = detect_csf_scale_kernel_in_catalog(&s.dir.catalog)
+                {
+                    Ok(ShadowRankDiscovery::StaticOnly(format!(
+                        "package graph catalog invokes compressed/CSF scale kernel '{csf_kernel}'; \
+                         online P2P shadow swaps disabled to preserve scale integrity"
+                    )))
+                } else {
+                    Ok(ShadowRankDiscovery::AdaptiveReady(reg))
+                }
             }
+            other => other,
         }
-        other => other,
     };
 
     // Extract discovered tables + optional weight-plane registration.
@@ -1158,22 +1413,27 @@ pub(crate) fn init_boot_ep_shadow(
                 (Some(reg), None, tables, planes, bpe)
             }
             Ok(ShadowRankDiscovery::StaticOnly(reason)) => {
-                let named_tables = discover_shadow_tables_named(&s.plan, tensors)
-                    .ok()
-                    .unwrap_or_default();
+                let named_tables = match discover_shadow_tables_named(&s.plan, tensors) {
+                    Err(err) if ep_shadow.layer_experts.is_some() => return Err(err),
+                    result => result.unwrap_or_default(),
+                };
                 let tables = if !named_tables.is_empty() {
                     named_tables
                 } else {
-                    discover_shadow_tables_from_session_graphs(s, package, namespace, world_size)
-                        .unwrap_or_default()
+                    discover_shadow_tables_from_session_graphs(
+                        s, package, namespace, world_size, &ep_shadow,
+                    )
+                    .unwrap_or_default()
                 };
                 (None, Some(reason), tables, 0usize, 0u64)
             }
+            Err(err) if ep_shadow.layer_experts.is_some() => return Err(err),
             Err(err) => {
                 let reason = format!("allocation discovery failed: {err}");
-                let tables =
-                    discover_shadow_tables_from_session_graphs(s, package, namespace, world_size)
-                        .unwrap_or_default();
+                let tables = discover_shadow_tables_from_session_graphs(
+                    s, package, namespace, world_size, &ep_shadow,
+                )
+                .unwrap_or_default();
                 (None, Some(reason), tables, 0usize, 0u64)
             }
         };
@@ -1187,16 +1447,39 @@ pub(crate) fn init_boot_ep_shadow(
     } else {
         0
     };
-    let vram_bytes_per_rank = compute_shadow_vram_bytes_per_rank(
-        num_layers,
+    validate_shadow_layers(
+        &ep_shadow,
+        tables.iter().map(|t| t.model_layer),
+        total_experts,
+    )?;
+    let slots_per_rank = ep_shadow.total_slots_per_rank(num_layers);
+    let vram_bytes_per_rank = adaptive_reg.as_ref().map_or_else(
+        || {
+            compute_shadow_vram_bytes_per_rank(
+                num_layers,
+                world_size,
+                local_experts,
+                slots_per_rank,
+                bytes_per_expert_layer,
+            )
+        },
+        ShadowRankRegistration::shadow_vram_bytes_per_rank,
+    );
+    let total_slots = slots_per_rank.saturating_mul(world_size);
+    let slots = match read_shadow_slots_from_tables(
+        s.readback(),
+        &tables,
+        rank_idx,
         world_size,
         local_experts,
-        shadow_k,
-        bytes_per_expert_layer,
-    );
-    let total_slots = num_layers
-        .saturating_mul(world_size)
-        .saturating_mul(shadow_k);
+        &ep_shadow,
+        parallelism.ep_expert_layout,
+    ) {
+        Err(err) if ep_shadow.layer_experts.is_some() => {
+            return Err(crate::serve::config_refusal(err))
+        }
+        result => result,
+    };
 
     if mode == EpShadowMode::Off {
         if tables.is_empty() {
@@ -1209,16 +1492,7 @@ pub(crate) fn init_boot_ep_shadow(
         // Validate tables look like valid shadow maps before overwriting them so we never
         // corrupt unrelated device memory on an unrecognized layout.
         if local_experts > 0 {
-            let _ = read_shadow_slots_from_tables(
-                s.readback(),
-                &tables,
-                rank_idx,
-                world_size,
-                local_experts,
-                shadow_k,
-                parallelism.ep_expert_layout,
-            )
-            .map_err(|err| {
+            let _ = slots.map_err(|err| {
                 crate::serve::config_refusal(anyhow::anyhow!(
                     "--ep-shadow=off refused to overwrite unverified shadow tables: {err}"
                 ))
@@ -1236,6 +1510,7 @@ pub(crate) fn init_boot_ep_shadow(
                 local_experts,
                 planes_per_layer,
                 bytes_per_expert_layer,
+                vram_bytes_per_rank,
             );
         }
         if rank_idx == 0 {
@@ -1254,18 +1529,12 @@ pub(crate) fn init_boot_ep_shadow(
         }));
     }
 
+    let mut populated_slots = 0usize;
+    let mut rank_adaptive_registered = false;
+
     if mode == EpShadowMode::Static {
-        let mut populated_slots = 0usize;
         if !tables.is_empty() && local_experts > 0 {
-            if let Ok(decoded) = read_shadow_slots_from_tables(
-                s.readback(),
-                &tables,
-                rank_idx,
-                world_size,
-                local_experts,
-                shadow_k,
-                parallelism.ep_expert_layout,
-            ) {
+            if let Ok(decoded) = slots {
                 let rank_populated: usize = decoded
                     .iter()
                     .flat_map(|layer| layer.iter())
@@ -1279,6 +1548,7 @@ pub(crate) fn init_boot_ep_shadow(
                         local_experts,
                         planes_per_layer,
                         bytes_per_expert_layer,
+                        vram_bytes_per_rank,
                         rank_populated,
                         "frozen static export-time slots via --ep-shadow=static".into(),
                     );
@@ -1304,25 +1574,8 @@ pub(crate) fn init_boot_ep_shadow(
                 vram_bytes_per_rank as f64 / (1u64 << 30) as f64,
             );
         }
-        return Ok(Some(BootShadowInit {
-            mode: EpShadowMode::Static,
-            slots_per_rank: shadow_k,
-            vram_bytes_per_rank,
-            populated_slots,
-            total_slots,
-        }));
-    }
-
-    // `EpShadowMode::Auto` or `EpShadowMode::Probe`: register bindings / initial slot occupancy.
-    let mut populated_slots = 0usize;
-    let mut rank_adaptive_registered = false;
-    if let Some(mut reg) = adaptive_reg {
-        let initial_slots = read_initial_shadow_slots_from_readback(
-            s.readback(),
-            &reg,
-            parallelism.ep_expert_layout,
-        );
-        match (s.cuda.stream_create(), initial_slots) {
+    } else if let Some(mut reg) = adaptive_reg {
+        match (s.cuda.stream_create(), slots) {
             (Ok(shadow_stream), Ok(slots)) => {
                 let rank_populated: usize = slots
                     .iter()
@@ -1365,6 +1618,7 @@ pub(crate) fn init_boot_ep_shadow(
                                 local_experts,
                                 planes_per_layer,
                                 bytes_per_expert_layer,
+                                vram_bytes_per_rank,
                                 rank_populated,
                                 format!("registration mismatch: {err}"),
                             );
@@ -1403,6 +1657,7 @@ pub(crate) fn init_boot_ep_shadow(
                         local_experts,
                         planes_per_layer,
                         bytes_per_expert_layer,
+                        vram_bytes_per_rank,
                         rank_populated,
                         format!("dedicated shadow stream creation failed: {err}"),
                     );
@@ -1441,15 +1696,6 @@ pub(crate) fn init_boot_ep_shadow(
     } else {
         let reason = static_reason.unwrap_or_else(|| "unspecified".into());
         if !tables.is_empty() && local_experts > 0 {
-            let slots = read_shadow_slots_from_tables(
-                s.readback(),
-                &tables,
-                rank_idx,
-                world_size,
-                local_experts,
-                shadow_k,
-                parallelism.ep_expert_layout,
-            );
             match slots {
                 Ok(decoded) => {
                     let rank_populated: usize = decoded
@@ -1465,6 +1711,7 @@ pub(crate) fn init_boot_ep_shadow(
                             local_experts,
                             planes_per_layer,
                             bytes_per_expert_layer,
+                            vram_bytes_per_rank,
                             rank_populated,
                             reason,
                         );
@@ -1480,9 +1727,9 @@ pub(crate) fn init_boot_ep_shadow(
                     }
                 }
                 Err(err) => {
-                    if mode == EpShadowMode::Probe {
+                    if mode == EpShadowMode::Probe || ep_shadow.layer_experts.is_some() {
                         return Err(crate::serve::config_refusal(anyhow::anyhow!(
-                            "--ep-shadow=probe could not validate discovered shadow tables: {err}"
+                            "could not validate discovered shadow tables: {err}"
                         )));
                     }
                     if let Some(dm) = dm {
@@ -1506,11 +1753,13 @@ pub(crate) fn init_boot_ep_shadow(
         }
     }
 
-    let arm_observer = match mode {
-        EpShadowMode::Probe => true,
-        EpShadowMode::Auto => rank_adaptive_registered && !deterministic && dm.is_some(),
-        EpShadowMode::Static | EpShadowMode::Off => false,
-    };
+    let arm_observer = should_arm_shadow_observer(
+        mode,
+        rank_adaptive_registered,
+        !tables.is_empty() && local_experts > 0,
+        deterministic,
+        dm.is_some(),
+    );
     if arm_observer {
         if tables.is_empty() || local_experts == 0 {
             if mode == EpShadowMode::Probe {
@@ -1519,8 +1768,10 @@ pub(crate) fn init_boot_ep_shadow(
                 )));
             }
         } else {
-            let duty_cycle_enabled = mode == EpShadowMode::Auto;
-            let topk_res = resolve_probe_topk(package, total_experts, num_layers);
+            let duty_cycle_enabled = mode == EpShadowMode::Auto && rank_adaptive_registered;
+            let topk_model_layers =
+                probe_topk_model_layers(num_layers, ep_shadow.layer_experts.as_ref());
+            let topk_res = resolve_probe_topk(package, total_experts, topk_model_layers);
             match topk_res {
                 Ok(topk) => {
                     let armed = (|| -> Result<ShadowProbeDeviceState> {
@@ -1543,17 +1794,19 @@ pub(crate) fn init_boot_ep_shadow(
                             let mapped_mib = probe.mapped_bytes as f64 / (1u64 << 20) as f64;
                             s.shadow_probe = Some(probe);
                             if rank_idx == 0 {
+                                let label = if duty_cycle_enabled {
+                                    "online adaptive EPLB + duty-cycled"
+                                } else if rank_adaptive_registered {
+                                    "online adaptive EPLB + continuous telemetry"
+                                } else {
+                                    "read-only static routing telemetry"
+                                };
                                 serve_out!(
                                     "[    OK    ] Shadow probe.  --ep-shadow={} armed · \
                                      {num_layers} MoE layers · E={total_experts} \
                                      ({local_experts}/rank) · topk={topk} · {mapped_mib:.2} MiB/rank \
-                                     counter buffer (parallel side-branch observer · {})",
+                                     counter buffer (parallel side-branch observer · {label})",
                                     mode.as_str(),
-                                    if duty_cycle_enabled {
-                                        "online adaptive EPLB + duty-cycled"
-                                    } else {
-                                        "online adaptive EPLB + continuous telemetry"
-                                    },
                                 );
                             }
                         }
@@ -1561,21 +1814,24 @@ pub(crate) fn init_boot_ep_shadow(
                             if mode == EpShadowMode::Probe {
                                 return Err(crate::serve::config_refusal(err));
                             }
-                            if let Some(dm) = dm {
-                                let _ = dm.register_shadow_static_only_with_tables(
-                                    parallelism,
-                                    num_layers,
-                                    local_experts,
-                                    planes_per_layer,
-                                    bytes_per_expert_layer,
-                                    0,
-                                    format!("online observer setup skipped: {err}"),
-                                );
+                            if rank_adaptive_registered {
+                                if let Some(dm) = dm {
+                                    let _ = dm.register_shadow_static_only_with_tables(
+                                        parallelism,
+                                        num_layers,
+                                        local_experts,
+                                        planes_per_layer,
+                                        bytes_per_expert_layer,
+                                        vram_bytes_per_rank,
+                                        0,
+                                        format!("online observer setup skipped: {err}"),
+                                    );
+                                }
                             }
                             if rank_idx == 0 {
                                 serve_err!(
                                     "[  warn  ] Shadow EPLB. online observer setup failed \
-                                     (falling back to static export slots): {err}"
+                                     (continuing without routing probe): {err}"
                                 );
                             }
                         }
@@ -1585,16 +1841,19 @@ pub(crate) fn init_boot_ep_shadow(
                     if mode == EpShadowMode::Probe {
                         return Err(crate::serve::config_refusal(err));
                     }
-                    if let Some(dm) = dm {
-                        let _ = dm.register_shadow_static_only_with_tables(
-                            parallelism,
-                            num_layers,
-                            local_experts,
-                            planes_per_layer,
-                            bytes_per_expert_layer,
-                            0,
-                            format!("online observer topk unavailable: {err}"),
-                        );
+                    if rank_adaptive_registered {
+                        if let Some(dm) = dm {
+                            let _ = dm.register_shadow_static_only_with_tables(
+                                parallelism,
+                                num_layers,
+                                local_experts,
+                                planes_per_layer,
+                                bytes_per_expert_layer,
+                                vram_bytes_per_rank,
+                                0,
+                                format!("online observer topk unavailable: {err}"),
+                            );
+                        }
                     }
                 }
             }
@@ -2432,6 +2691,32 @@ mod tests {
     }
 
     #[test]
+    fn resolve_probe_topk_recognizes_elastic_k4_40_layer_schedule_without_config_json() {
+        // Elastic `k4` has 34 active non-zero shadow layers + 6 zero-budget
+        // layers declared in `ep_shadow.layer_experts: Some([u8; 40])`.
+        let mut k4_budgets = [4u8; 40];
+        for z in [30usize, 31, 33, 35, 38, 39] {
+            k4_budgets[z] = 0;
+        }
+        let active_layers = k4_budgets.iter().filter(|&&v| v > 0).count();
+        assert_eq!(active_layers, 34);
+
+        let missing_pkg = std::path::Path::new("/nonexistent/shadow-k4/model.safetensors");
+        let model_layers = probe_topk_model_layers(active_layers, Some(&k4_budgets));
+        assert_eq!(model_layers, 40);
+        assert_eq!(
+            resolve_probe_topk(missing_pkg, 384, model_layers).expect("k4 DSV4.1 topk=6"),
+            6
+        );
+
+        // Without an elastic 40-layer schedule (or config.json), an unknown
+        // 34-layer geometry still fails closed.
+        let uniform_layers = probe_topk_model_layers(active_layers, None);
+        assert_eq!(uniform_layers, 34);
+        assert!(resolve_probe_topk(missing_pkg, 384, uniform_layers).is_err());
+    }
+
+    #[test]
     fn drain_apply_snapshot_computes_exact_monotonic_deltas() {
         let tables = vec![ShadowTableLocation {
             model_layer: 0,
@@ -2658,6 +2943,50 @@ mod tests {
             ShadowRankDiscovery::StaticOnly(r) => panic!("expected AdaptiveReady, got {r}"),
         }
 
+        // Same per-expert strides, but only layers 0 and 39 have maps.
+        // Layer 0 carries one slot, layer 39 carries two. The dense bank index
+        // of the latter must not be used to look up model layer 1's zero K.
+        let mut budgets = [0; 40];
+        budgets[0] = 1;
+        budgets[39] = 2;
+        let elastic = EpShadowContract::new(2, EpShadowSelection::Profile, Some([1; 32]))
+            .unwrap()
+            .with_layer_experts(budgets)
+            .unwrap();
+        let mut sparse = complete;
+        for view in &mut sparse {
+            if view.name.contains("layers[1]") {
+                view.name = view.name.replace("layers[1]", "layers[39]");
+            } else if view.bytes.is_multiple_of(total_slots as u64) {
+                view.bytes = view.bytes / total_slots as u64 * 97;
+            }
+        }
+        let ShadowRankDiscovery::AdaptiveReady(reg) =
+            discover_shadow_rank_bindings(&plan, Some(&sparse), 0, 4, 0x10, 0x20, elastic).unwrap()
+        else {
+            panic!("nonuniform fixed-stride planes must be swappable")
+        };
+        assert_eq!(reg.model_layer_ids, vec![0, 39]);
+        assert_eq!(reg.bindings[0].planes[0].num_slots, 97);
+        assert_eq!(reg.bindings[1].planes[0].num_slots, 98);
+        assert_eq!(reg.bytes_per_expert_layer, 18_800_648);
+        assert_eq!(
+            compute_shadow_vram_bytes_per_rank(2, 4, 96, 3, reg.bytes_per_expert_layer),
+            3 * 18_800_648 + 2 * 384 * 4
+        );
+        assert!(validate_shadow_layers(&elastic, [0, 1].into_iter(), 384).is_err());
+        assert!(validate_shadow_layers(&elastic, [39].into_iter(), 384).is_err());
+        assert!(validate_shadow_layers(&elastic, [0, 39].into_iter(), 96).is_err());
+        let cold = elastic.with_layer_experts([0; 40]).unwrap();
+        assert!(validate_shadow_layers(&cold, std::iter::empty(), 0).is_ok());
+        assert!(validate_shadow_layers(&cold, [0].into_iter(), 384).is_err());
+        sparse[1].name = "weights.layers[0].experts.experts._impl.csf_payload".into();
+        let tables = discover_shadow_tables_named(&plan, Some(&sparse)).unwrap();
+        assert_eq!(
+            tables.iter().map(|t| t.model_layer).collect::<Vec<_>>(),
+            [0, 39]
+        );
+
         // 6. Compressed/CSF scale field names (`w13_scales`, `w13_seeds`, `mxfp4_csf_fixed`)
         // fail closed while `PackedWeights` (`w13 + w13_block_scales + w2 + w2_block_scales`) passes.
         assert!(validate_shadow_layer_planes(
@@ -2712,5 +3041,108 @@ mod tests {
             cat.push(mk_row(csf_fn));
             assert_eq!(detect_csf_scale_kernel_in_catalog(&cat), Some(csf_fn));
         }
+
+        // Canonical CSF scale storage fields pass the early variable-stride screen
+        // (and are strictly validated against signed capacities in shadow_eplb),
+        // while scratch `active` and non-canonical CSF names stay rejected.
+        assert!(!is_unsupported_variable_stride_plane(
+            "_impl.nvfp4_csf.first.scales.storage"
+        ));
+        assert!(!is_unsupported_variable_stride_plane(
+            "_impl.nvfp4_csf.second.scales.storage"
+        ));
+        assert!(is_unsupported_variable_stride_plane(
+            "_impl.nvfp4_csf.first.scales.active"
+        ));
+
+        // Non-CSF compressed kernel guard stays active on TrellisMX while allowing CSF.
+        let mut csf_cat = clean_catalog.clone();
+        csf_cat.push(mk_row(
+            "kernel_cutlass_kernel_b12x_libquantnvfp4_csf_Pair_object_at__0",
+        ));
+        assert_eq!(detect_non_csf_compressed_kernel_in_catalog(&csf_cat), None);
+        csf_cat.push(mk_row("b12x_trellismx_unpack_kernel"));
+        assert_eq!(
+            detect_non_csf_compressed_kernel_in_catalog(&csf_cat),
+            Some("b12x_trellismx_unpack_kernel")
+        );
+    }
+
+    #[test]
+    fn should_arm_shadow_observer_enables_static_and_static_only_read_only_probe() {
+        // Off never arms.
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Off,
+            true,
+            true,
+            false,
+            true
+        ));
+        // Probe always arms.
+        assert!(should_arm_shadow_observer(
+            EpShadowMode::Probe,
+            false,
+            false,
+            true,
+            false
+        ));
+        // Static arms read-only probe when tables + multi-rank dm exist and non-deterministic.
+        assert!(should_arm_shadow_observer(
+            EpShadowMode::Static,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Static,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Static,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Static,
+            false,
+            true,
+            false,
+            false
+        ));
+        // Auto arms on BOTH AdaptiveReady AND StaticOnly (has_tables) when non-deterministic + dm.
+        assert!(should_arm_shadow_observer(
+            EpShadowMode::Auto,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(should_arm_shadow_observer(
+            EpShadowMode::Auto,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Auto,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_arm_shadow_observer(
+            EpShadowMode::Auto,
+            true,
+            true,
+            true,
+            true
+        ));
     }
 }

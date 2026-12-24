@@ -17,7 +17,7 @@ mod narrow_fault;
 #[path = "narrow_sa.rs"]
 mod narrow_sa;
 #[path = "narrow_split_helpers.rs"]
-mod narrow_split_helpers;
+pub(super) mod narrow_split_helpers;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -617,13 +617,11 @@ impl Serving {
         lane_id: u64,
         lane: &mut Live,
     ) -> Result<Option<Arc<crate::serve::MaskLane>>> {
-        let (Some(mask), Some(sidecar)) = (
-            lane.native.as_mut().and_then(|n| n.mask.as_deref_mut()),
-            lane.mtp.as_ref(),
-        ) else {
+        let lane_slot = lane.slot;
+        let (Some(mask), Some(sidecar)) = lane.packed_mask_and_mtp() else {
             return Ok(None);
         };
-        let key = (lane.slot, sidecar.lane.generation, sidecar.lane.text.len());
+        let key = (lane_slot, sidecar.lane.generation, sidecar.lane.text.len());
         if let Some((slot, gen, len, cached)) = epoch.narrow_mask_cache.get(&lane_id) {
             if (*slot, *gen, *len) == key {
                 return Ok(cached.clone());
@@ -633,7 +631,7 @@ impl Serving {
             .packed_masks
             .as_ref()
             .context("narrow DSML lane has no packed mask plane")?
-            .narrow_snapshot(lane.slot, sidecar.lane.generation, &sidecar.lane.text, mask)?;
+            .narrow_snapshot(lane_slot, sidecar.lane.generation, &sidecar.lane.text, mask)?;
         epoch
             .narrow_mask_cache
             .insert(lane_id, (key.0, key.1, key.2, snapshot.clone()));
@@ -1144,7 +1142,7 @@ impl Serving {
         prop_ticket: Option<crate::engram_delivery::EngramTicketGuard>,
         report_frame: usize,
         owned_completion_rows: Option<crate::session::CompletionRows>,
-        want_survival: bool,
+        survival_rows: Option<usize>,
         handoff: Option<(&mut Vec<u64>, &mut [Live])>,
         cohort_len: usize,
         trace_step: i64,
@@ -1181,13 +1179,12 @@ impl Serving {
         let gate_ns = self.timeline_gate_ns.get();
         let events_ok = self.timeline_events_ok.get();
 
-        let verify_ahead_ok = match owned_completion_rows {
-            Some(rows) => self
-                .enqueue_split_verify_reads(report_frame, rows, want_survival)
-                .is_ok(),
-            None if want_survival => self.enqueue_split_survival_reads(report_frame).is_ok(),
-            None => false,
-        };
+        let verify_ahead_ok = narrow_split_helpers::enqueue_narrow_split_verify_reads(
+            self,
+            report_frame,
+            owned_completion_rows,
+            survival_rows,
+        );
         let host_return_shadow = self
             .enqueue_host_return_shadow(u64::try_from(trace_step.saturating_add(1)).unwrap_or(0));
         let handoff_res = match handoff {
@@ -1197,7 +1194,7 @@ impl Serving {
             None => Ok(()),
         };
 
-        let sync_res = if owned_completion_rows.is_some() || want_survival {
+        let sync_res = if owned_completion_rows.is_some() || survival_rows.is_some() {
             let single_stream =
                 verify_ahead_ok && self.readback_stream != self.stream && self.s.capture.is_none();
             let t_sync = host_trace::armed().then(Instant::now);
@@ -1455,6 +1452,9 @@ impl Serving {
             seq,
             phase1_width_cap,
         )?;
+        let feedback_confidence_rows = cohort.len().max(1);
+        let feedback_survival_rows =
+            narrow_split_helpers::narrow_feedback_survival_rows(&stage_meta);
 
         let mut staged_upload = match self.enqueue_wave_frame(&frame, packed_slot, packed_epoch) {
             Ok(zeros) => Some(StagedWaveUpload::armed(frame, zeros)),
@@ -1526,7 +1526,7 @@ impl Serving {
                 let any_verify_engram =
                     self.engram_full() && verifiers.iter().any(|v| self.engram_consumes(&v.name));
                 let conf_ahead = if is_leader {
-                    self.enqueue_split_confidence_reads(report.frame)
+                    self.enqueue_split_confidence_reads_rows(report.frame, feedback_confidence_rows)
                 } else {
                     Ok(())
                 };
@@ -1670,10 +1670,11 @@ impl Serving {
                         })
                 });
                 let have_confidence = if is_leader {
-                    match self.wave_ahead.read_confidence_into_buf(
+                    match self.wave_ahead.read_confidence_into_buf_rows(
                         &self.s,
                         report.frame,
                         proposal_named.graph.drafts,
+                        feedback_confidence_rows,
                     ) {
                         Ok(present) => present,
                         Err(error) => {
@@ -1826,7 +1827,7 @@ impl Serving {
                     prop_ticket,
                     report.frame,
                     owned_completion_rows,
-                    want_survival,
+                    want_survival.then_some(feedback_survival_rows),
                     None,
                     cohort.len(),
                     trace_step,
@@ -2309,7 +2310,7 @@ impl Serving {
                         prop_ticket,
                         report.frame,
                         owned_completion_rows,
-                        false,
+                        None,
                         None,
                         cohort.len(),
                         trace_step,
@@ -2339,7 +2340,7 @@ impl Serving {
                     None,
                     report.frame,
                     owned_completion_rows,
-                    false,
+                    None,
                     Some((&mut epoch.deferred_retired_lanes, lives)),
                     cohort.len(),
                     trace_step,
@@ -2634,7 +2635,7 @@ impl Serving {
                 && chosen_verify_named.graph.width > 1
                 && self
                     .wave_ahead
-                    .read_survival_into_buf(&self.s, report.frame)
+                    .read_survival_into_buf_rows(&self.s, report.frame, feedback_survival_rows)
                     .unwrap_or(false);
             let survival_buf = have_survival.then(|| self.wave_ahead.take_survival_matrix());
             self.observe_narrow_split_commit(
@@ -4532,7 +4533,7 @@ mod narrow_split_tests {
             let stored = tokens.len().div_ceil(page_tokens);
             CachedPrefix {
                 key: PackageIdentity::new(PrefixIdentity {
-                    tokens,
+                    tokens: tokens.into(),
                     render: RenderIdentity {
                         style: 0,
                         thinking: false,

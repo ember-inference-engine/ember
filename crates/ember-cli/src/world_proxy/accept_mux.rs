@@ -172,6 +172,13 @@ pub(super) struct AcceptHttpJob {
     pub(super) heads: Option<Arc<HeadArrivals>>,
     pub(super) guard: Option<ConnectionGuard>,
     pub(super) connections: Arc<AcceptedConnections>,
+    /// True when this socket already served at least one response on a
+    /// persistent HTTP/1.1 Keep-Alive connection: clean idle EOF, timeout, or
+    /// shutdown before any byte of the next request closes silently (RFC 9112
+    /// §9.8).
+    pub(super) reused: bool,
+    /// Any pipelined bytes already read past the previous request's body.
+    pub(super) initial_bytes: Vec<u8>,
     #[cfg(test)]
     pub(super) initial_cohort: Option<Arc<super::cohort_gate::CohortGate>>,
 }
@@ -227,29 +234,29 @@ impl Default for AcceptReader {
 
 impl AcceptReader {
     /// Submit an accepted socket to the non-blocking epoll HTTP reader.
-    /// Returns `Err(job)` only if the `world-accept-io` thread cannot be
-    /// spawned (e.g. `EAGAIN`) or the reader is already stopping.
-    pub(super) fn submit(&self, job: AcceptHttpJob) -> Result<(), AcceptHttpJob> {
+    /// Returns `Err(Box::new(job))` only if the `world-accept-io` thread
+    /// cannot be spawned (e.g. `EAGAIN`) or the reader is already stopping.
+    pub(super) fn submit(&self, job: AcceptHttpJob) -> Result<(), Box<AcceptHttpJob>> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.stopped {
-            return Err(job);
+            return Err(Box::new(job));
         }
         if st.runtime.is_none() {
             let wake_fd = match create_eventfd() {
                 Ok(fd) => Arc::new(fd),
                 Err(err) => {
                     serve_err!("[  warn  ] World front accept: create eventfd failed: {err}");
-                    return Err(job);
+                    return Err(Box::new(job));
                 }
             };
             let epfd = match create_epoll() {
                 Ok(fd) => fd,
                 Err(err) => {
                     serve_err!("[  warn  ] World front accept: create epoll failed: {err}");
-                    return Err(job);
+                    return Err(Box::new(job));
                 }
             };
             let queue = Arc::new(Mutex::new(ReaderQueue {
@@ -277,7 +284,7 @@ impl AcceptReader {
                     serve_err!(
                         "[  warn  ] World front accept: failed to spawn world-accept-io: {err}"
                     );
-                    return Err(job);
+                    return Err(Box::new(job));
                 }
             }
         }
@@ -288,7 +295,7 @@ impl AcceptReader {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if q.stopping {
-                return Err(job);
+                return Err(Box::new(job));
             }
             self.counters.active.fetch_add(1, Ordering::SeqCst);
             q.incoming.push_back(job);
@@ -421,6 +428,8 @@ enum ReadPhase {
         have: usize,
         length: usize,
         head_at: Instant,
+        keep_alive: bool,
+        extra: Vec<u8>,
         announced: Option<HeadArcGuard>,
         lane_protocol: crate::protocols::WireProtocol,
         last_progress: Instant,
@@ -441,11 +450,16 @@ impl PendingClient {
             }
         }
     }
+
+    fn is_idle_reused(&self) -> bool {
+        self.job.reused && matches!(&self.phase, ReadPhase::Head { buf, .. } if buf.is_empty())
+    }
 }
 
 enum StepOutcome {
     Pending,
     Failed,
+    IdleClosed,
     Ready,
 }
 
@@ -494,25 +508,22 @@ fn answer_body_failure(
     write_json_error(stream, code, kind, &error.to_string());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_body_and_dispatch(
     job: AcceptHttpJob,
     mut request: Request,
     mut body: Vec<u8>,
     length: usize,
     head_at: Instant,
+    keep_alive: bool,
+    extra: Vec<u8>,
     announced: Option<HeadArcGuard>,
 ) {
     body.truncate(length);
     let header_salt = super::dp_ep::request_header_cache_salt(&request);
     let (summary, body_cache_salt) =
         super::json_scan::scan_request_json_with_header_and_body_salt(&body, header_salt);
-    request.stream = summary.stream;
-    request.body_affinity_hash = Some(summary.affinity_hash);
-    request.body_content_prefixes = Some(CachedBodyPrefixes {
-        content_prefixes: summary.content_prefixes,
-        has_prompt_cache_key: summary.has_prompt_cache_key,
-        body_cache_salt,
-    });
+    super::wire::apply_request_json_scan(&mut request, summary, body_cache_salt);
     request.body = body;
     let _ = job.stream.set_nonblocking(false);
     let _ = job.stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
@@ -522,11 +533,14 @@ fn finalize_body_and_dispatch(
         job.stream,
         request,
         head_at,
+        keep_alive,
+        extra,
         announced,
         job.guard,
         job.ports,
         job.world,
         job.sink,
+        job.heads,
         &connections,
         #[cfg(test)]
         job.initial_cohort,
@@ -552,81 +566,124 @@ fn advance_client(
         }
         let transition = match &mut client.phase {
             ReadPhase::Head { buf, last_progress } => {
-                let cap = head_scratch
-                    .len()
-                    .min(MAX_ACCEPT_READ_PER_TICK - read_this_tick);
-                match client.job.stream.read(&mut head_scratch[..cap]) {
-                    Ok(0) => {
-                        let err =
-                            anyhow::anyhow!("connection closed before the header block ended");
-                        answer_head_failure(&mut client.job.stream, &client.job.world, &err);
-                        return StepOutcome::Failed;
-                    }
-                    Ok(n) => {
-                        read_this_tick += n;
-                        *last_progress = now;
-                        if buf.is_empty() {
-                            if let Some(rel) = find_header_end(&head_scratch[..n]) {
-                                match parse_client_head(&head_scratch[..n], rel) {
-                                    Ok(head) => Some(head),
-                                    Err(err) => {
-                                        answer_head_failure(
-                                            &mut client.job.stream,
-                                            &client.job.world,
-                                            &err,
-                                        );
-                                        return StepOutcome::Failed;
-                                    }
-                                }
-                            } else if n >= MAX_HEADER {
-                                let err = anyhow::anyhow!("header block exceeds {MAX_HEADER} B");
+                let pre_parsed = if !buf.is_empty() {
+                    if let Some(rel) = find_header_end(buf) {
+                        match parse_client_head(buf, rel) {
+                            Ok(head) => Some(head),
+                            Err(err) => {
                                 answer_head_failure(
                                     &mut client.job.stream,
                                     &client.job.world,
                                     &err,
                                 );
                                 return StepOutcome::Failed;
-                            } else {
-                                *buf = take_head_buf(head_buf_pool, n);
-                                buf.extend_from_slice(&head_scratch[..n]);
-                                None
-                            }
-                        } else {
-                            let scan_from = buf.len().saturating_sub(3);
-                            buf.extend_from_slice(&head_scratch[..n]);
-                            if let Some(rel) = find_header_end(&buf[scan_from..]) {
-                                match parse_client_head(buf, scan_from + rel) {
-                                    Ok(head) => Some(head),
-                                    Err(err) => {
-                                        answer_head_failure(
-                                            &mut client.job.stream,
-                                            &client.job.world,
-                                            &err,
-                                        );
-                                        return StepOutcome::Failed;
-                                    }
-                                }
-                            } else if buf.len() >= MAX_HEADER {
-                                let err = anyhow::anyhow!("header block exceeds {MAX_HEADER} B");
-                                answer_head_failure(
-                                    &mut client.job.stream,
-                                    &client.job.world,
-                                    &err,
-                                );
-                                return StepOutcome::Failed;
-                            } else {
-                                None
                             }
                         }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return StepOutcome::Pending;
-                    }
-                    Err(e) => {
-                        let err = anyhow::Error::new(e);
+                    } else if buf.len() >= MAX_HEADER {
+                        let err = anyhow::anyhow!("header block exceeds {MAX_HEADER} B");
                         answer_head_failure(&mut client.job.stream, &client.job.world, &err);
                         return StepOutcome::Failed;
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(head) = pre_parsed {
+                    Some(head)
+                } else {
+                    let cap = head_scratch
+                        .len()
+                        .min(MAX_ACCEPT_READ_PER_TICK - read_this_tick);
+                    match client.job.stream.read(&mut head_scratch[..cap]) {
+                        Ok(0) => {
+                            if client.job.reused && buf.is_empty() {
+                                return StepOutcome::IdleClosed;
+                            }
+                            let err =
+                                anyhow::anyhow!("connection closed before the header block ended");
+                            answer_head_failure(&mut client.job.stream, &client.job.world, &err);
+                            return StepOutcome::Failed;
+                        }
+                        Ok(n) => {
+                            read_this_tick += n;
+                            *last_progress = now;
+                            if buf.is_empty() {
+                                if let Some(rel) = find_header_end(&head_scratch[..n]) {
+                                    match parse_client_head(&head_scratch[..n], rel) {
+                                        Ok(head) => Some(head),
+                                        Err(err) => {
+                                            answer_head_failure(
+                                                &mut client.job.stream,
+                                                &client.job.world,
+                                                &err,
+                                            );
+                                            return StepOutcome::Failed;
+                                        }
+                                    }
+                                } else if n >= MAX_HEADER {
+                                    let err =
+                                        anyhow::anyhow!("header block exceeds {MAX_HEADER} B");
+                                    answer_head_failure(
+                                        &mut client.job.stream,
+                                        &client.job.world,
+                                        &err,
+                                    );
+                                    return StepOutcome::Failed;
+                                } else {
+                                    *buf = take_head_buf(head_buf_pool, n);
+                                    buf.extend_from_slice(&head_scratch[..n]);
+                                    None
+                                }
+                            } else {
+                                let scan_from = buf.len().saturating_sub(3);
+                                buf.extend_from_slice(&head_scratch[..n]);
+                                if let Some(rel) = find_header_end(&buf[scan_from..]) {
+                                    match parse_client_head(buf, scan_from + rel) {
+                                        Ok(head) => Some(head),
+                                        Err(err) => {
+                                            answer_head_failure(
+                                                &mut client.job.stream,
+                                                &client.job.world,
+                                                &err,
+                                            );
+                                            return StepOutcome::Failed;
+                                        }
+                                    }
+                                } else if buf.len() >= MAX_HEADER {
+                                    let err =
+                                        anyhow::anyhow!("header block exceeds {MAX_HEADER} B");
+                                    answer_head_failure(
+                                        &mut client.job.stream,
+                                        &client.job.world,
+                                        &err,
+                                    );
+                                    return StepOutcome::Failed;
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return StepOutcome::Pending;
+                        }
+                        Err(e) => {
+                            if client.job.reused
+                                && buf.is_empty()
+                                && matches!(
+                                    e.kind(),
+                                    io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::BrokenPipe
+                                        | io::ErrorKind::UnexpectedEof
+                                )
+                            {
+                                return StepOutcome::IdleClosed;
+                            }
+                            let err = anyhow::Error::new(e);
+                            answer_head_failure(&mut client.job.stream, &client.job.world, &err);
+                            return StepOutcome::Failed;
+                        }
                     }
                 }
             }
@@ -708,6 +765,8 @@ fn advance_client(
                 have,
                 length: head.length,
                 head_at: head.head_at,
+                keep_alive: head.keep_alive,
+                extra: head.extra,
                 announced,
                 lane_protocol,
                 last_progress: now,
@@ -732,6 +791,11 @@ fn finish_completed_client(
         client.registered = false;
     }
     match outcome {
+        StepOutcome::IdleClosed => {
+            super::keep_alive::note_keep_alive_connection_closed();
+            recycle_client_head_buf(&mut client, head_buf_pool);
+            counters.active.fetch_sub(1, Ordering::SeqCst);
+        }
         StepOutcome::Failed => {
             recycle_client_head_buf(&mut client, head_buf_pool);
             counters.active.fetch_sub(1, Ordering::SeqCst);
@@ -742,11 +806,15 @@ fn finish_completed_client(
                 body,
                 length,
                 head_at,
+                keep_alive,
+                extra,
                 announced,
                 ..
             } = client.phase
             {
-                finalize_body_and_dispatch(client.job, request, body, length, head_at, announced);
+                finalize_body_and_dispatch(
+                    client.job, request, body, length, head_at, keep_alive, extra, announced,
+                );
             }
             counters.active.fetch_sub(1, Ordering::SeqCst);
         }
@@ -816,6 +884,14 @@ fn fail_client_on_stop_or_timeout(
         epoll_del(epfd, client.job.stream.as_raw_fd());
         client.registered = false;
     }
+    if client.is_idle_reused() {
+        // RFC 9112 §9.8: close idle persistent connections silently on timeout
+        // or server stop without writing an unsolicited 400 or 503 frame.
+        super::keep_alive::note_keep_alive_connection_closed();
+        recycle_client_head_buf(&mut client, head_buf_pool);
+        counters.active.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
     match client.phase {
         ReadPhase::Head { buf, .. } => {
             recycle_head_buf(head_buf_pool, buf);
@@ -876,13 +952,14 @@ fn run_accept_reader(
             }
             if !pending_jobs.is_empty() {
                 let now = Instant::now();
-                while let Some(job) = pending_jobs.pop_front() {
+                while let Some(mut job) = pending_jobs.pop_front() {
                     let _ = job.stream.set_nodelay(true);
                     let _ = job.stream.set_nonblocking(true);
+                    let initial_buf = std::mem::take(&mut job.initial_bytes);
                     let client = PendingClient {
                         job,
                         phase: ReadPhase::Head {
-                            buf: Vec::new(),
+                            buf: initial_buf,
                             last_progress: now,
                         },
                         registered: false,
@@ -1081,6 +1158,8 @@ mod tests {
                             heads: None,
                             guard: None,
                             connections: Arc::clone(&connections),
+                            reused: false,
+                            initial_bytes: Vec::new(),
                             initial_cohort: None,
                         })
                         .is_ok());

@@ -144,6 +144,7 @@ pub(super) struct CopyOrder {
     pair_kernel: Cell<Option<Function>>,
     sm_cache: RefCell<crate::launch_gate::MailboxSmCache>,
     alias_cache: RefCell<MailboxAliasCache>,
+    wait_predictor: RefCell<crate::stall::PeerGraphWaitPredictor>,
 }
 
 impl CopyOrder {
@@ -164,6 +165,7 @@ impl CopyOrder {
         if self.last_exec.get().0 == exec {
             self.last_exec.set((0, false));
         }
+        self.wait_predictor.borrow_mut().remove_exec(exec);
     }
 
     /// O(1) peer-copy exec membership check avoiding `RefCell` borrows and
@@ -267,8 +269,36 @@ impl Cuda {
     }
 
     pub(super) fn wait_copy_stream(&self, stream: u64, gate: &LaunchGate) -> anyhow::Result<()> {
+        self.wait_copy_stream_with_prediction(stream, gate, None)
+    }
+
+    pub(super) fn wait_copy_stream_for_exec(
+        &self,
+        exec: u64,
+        stream: u64,
+        gate: &LaunchGate,
+    ) -> anyhow::Result<()> {
+        let predicted_us = self.copy_order.wait_predictor.borrow().predict_us(exec);
+        let began = std::time::Instant::now();
+        let result = self.wait_copy_stream_with_prediction(stream, gate, predicted_us);
+        if result.is_ok() {
+            let elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.copy_order
+                .wait_predictor
+                .borrow_mut()
+                .record_us(exec, elapsed_us);
+        }
+        result
+    }
+
+    fn wait_copy_stream_with_prediction(
+        &self,
+        stream: u64,
+        gate: &LaunchGate,
+        predicted_us: Option<u64>,
+    ) -> anyhow::Result<()> {
         let bound = gate.copy_timeout;
-        let result = poll_within(
+        let result = crate::stall::poll_within_predicted(
             || {
                 // SAFETY: stream is a live handle in this rank's context, or
                 // zero for the legacy stream of a pageable HtoD submission.
@@ -281,6 +311,7 @@ impl Cuda {
             },
             bound,
             || gate.is_aborted(),
+            predicted_us,
         )
         .and_then(|end| match StreamStall::from_end(end, bound) {
             Some(stall) => Err(stall.into()),
@@ -958,7 +989,7 @@ impl Cuda {
                 submit,
                 || {
                     peer_drained = true;
-                    self.wait_copy_stream(stream, gate)
+                    self.wait_copy_stream_for_exec(exec, stream, gate)
                 },
             )?;
             self.copy_order.last_launch_peer_drained.set(peer_drained);

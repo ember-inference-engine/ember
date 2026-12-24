@@ -1170,6 +1170,20 @@ impl ParkedCheckpointStore {
             .contains_key(&(owner_rank, snapshot_row))
     }
 
+    /// Snapshot of `snapshot_row`s owned by `owner_rank` that currently hold
+    /// at least one active cross-rank BAR1 P2P reader pin (live or
+    /// retired-pending-unpin). Wave-boundary VMM slot-graph builds call this
+    /// once instead of taking the world live-state lock per cached entry; the
+    /// returned order is unspecified, so callers iterate the pinned rows
+    /// directly instead of scanning/sorting them under the world lock.
+    #[must_use]
+    pub(crate) fn pinned_snapshot_rows_for_rank(&self, owner_rank: usize) -> Vec<usize> {
+        self.pinned_slot_refcount
+            .keys()
+            .filter_map(|&(rank, row)| (rank == owner_rank).then_some(row))
+            .collect()
+    }
+
     /// Atomically verify zero active peer P2P reader pins on
     /// `(owner_rank, snapshot_row)` and retire every live parked checkpoint
     /// referencing that slot before `owner_rank` releases its KV pages and
@@ -1548,8 +1562,11 @@ impl ParkedCheckpointStore {
             snapshot_row,
             snapshot_row.map(PeerStateRowSource::StatePoolRow),
         )
+        .0
     }
 
+    /// Return the published ID and the exact same-history ID it superseded.
+    /// Capacity eviction and refused registration are not replacements.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_with_source(
         &mut self,
@@ -1560,7 +1577,7 @@ impl ParkedCheckpointStore {
         page_ids: Vec<u32>,
         snapshot_row: Option<usize>,
         snapshot_source: Option<PeerStateRowSource>,
-    ) -> u64 {
+    ) -> (u64, Option<u64>) {
         let snapshot_source = snapshot_row.and(snapshot_source);
         let has_snapshot_row = snapshot_row.is_some() && snapshot_source.is_some();
         let stored_snapshot_row = has_snapshot_row.then_some(snapshot_row).flatten();
@@ -1580,7 +1597,7 @@ impl ParkedCheckpointStore {
                 dedup_key,
             };
             if self.quarantined_refused.contains(&quarantine_key) {
-                return 0;
+                return (0, None);
             }
             if let Some(row) = stored_snapshot_row {
                 if self
@@ -1599,41 +1616,20 @@ impl ParkedCheckpointStore {
         self.next_checkpoint_id = self.next_checkpoint_id.saturating_add(1);
         let id = self.next_checkpoint_id;
 
-        // Deduplicate identical `(owner_rank, parked_tokens, block_digests, tail_tokens)`
-        // entries in O(bucket) without clobbering shorter aligned ancestors.
-        if let Some(bucket) = self.dedup_buckets.get(&dedup_key) {
-            let mut dups = [0usize; 4];
-            let mut dups_len = 0usize;
-            let mut dups_heap: Vec<usize> = Vec::new();
-            for &slot_idx in bucket {
-                if let Some(existing) = self.slots[slot_idx].as_ref() {
-                    let cp = &existing.record.checkpoint;
-                    if cp.owner_rank == owner_rank
-                        && cp.parked_tokens == parked_tokens
-                        && cp.block_digests == block_digests
-                        && cp.tail_tokens == tail_tokens
-                    {
-                        if dups_heap.is_empty() && dups_len < dups.len() {
-                            dups[dups_len] = slot_idx;
-                            dups_len += 1;
-                        } else {
-                            if dups_heap.is_empty() {
-                                dups_heap.extend_from_slice(&dups[..dups_len]);
-                            }
-                            dups_heap.push(slot_idx);
-                        }
-                    }
-                }
-            }
-            if dups_heap.is_empty() {
-                for &slot_idx in &dups[..dups_len] {
-                    self.remove_slot(slot_idx);
-                }
-            } else {
-                for slot_idx in dups_heap {
-                    self.remove_slot(slot_idx);
-                }
-            }
+        // A bucket can contain hash collisions, but only one exact history:
+        // each insertion removes that history's previous live representative.
+        let replaced = self.dedup_buckets.get(&dedup_key).and_then(|bucket| {
+            bucket.iter().find_map(|&slot_idx| {
+                let cp = &self.slots[slot_idx].as_ref()?.record.checkpoint;
+                (cp.owner_rank == owner_rank
+                    && cp.parked_tokens == parked_tokens
+                    && cp.block_digests == block_digests
+                    && cp.tail_tokens == tail_tokens)
+                    .then_some((slot_idx, cp.checkpoint_id))
+            })
+        });
+        if let Some((slot_idx, _)) = replaced {
+            self.remove_slot(slot_idx);
         }
 
         if self.live_count >= self.max_capacity {
@@ -1734,7 +1730,7 @@ impl ParkedCheckpointStore {
         self.live_count = self.live_count.saturating_add(1);
         self.fifo.push_back((slot_idx, id));
         self.maybe_compact_fifo();
-        id
+        (id, replaced.map(|(_, old)| old))
     }
 
     pub(crate) fn retain_rank_ids(&mut self, owner_rank: usize, live_ids: &HashSet<u64>) {
@@ -4195,6 +4191,48 @@ mod tests {
         );
         assert_eq!(store.len(), 0);
         let _ = id_other;
+        store.assert_trie_invariants();
+    }
+
+    #[test]
+    fn pinned_snapshot_rows_snapshot_filters_rank_sorts_and_survives_retire() {
+        let mut store = ParkedCheckpointStore::new(16);
+        let mk_digest = |v: u8| [v; 16];
+        let id_hi = store.register(0, 128, vec![mk_digest(1)], Vec::new(), vec![10], Some(9));
+        let id_lo = store.register(0, 128, vec![mk_digest(2)], Vec::new(), vec![11], Some(3));
+        // A second checkpoint on the same rank/snapshot row: the snapshot must
+        // keep the row visible until BOTH pin holders unpin.
+        let id_lo_dup = store.register(0, 128, vec![mk_digest(4)], Vec::new(), vec![13], Some(3));
+        let id_other = store.register(1, 128, vec![mk_digest(3)], Vec::new(), vec![12], Some(4));
+        assert!(store.pinned_snapshot_rows_for_rank(0).is_empty());
+        assert!(store.pin_checkpoint(id_hi).is_some());
+        assert!(store.pin_checkpoint(id_lo).is_some());
+        assert!(store.pin_checkpoint(id_lo_dup).is_some());
+        assert!(store.pin_checkpoint(id_other).is_some());
+        fn sorted_rows(store: &ParkedCheckpointStore, rank: usize) -> Vec<usize> {
+            let mut rows = store.pinned_snapshot_rows_for_rank(rank);
+            rows.sort_unstable();
+            rows
+        }
+        assert_eq!(sorted_rows(&store, 0), vec![3, 9]);
+        assert_eq!(sorted_rows(&store, 1), vec![4]);
+        assert!(store.pinned_snapshot_rows_for_rank(2).is_empty());
+
+        // Retiring live rank-0 checkpoints moves them to `pinned_retired`;
+        // the rank's pinned snapshot rows must stay visible to the wave-boundary
+        // graph and eviction gates until every reader unpins.
+        store.retain_rank_ids(0, &HashSet::new());
+        assert_eq!(sorted_rows(&store, 0), vec![3, 9]);
+        assert!(store.unpin_checkpoint(id_hi));
+        assert_eq!(sorted_rows(&store, 0), vec![3]);
+        // Releasing one of two pins on shared row 3 keeps it pinned.
+        assert!(store.unpin_checkpoint(id_lo));
+        assert_eq!(sorted_rows(&store, 0), vec![3]);
+        assert!(store.unpin_checkpoint(id_lo_dup));
+        assert!(store.pinned_snapshot_rows_for_rank(0).is_empty());
+        assert_eq!(sorted_rows(&store, 1), vec![4]);
+        assert!(store.unpin_checkpoint(id_other));
+        assert!(store.pinned_snapshot_rows_for_rank(1).is_empty());
         store.assert_trie_invariants();
     }
 

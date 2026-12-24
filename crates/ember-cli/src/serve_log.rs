@@ -732,25 +732,33 @@ pub(crate) fn request_done(record: &RequestRecord<'_>) {
 
 /// The session header a client used, if any.
 ///
-/// `X-Agent-Replay-Session` is the recorder's header; `X-Session-Id` is the
-/// generic spelling a harness may send. Both are only a grouping key for the
-/// digest - no prompt text and no credential.
+/// `X-Agent-Replay-Session` is the recorder's header, `X-Session-Id` is the
+/// generic spelling a harness may send, and `X-DeepSeek-Harness-Session-Id` is
+/// the native DeepSeek Harness (`dsh`) session header. Explicit replay/generic
+/// headers take precedence over `X-DeepSeek-Harness-Session-Id` so replay
+/// proxies can override a captured session id cleanly. All three are only a
+/// grouping/reclamation key - no prompt text and no credential.
 pub(crate) fn session_header(headers: &str) -> Option<&str> {
+    let mut dsh_session = None;
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
         if name.eq_ignore_ascii_case("x-agent-replay-session")
             || name.eq_ignore_ascii_case("x-session-id")
         {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value);
-            }
+            return Some(value);
+        }
+        if dsh_session.is_none() && name.eq_ignore_ascii_case("x-deepseek-harness-session-id") {
+            dsh_session = Some(value);
         }
     }
-    None
+    dsh_session
 }
 
 /// How many tool calls a finished reply carried.
@@ -1317,5 +1325,29 @@ mod tests {
         assert_eq!(super::api_name("/v1/responses"), "openai-responses");
         assert_eq!(super::api_name("/api/chat"), "ollama");
         assert_eq!(super::api_name("/api/generate"), "ollama");
+    }
+
+    #[test]
+    fn session_header_accepts_dsh_fallback_and_preserves_replay_precedence() {
+        assert_eq!(
+            super::session_header("x-deepseek-harness-session-id: dsh-42\r\n"),
+            Some("dsh-42")
+        );
+        assert_eq!(
+            super::session_header(
+                "x-deepseek-harness-session-id: dsh-42\r\nX-Session-Id: gen-1\r\n"
+            ),
+            Some("gen-1")
+        );
+        assert_eq!(
+            super::session_header(
+                "x-deepseek-harness-session-id: dsh-42\r\nX-Agent-Replay-Session: replay-7\r\n"
+            ),
+            Some("replay-7")
+        );
+        assert_eq!(
+            super::session_header("x-deepseek-harness-session-id:   \r\n"),
+            None
+        );
     }
 }

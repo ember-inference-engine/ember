@@ -61,6 +61,8 @@ pub(crate) use front::local_lane_witness_tables;
 pub(crate) use front::LocalWitnessGuard;
 // The Anthropic Files API store: upload, delete and document resolution.
 mod files;
+// Named Pinned Brain Anchors and HTTP/1.1 Transactional Continuations.
+pub(crate) mod continuations;
 // Non-blocking poll-front and dispatch-fallback `/tokenize` + `/detokenize`.
 pub(crate) mod tokenize;
 #[cfg(test)]
@@ -99,10 +101,14 @@ pub(crate) use self::lane_sink::{LaneFact, LaneReplyRoute, LaneSink};
 pub(crate) use self::wire::*;
 
 // The request front end: media normalisation and request-side validation.
+mod prefix_guard;
 mod request;
 // Zero-DOM raw-byte prefix and tool-menu cache for /v1/chat/completions.
 pub(crate) mod raw_body_cache;
+// Live host-cache byte gauges appended to /metrics by the front.
+mod host_cache_metrics;
 
+pub(crate) use self::prefix_guard::*;
 pub(crate) use self::request::*;
 
 // The prefix cache: prefix types, selection, lineage and the page-clear helpers.
@@ -114,9 +120,11 @@ mod dual_checkpoint;
 mod packed_prefill;
 mod plan;
 mod prefill;
+mod session_reclaim;
 
 pub(crate) use self::cache::*;
 pub(crate) use self::cache_admit::*;
+pub(crate) use self::session_reclaim::*;
 mod config;
 pub(crate) use self::config::*;
 mod waves;
@@ -1127,6 +1135,8 @@ pub(crate) struct Serving {
     /// Incremental O(1) endpoint-hash `BlockChain` index synchronized with
     /// `self.cached` by `(ring_id, epoch)`.
     resident_chain_index: ResidentChainIndex,
+    /// Per-rank explicit session-id ownership index for `DELETE /v1/sessions/{id}`.
+    session_owners: SessionOwnershipIndex,
     /// Pin-safe per-rank cache of immutable whole KV blocks harvested from
     /// follower `LiveMirror`s during Narrow dual-mode serving. Remains empty
     /// and zero-cost whenever `dp_ep_narrow_lanes == 0`.
@@ -1268,6 +1278,7 @@ pub(crate) struct Serving {
     /// The Anthropic Files API's bounded uploads (`POST /v1/files`), scoped to
     /// the credential that sent each file. Empty until a client uploads.
     files: std::sync::Arc<files::FileStore>,
+    continuations: std::sync::Arc<continuations::ContinuationStore>,
     /// Continue a cached prefix instead of prefilling every request. This
     /// selects the legacy single-entry path; the default boot uses the
     /// block-chain session cache, whose GPU record found cached answers
@@ -2080,6 +2091,11 @@ impl Drop for Serving {
         // owning is torn down; an explicit stop path already flushed, and this
         // covers a fixture or early return.
         self.flush_round_journal();
+        // RankWorld retains the collector after the last rank returns, and a
+        // drained SIGINT exits without running its destructor.
+        if let Some(capture) = &self.capture {
+            capture.flush();
+        }
         let stopping = self.stop_disposition
             || shutdown::requested()
             || (shutdown::installed() && shutdown::stop_or_world_aborted());

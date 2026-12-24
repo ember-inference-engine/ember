@@ -2511,6 +2511,49 @@ mod step_plan_opt_tests {
     }
 
     #[test]
+    fn device_pending_page_does_not_hide_host_token_inputs() {
+        let lanes = dense_wave_lanes(4);
+        let refs: Vec<&Live> = lanes.iter().collect();
+        for (source, allowed) in [(7, false), (8, false), (9, false), (10, true)] {
+            let mut serving = tests::replay_serving(false, &[], false);
+            serving.contracts.model = tests::lookahead_model();
+            serving.decode_wave = DecodeWave::Cover;
+            serving.test_lookahead_session = Some((2, true));
+            let graph = serving
+                .contracts
+                .model
+                .graphs
+                .iter_mut()
+                .find(|g| g.name == "decode4")
+                .unwrap();
+            graph.inputs.push(ember_core::ContractInput {
+                name: "submission_input".into(),
+                source,
+                indexing: 0,
+                value_offset: 0,
+                padding: 0,
+                tensor: None,
+            });
+            assert!(crate::contract_stage::consumes_pending_page(graph));
+            assert_eq!(serving.dense_lookahead_possible(&refs, "decode4"), allowed);
+            assert_eq!(
+                serving.dense_lookahead_possible_slice(&lanes, "decode4"),
+                allowed
+            );
+            assert_eq!(
+                serving.dense_lookahead_refusal(&refs, "decode4"),
+                (!allowed).then_some("the decode graph hosts the pending token as an input")
+            );
+            let report = serving.plan_report(&lanes, &[], 5, false, &Default::default());
+            assert_eq!(report.prefetch_allowed, allowed);
+            assert_eq!(
+                report.prefetch_graph.as_deref(),
+                allowed.then_some("decode4")
+            );
+        }
+    }
+
+    #[test]
     fn lookahead_possible_matches_refusal_across_modes_and_refusals() {
         let mut serving = tests::replay_serving(false, &[], false);
         serving.contracts.model = tests::lookahead_model();
@@ -2527,11 +2570,13 @@ mod step_plan_opt_tests {
 
         // Deterministic boot denies lookahead even though refusal is None.
         serving.deterministic = true;
+        assert!(!serving.dense_host_preview_allowed());
         assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
         serving.deterministic = false;
 
         // Join active refuses both.
         serving.admission_join_active = true;
+        assert!(!serving.dense_host_preview_allowed());
         assert_eq!(
             serving.dense_lookahead_refusal(&refs, "decode4"),
             Some("a continuous join is pending or prefilling")
@@ -2539,14 +2584,17 @@ mod step_plan_opt_tests {
         assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
         serving.admission_join_active = false;
 
-        // Single completion frame refuses both.
+        // Host planning is legal even when device lookahead would clobber
+        // the only completion row or cannot select the next frame.
         serving.test_lookahead_session = Some((1, true));
+        assert!(serving.dense_host_preview_allowed());
         assert_eq!(
             serving.dense_lookahead_refusal(&refs, "decode4"),
             Some("the completion table has one frame")
         );
         assert!(!serving.dense_lookahead_possible(&refs, "decode4"));
         serving.test_lookahead_session = Some((2, false));
+        assert!(serving.dense_host_preview_allowed());
         assert_eq!(
             serving.dense_lookahead_refusal(&refs, "decode4"),
             Some("no frame_index buffer")

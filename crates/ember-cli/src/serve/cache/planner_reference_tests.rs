@@ -502,6 +502,100 @@ fn page_id_set_and_owns_any_match_linear_oracle_across_edge_cases() {
     assert!(!legacy.owns_any(&[0, 1, 9, 13, 14]));
 }
 
+#[test]
+fn capacity_pressure_skips_pinned_leaf_or_refuses_without_taking_the_lease() {
+    use crate::prefix_cache::{CacheError, StateArm, StoreOutcome};
+    use crate::serve::continuations::{ContinuationStore, PinBasis};
+    for checkpoint in [false, true] {
+        for capacity in [1, 2] {
+            let boot = test_boot(0x29, 16);
+            let pool = ember_core::page_pool::PagePool::new(8);
+            let mut cached = std::collections::VecDeque::new();
+            for slot in 1..=2 {
+                let mut entry = cached_for(&boot, &[slot as u32; 16], slot, 0, 1);
+                let lease = pool.lease(1).unwrap();
+                entry.pages = lease.pages().iter().map(|&p| p as i32).collect();
+                entry.lease = Some(lease);
+                cached.push_back(entry);
+            }
+            let store = ContinuationStore::default();
+            let chain = cached[0].chain.as_ref().unwrap();
+            let pin = (chain.domain(), *chain.hashes().last().unwrap());
+            store.create_or_append(
+                &serde_json::json!({"messages":[{"role":"user","content":"pinned"}],"pinned":true}),
+                None, "scope", "", 1,
+                |_, _, _, _, _| PinBasis { token_count: 16, pin_keys: vec![pin] },
+            ).unwrap();
+            let key = boot.key(vec![99; 16], crate::serve::tests::test_render());
+            let mut lease = pool.lease(1).unwrap();
+            let pages = vec![lease.pages()[0] as i32];
+            let mut victims = Vec::new();
+            let mut released = Vec::new();
+            let mut hook = ServingPrefixHook::default();
+            let mut seq = 2;
+            let outcome = if checkpoint {
+                insert_checkpoint_releasing_with_victims_and_chain(
+                    &mut cached,
+                    16,
+                    Some(capacity),
+                    Some(&store),
+                    2,
+                    key,
+                    3,
+                    None,
+                    0,
+                    pages,
+                    Some(&mut lease),
+                    0,
+                    1,
+                    StateArm::Dense,
+                    CHECKPOINTS_PER_CONVERSATION,
+                    &mut seq,
+                    &mut hook,
+                    &mut released,
+                    &mut victims,
+                    None,
+                )
+            } else {
+                insert_prefix_releasing_at_with_victims_and_chain(
+                    &mut cached,
+                    16,
+                    Some(capacity),
+                    Some(&store),
+                    2,
+                    key,
+                    3,
+                    0,
+                    pages,
+                    Some(&mut lease),
+                    1,
+                    StateArm::Dense,
+                    &mut seq,
+                    &mut hook,
+                    &mut released,
+                    &mut victims,
+                    None,
+                )
+            };
+            assert!(cached.iter().any(|e| e.slot == 1));
+            assert!(released.is_empty());
+            if capacity == 1 {
+                assert!(matches!(
+                    outcome,
+                    StoreOutcome::Rejected(CacheError::PinDuringEviction { .. })
+                ));
+                assert!(victims.is_empty());
+                assert_eq!(lease.len(), 1);
+                assert_eq!(cached.len(), 2);
+            } else {
+                assert_eq!(outcome, StoreOutcome::Stored);
+                assert_eq!(victims.iter().map(|e| e.slot).collect::<Vec<_>>(), vec![2]);
+                assert!(cached.iter().any(|e| e.slot == 3));
+            }
+        }
+    }
+}
+
 /// Multi-victim capacity eviction and predecessor release must preserve exact
 /// descending-victim / ascending-predecessor order and clean fast paths.
 #[test]
@@ -541,6 +635,7 @@ fn multi_victim_insert_and_predecessor_extend_preserve_exact_order() {
         &mut cached,
         16,
         Some(10),
+        None,
         0,
         boot.key(vec![999u32; 32], crate::serve::tests::test_render()),
         50,

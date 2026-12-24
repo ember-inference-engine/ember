@@ -796,7 +796,11 @@ impl DirectPrefillPlan {
 
         let mut max_slots = u64::MAX;
         let mut max_submission_rows = usize::MAX;
-        let mut max_packed_tokens = usize::MAX;
+        // Terminal co-execution captures can share a much wider token buffer
+        // with ordinary prefills. Neither admission nor a direct upload may
+        // infer a larger launch from that shared allocation.
+        let mut max_packed_tokens =
+            crate::contract::coexec_terminal_prefill_capacity(&contract.name).unwrap_or(usize::MAX);
         let mut max_live_lanes_scalar = usize::MAX;
         let mut has_page_table = false;
         let mut single_page_table_max_pages = u64::MAX;

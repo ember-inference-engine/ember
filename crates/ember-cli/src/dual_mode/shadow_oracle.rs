@@ -73,9 +73,51 @@ pub(crate) struct ShadowOracleReport {
     /// Multi-budget uniform + elastic waterfill deflection curves.
     pub(crate) curve: ShadowOracleCurve,
     /// Exact optimal per-layer slot allocation `K_l ∈ [0, 16]` for total budget
-    /// `min(active_k, 16) * num_layers` (empty when zero remote traffic has been
-    /// observed or `active_k == 0`; omits zero-gain slots so `sum <= budget`).
+    /// `sum(min(K_l, 16))` (empty without remote traffic or active slots;
+    /// zero-gain slots are omitted so `sum <= budget`).
     pub(crate) elastic_active_k_layer_alloc: Vec<u8>,
+}
+
+/// Memoizes the last computed [`ShadowOracleReport`] for one cumulative
+/// routing-histogram table so repeated `/health` and `/metrics` snapshots
+/// between histogram updates do not re-sort every `(layer, rank)` bank.
+///
+/// Callers must call [`Self::invalidate`] whenever any input histogram (or the
+/// per-layer slot schedule) changes; otherwise the cached report is returned
+/// unchanged.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShadowOracleCache {
+    cached: Option<ShadowOracleReport>,
+}
+
+impl ShadowOracleCache {
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.cached = None;
+    }
+
+    /// Return the cached report, computing it exactly once after construction
+    /// or the most recent [`Self::invalidate`].
+    pub(crate) fn get_or_compute<'a>(
+        &mut self,
+        banks: impl IntoIterator<Item = (usize, usize, &'a [u64])>,
+        num_layers: usize,
+        world_size: usize,
+        local_experts: usize,
+        slots_for_layer: impl Fn(usize) -> usize,
+        layout: EpExpertLayout,
+    ) -> &ShadowOracleReport {
+        self.cached.get_or_insert_with(|| {
+            compute_shadow_oracle_report(
+                banks,
+                num_layers,
+                world_size,
+                local_experts,
+                slots_for_layer,
+                layout,
+            )
+        })
+    }
 }
 
 #[inline]
@@ -100,7 +142,7 @@ pub(crate) fn compute_shadow_oracle_report<'a>(
     num_layers: usize,
     world_size: usize,
     local_experts: usize,
-    active_k: usize,
+    slots_for_layer: impl Fn(usize) -> usize,
     layout: EpExpertLayout,
 ) -> ShadowOracleReport {
     if num_layers == 0 || world_size <= 1 || local_experts == 0 {
@@ -116,7 +158,9 @@ pub(crate) fn compute_shadow_oracle_report<'a>(
 
     let elastic_cap = SHADOW_ORACLE_ELASTIC_MAX_K_PER_LAYER.min(max_remote);
     let max_uniform_k = *SHADOW_ORACLE_UNIFORM_KS.last().unwrap_or(&16);
-    let track_cap = max_uniform_k.max(elastic_cap).max(active_k).min(max_remote);
+    let active_budget = (0..num_layers).fold(0usize, |sum, layer| {
+        sum.saturating_add(slots_for_layer(layer).min(elastic_cap))
+    });
 
     let mut scratch: Vec<u64> = Vec::with_capacity(max_remote);
     let mut layer_marginal: Vec<[u128; SHADOW_ORACLE_ELASTIC_MAX_K_PER_LAYER]> =
@@ -156,6 +200,8 @@ pub(crate) fn compute_shadow_oracle_report<'a>(
         if scratch.is_empty() {
             continue;
         }
+        let active_k = slots_for_layer(layer);
+        let track_cap = max_uniform_k.max(elastic_cap).max(active_k).min(max_remote);
         let top_len = scratch.len().min(track_cap);
         if scratch.len() > top_len {
             scratch.select_nth_unstable_by(top_len - 1, |a, b| b.cmp(a));
@@ -243,11 +289,8 @@ pub(crate) fn compute_shadow_oracle_report<'a>(
         ei += 1;
     }
 
-    let elastic_active_k_layer_alloc = if active_k > 0 {
-        let active_budget = active_k
-            .min(elastic_cap)
-            .saturating_mul(num_layers)
-            .min(items.len());
+    let elastic_active_k_layer_alloc = if active_budget > 0 {
+        let active_budget = active_budget.min(items.len());
         let mut alloc = vec![0u8; num_layers];
         for &(gain, layer, _) in &items[..active_budget] {
             if gain > 0 {
@@ -312,7 +355,7 @@ mod tests {
                     num_layers,
                     world_size,
                     local_experts,
-                    k,
+                    |_| k,
                     layout,
                 );
                 assert_eq!(
@@ -365,7 +408,7 @@ mod tests {
             num_layers,
             world_size,
             local_experts,
-            2,
+            |_| 2,
             EpExpertLayout::Interleaved,
         );
 
@@ -464,6 +507,22 @@ mod tests {
     }
 
     #[test]
+    fn signed_banks_use_their_own_k_and_waterfill_only_their_sum() {
+        let counts = [0, 40, 0, 30, 0, 20, 0, 10];
+        let report = compute_shadow_oracle_report(
+            [(0, 0, &counts[..]), (1, 0, &counts[..])],
+            2,
+            2,
+            4,
+            |layer| [1, 3][layer],
+            EpExpertLayout::Interleaved,
+        );
+        assert_eq!(report.active_topk_bps, 6500);
+        assert_eq!(report.curve.uniform_bps[1], 7000);
+        assert_eq!(report.elastic_active_k_layer_alloc, vec![2, 2]);
+    }
+
+    #[test]
     fn handles_empty_small_remote_space_and_large_counts_without_overflow() {
         // Zero traffic returns all zeros and empty layer allocation.
         let empty = compute_shadow_oracle_report(
@@ -471,7 +530,7 @@ mod tests {
             40,
             4,
             96,
-            2,
+            |_| 2,
             EpExpertLayout::Interleaved,
         );
         assert_eq!(empty, ShadowOracleReport::default());
@@ -485,7 +544,7 @@ mod tests {
             1,
             2,
             4,
-            2,
+            |_| 2,
             EpExpertLayout::Interleaved,
         );
         assert_eq!(small.active_topk_bps, 7250); // (150 + 140) / 400 = 72.50%
@@ -503,12 +562,76 @@ mod tests {
             1,
             2,
             4,
-            1,
+            |_| 1,
             EpExpertLayout::Contiguous,
         );
         assert_eq!(rep.active_topk_bps, 2500);
         assert_eq!(rep.curve.uniform_bps[0], 2500);
         assert_eq!(rep.curve.uniform_bps[2], 10_000);
+    }
+
+    #[test]
+    fn cache_reuses_report_until_invalidated_then_matches_direct_computation() {
+        let mut counts = vec![0u64; 8];
+        counts[1] = 80;
+        counts[3] = 120;
+        let mut cache = ShadowOracleCache::default();
+        let first = cache
+            .get_or_compute(
+                [(0, 0, counts.as_slice())],
+                1,
+                2,
+                4,
+                |_| 1,
+                EpExpertLayout::Interleaved,
+            )
+            .clone();
+        let direct = compute_shadow_oracle_report(
+            [(0, 0, counts.as_slice())],
+            1,
+            2,
+            4,
+            |_| 1,
+            EpExpertLayout::Interleaved,
+        );
+        assert_eq!(first, direct);
+
+        // A histogram mutation without invalidation still serves the memoized
+        // report, which is exactly why every observer must invalidate.
+        counts[5] = 10_000;
+        let cached = cache
+            .get_or_compute(
+                [(0, 0, counts.as_slice())],
+                1,
+                2,
+                4,
+                |_| 1,
+                EpExpertLayout::Interleaved,
+            )
+            .clone();
+        assert_eq!(cached, first);
+
+        cache.invalidate();
+        let refreshed = cache
+            .get_or_compute(
+                [(0, 0, counts.as_slice())],
+                1,
+                2,
+                4,
+                |_| 1,
+                EpExpertLayout::Interleaved,
+            )
+            .clone();
+        assert_ne!(refreshed, first);
+        let direct_refreshed = compute_shadow_oracle_report(
+            [(0, 0, counts.as_slice())],
+            1,
+            2,
+            4,
+            |_| 1,
+            EpExpertLayout::Interleaved,
+        );
+        assert_eq!(refreshed, direct_refreshed);
     }
 
     #[test]

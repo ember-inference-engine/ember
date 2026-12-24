@@ -138,7 +138,19 @@ fn cache_off_document_has_no_prefix_series_and_no_prefix_work() {
     // is a different document even with the same front snapshot.
     let front = front::metrics();
     let document = metrics_body_full_with_front(&Metrics::default(), None, None, front);
-    assert!(!document.contains("ember_prefix_"), "{document}");
+    // The fail-fast guard counter (`ember_prefix_guard_rejects_total`) is
+    // unconditional (even on a cache-off boot, matching the JSON surface);
+    // every PX4 prefix-cache series must still be absent when `prefix` is None.
+    for line in document.lines() {
+        if line.starts_with("ember_prefix_") {
+            assert!(
+                line.starts_with("ember_prefix_guard_rejects_total "),
+                "unexpected prefix-cache series on cache-off document: {line}"
+            );
+        }
+    }
+    assert!(!document.contains("ember_prefix_hits_total"), "{document}");
+    assert!(!document.contains("ember_prefix_pages_live"), "{document}");
     let json = metrics_json_full_with_front(&Metrics::default(), None, None, front);
     assert!(json.get("ember_prefix_hits_total").is_none());
     assert!(json.get("ember_prefix_pages_live").is_none());

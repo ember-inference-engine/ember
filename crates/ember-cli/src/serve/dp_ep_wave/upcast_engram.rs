@@ -882,6 +882,43 @@ mod tests {
     }
 
     #[test]
+    fn coexec_terminal_upcast_consumes_exact_tail_after_encoder_prefix() {
+        let ids: Vec<u32> = (0..1112).collect();
+        let (conn, _peer) = crate::serve::tests::pair();
+        let mut lane = crate::serve::tests::test_live(conn);
+        lane.ids = std::sync::Arc::new(ids);
+        let mut state = crate::serve::tests::pending_prefill_ladder(512, 1112);
+        state.reports[0].graph = "terminal_prefill1024".to_owned();
+        state.reports[0].sample = true;
+        state.prearmed = Some(PrearmedEngram::Gathered {
+            graph: state.reports[0].graph.clone(),
+            sequence: state.reports[0].sequence,
+            pending: crate::engram_delivery::PendingPrefetch::for_window_test(
+                2048, 1112, &lane.ids, 0, 1112,
+            )
+            .with_consumed_tokens_for_test(512),
+        });
+        lane.prefill = Some(Box::new(state));
+
+        let spec = extract_upcast_rung(&lane).unwrap();
+        assert!(spec.sample);
+        let mut arm = take_lane_prearmed_for_upcast(&mut lane);
+        let plan = take_upcast_prearmed_plan(
+            &mut arm,
+            true,
+            &lane.ids,
+            spec.prompt_start,
+            spec.prompt_end,
+            1024,
+            None,
+        );
+        let Some(UpcastPrearmedPlan::Exact(pending)) = plan else {
+            panic!("terminal upcast must reuse the complete remaining gather");
+        };
+        assert_eq!(pending.remaining_window(), Some((512, 1112)));
+    }
+
+    #[test]
     fn restore_retained_prefix_slice_installs_exact_remainder_and_drops_mismatch() {
         let ids: Vec<u32> = (0..4096).collect();
         let (conn, _peer) = crate::serve::tests::pair();

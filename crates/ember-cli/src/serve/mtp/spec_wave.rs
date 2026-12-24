@@ -1298,10 +1298,12 @@ impl Serving {
         } else if want_feedback && launch_device_prefix && self.mtp_confidence {
             self.spec_boundary_waits.readbacks =
                 self.spec_boundary_waits.readbacks.saturating_add(1);
-            match self
-                .wave_ahead
-                .read_confidence_into_buf(&self.s, launch_frame, launch_drafts)
-            {
+            match self.wave_ahead.read_confidence_into_buf_rows(
+                &self.s,
+                launch_frame,
+                launch_drafts,
+                launch_batch.max(1),
+            ) {
                 Ok(present) => present,
                 Err(error) => {
                     if record_trace {
@@ -1318,10 +1320,11 @@ impl Serving {
         let have_survival = if want_feedback && launch_width > 1 {
             self.spec_boundary_waits.readbacks =
                 self.spec_boundary_waits.readbacks.saturating_add(1);
-            match self
-                .wave_ahead
-                .read_survival_into_buf(&self.s, launch_frame)
-            {
+            match self.wave_ahead.read_survival_into_buf_rows(
+                &self.s,
+                launch_frame,
+                crate::session::feedback_row_bound_for_slots(slots),
+            ) {
                 Ok(present) => present,
                 Err(error) => {
                     if record_trace {
@@ -1936,10 +1939,8 @@ impl Serving {
                     prompt_len: live.ids.len(),
                     out_len: live.out.len(),
                     mask_active: live
-                        .native
-                        .as_ref()
-                        .and_then(|n| n.mask_active())
-                        .unwrap_or(false),
+                        .packed_mask()
+                        .is_some_and(super::packed_mask::MaskLane::is_active),
                     grammar: live.grammar.is_some(),
                     sa_offers,
                     sampling: &live.sampling,

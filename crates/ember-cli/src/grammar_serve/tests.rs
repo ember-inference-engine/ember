@@ -48,81 +48,87 @@
             .unwrap()["properties"]["a"]["type"],
             "string"
         );
-        for bad in [
-            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}),
-            json!({"response_format": {"type": "json_schema"}}),
-            json!({"response_format": {"type": "regex"}}),
-            json!({"response_format": {"type": "json_schema", "json_schema": {"schema": []}}}),
-            json!({"response_format": "json"}),
-        ] {
-            let err = response_format_schema(&bad).unwrap_err();
-            assert_eq!(err.code(), "invalid_request");
-        }
+    for bad in [
+        json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}),
+        json!({"response_format": {"type": "json_schema"}}),
+        json!({"response_format": {"type": "regex"}}),
+        json!({"response_format": {"type": "json_schema", "json_schema": {"schema": []}}}),
+        json!({"response_format": "json"}),
+    ] {
+        let err = response_format_schema(&bad).unwrap_err();
+        assert_eq!(err.code(), "invalid_request");
     }
+}
 
-    #[test]
-    fn the_consumer_node_must_bind_the_plan_mask_address() {
-        let mask_va = 0x8118_0000_0000u64;
-        let graph = node(0, mask_va.to_le_bytes());
-        assert!(graph_consumes_mask(
-            &graph,
-            &catalog("grammar_mask_kernel"),
-            mask_va
-        ));
-        assert!(!graph_consumes_mask(
-            &graph,
-            &catalog("sample_kernel"),
-            mask_va
-        ));
-        assert!(!graph_consumes_mask(
-            &graph,
-            &catalog("grammar_mask_kernel"),
-            mask_va + 8
-        ));
-    }
+#[test]
+fn the_consumer_node_must_bind_the_plan_mask_address() {
+    let mask_va = 0x8118_0000_0000u64;
+    let graph = node(0, mask_va.to_le_bytes());
+    assert!(graph_consumes_mask(
+        &graph,
+        &catalog("grammar_mask_kernel"),
+        mask_va
+    ));
+    assert!(!graph_consumes_mask(
+        &graph,
+        &catalog("sample_kernel"),
+        mask_va
+    ));
+    assert!(!graph_consumes_mask(
+        &graph,
+        &catalog("grammar_mask_kernel"),
+        mask_va + 8
+    ));
+}
 
-    #[test]
-    fn dual_mode_narrow_ladder_prefills_count_as_sampling_graphs() {
-        let graph = |name: &str, kind| ember_core::GraphContract {
-            name: name.into(),
-            kind,
-            state_rows_per_request: 0,
-            draft_cursor_lag: None,
-            pending_token: None,
-            inputs: Vec::new(),
-        };
-        let graphs = vec![
-            graph("narrow-prefill128", 4),
-            graph("narrow-prefill256", 4),
-            graph("narrow-terminal_prefill128", 14),
-        ];
+#[test]
+fn dual_mode_narrow_ladder_prefills_count_as_sampling_graphs() {
+    let graph = |name: &str, kind| ember_core::GraphContract {
+        name: name.into(),
+        kind,
+        state_rows_per_request: 0,
+        draft_cursor_lag: None,
+        pending_token: None,
+        inputs: Vec::new(),
+    };
+    let graphs = vec![
+        graph("narrow-prefill128", 4),
+        graph("narrow-prefill256", 4),
+        graph("narrow-terminal_prefill128", 14),
+        graph("cp4_prefill4096", 4),
+        graph("cp4_terminal_prefill4096-no-mtp", 14),
+    ];
 
-        let sampled: Vec<&str> = graphs
-            .iter()
-            .filter(|graph| is_sampling_graph(&graphs, graph, true))
-            .map(|graph| graph.name.as_str())
-            .collect();
-        assert_eq!(
-            sampled,
-            ["narrow-prefill256", "narrow-terminal_prefill128"]
-        );
-    }
+    let sampled: Vec<&str> = graphs
+        .iter()
+        .filter(|graph| is_sampling_graph(&graphs, graph, true))
+        .map(|graph| graph.name.as_str())
+        .collect();
+    assert_eq!(
+        sampled,
+        [
+            "narrow-prefill256",
+            "narrow-terminal_prefill128",
+            "cp4_terminal_prefill4096-no-mtp",
+        ]
+    );
+}
 
-    #[test]
-    fn mask_rows_are_lsb_first_and_bounded_by_words() {
-        let row = vec![0x0000_0020, 1, 0x8000_0000u32];
-        let write = mask_write(3, 2, 3, &row);
-        assert_eq!(write.buffer, "sampling_grammar_mask");
-        assert_eq!(write.offset, 2 * 3 * 4);
-        assert_eq!(write.launch, 3);
-        assert_eq!(
-            write.data.unwrap(),
-            [0x20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80]
-        );
-        assert_eq!(admission_mask_write(0, 1, 3, &row).offset, 3 * 4);
-        assert_eq!(admission_enabled_write(0, 1, true).offset, 4);
-        assert_eq!(disabled_mask(2), vec![u32::MAX, u32::MAX]);
-    }
+#[test]
+fn mask_rows_are_lsb_first_and_bounded_by_words() {
+    let row = vec![0x0000_0020, 1, 0x8000_0000u32];
+    let write = mask_write(3, 2, 3, &row);
+    assert_eq!(write.buffer, "sampling_grammar_mask");
+    assert_eq!(write.offset, 2 * 3 * 4);
+    assert_eq!(write.launch, 3);
+    assert_eq!(
+        write.data.unwrap(),
+        [0x20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x80]
+    );
+    assert_eq!(admission_mask_write(0, 1, 3, &row).offset, 3 * 4);
+    assert_eq!(admission_enabled_write(0, 1, true).offset, 4);
+    assert_eq!(disabled_mask(2), vec![u32::MAX, u32::MAX]);
+}
 
 #[test]
 fn disabled_mask_write_and_indexed_detect_match_reference() {
@@ -1998,4 +2004,186 @@ fn disabled_mask_write_and_indexed_detect_match_reference() {
         }
         let suffix_us = t1.elapsed().as_secs_f64() * 1e6 / 50_000.0;
         println!("suffix2={suffix_us:.3}us chk={checksum}");
+    }
+
+    #[test]
+    fn allowed_tools_preserves_full_dsml_prompt_declarations_while_narrowing_callable_and_grammar()
+    {
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": "Edit a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Run a shell command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                        "required": ["cmd"]
+                    }
+                }
+            }
+        ]);
+
+        let req_auto = json!({
+            "tools": tools,
+            "tool_choice": "auto"
+        });
+        // OpenAI Chat Completions nested form.
+        let req_allowed_nested = json!({
+            "tools": tools,
+            "tool_choice": {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [
+                        {"type": "function", "function": {"name": "bash"}},
+                        {"type": "function", "function": {"name": "read_file"}},
+                        {"type": "function", "function": {"name": "read_file"}}
+                    ]
+                }
+            }
+        });
+        // Responses-compatible flat form with mode=required.
+        let req_allowed_flat_req = json!({
+            "tools": tools,
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "read_file"}
+                ]
+            }
+        });
+
+        let plan_auto = tool_plan(&req_auto).unwrap().unwrap();
+        let plan_nested = tool_plan(&req_allowed_nested).unwrap().unwrap();
+        let plan_flat = tool_plan(&req_allowed_flat_req).unwrap().unwrap();
+
+        // Full declared tool menu is preserved BYTE-IDENTICALLY in DSML and Jinja
+        // renderings (so KV prefix cache hits 100% across mode switches!).
+        for dsml in [false, true] {
+            assert_eq!(
+                plan_nested.declarations_json(dsml),
+                plan_auto.declarations_json(dsml),
+                "allowed_tools must not rewrite prompt tool declarations (dsml={dsml})"
+            );
+            assert_eq!(
+                plan_flat.declarations_json(dsml),
+                plan_auto.declarations_json(dsml),
+                "required allowed_tools must not rewrite prompt tool declarations (dsml={dsml})"
+            );
+            assert_eq!(
+                plan_nested.render_declarations(&req_allowed_nested, dsml).as_ref(),
+                plan_auto.render_declarations(&req_auto, dsml).as_ref(),
+            );
+        }
+        assert_eq!(plan_nested.selected_name(), None);
+        assert!(plan_nested.enforces_allowed_subset());
+        assert!(!plan_nested.required);
+        assert_eq!(plan_nested.choice, Some(ToolChoicePlan::Allowed(vec![0, 2])));
+        assert_eq!(
+            plan_nested.callable().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["read_file", "bash"]
+        );
+
+        assert_eq!(plan_flat.selected_name(), None);
+        assert!(plan_flat.enforces_allowed_subset());
+        assert!(plan_flat.required);
+        assert_eq!(plan_flat.choice, Some(ToolChoicePlan::Allowed(vec![0])));
+        assert_eq!(
+            plan_flat.callable().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["read_file"]
+        );
+
+        // Legacy JSON grammar schema and parser only allow the allowed subset.
+        let schema_flat = tool_grammar(&plan_flat);
+        assert_eq!(schema_flat["properties"]["name"]["const"], "read_file");
+        assert!(
+            parse_tool_call(&plan_flat, r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#)
+                .is_some()
+        );
+        assert!(
+            parse_tool_call(&plan_flat, r#"{"name":"edit_file","arguments":{"path":"a.rs"}}"#)
+                .is_none(),
+            "disallowed tool must be rejected even though it was declared in prompt"
+        );
+
+        // NativeSchemaCache & CachedToolsSpec keep sharing the exact same DSML Arc.
+        let mut plan_for_spec = plan_auto.clone();
+        let schemas = plan_for_spec.take_parser_schemas();
+        let spec = CachedToolsDraft::from_native_plan(&plan_auto, schemas)
+            .into_spec(serde_json::to_vec(&tools).unwrap().into());
+        let cached_auto = spec.plan_from_controls(&req_auto).unwrap().unwrap();
+        let cached_allowed = spec.plan_from_controls(&req_allowed_nested).unwrap().unwrap();
+        let dsml_auto = spec.dsml_declarations(&cached_auto).expect("full menu");
+        let dsml_allowed = spec
+            .dsml_declarations(&cached_allowed)
+            .expect("allowed_tools shares full DSML declarations Arc");
+        assert!(Arc::ptr_eq(dsml_auto, dsml_allowed));
+
+        // Refusals: unknown tool, empty list, invalid mode, mixed forms.
+        for bad in [
+            json!({
+                "tools": tools,
+                "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []}
+            }),
+            json!({
+                "tools": tools,
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "nonexistent"}]
+                }
+            }),
+            json!({
+                "tools": tools,
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "none",
+                    "tools": [{"type": "function", "name": "read_file"}]
+                }
+            }),
+            json!({
+                "tools": tools,
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "name": "read_file"}]}
+                }
+            }),
+            json!({
+                "tools": [],
+                "tool_choice": {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read_file"}]
+                }
+            }),
+        ] {
+            assert!(tool_plan(&bad).is_err(), "must reject {bad}");
+        }
     }

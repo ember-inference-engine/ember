@@ -1806,3 +1806,85 @@ use super::*;
         let comp_us = t3.elapsed().as_secs_f64() * 1e6 / f64::from(iters_comp);
         eprintln!("BENCH_PROTO parse_completions_128ids us={comp_us:.3} sink={comp_sink}");
     }
+
+    #[test]
+    fn responses_allowed_tools_parses_validates_and_serializes_identically() {
+        let req_body = json!({
+            "model": "m",
+            "input": "check repo",
+            "tools": [
+                {"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+                {"type": "function", "name": "edit_file", "parameters": {"type": "object"}},
+                {"type": "custom", "name": "patch"}
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "read_file"},
+                    {"type": "function", "name": "read_file"}
+                ]
+            }
+        });
+        let parsed = parse_responses(&req_body).expect("valid allowed_tools responses request");
+        assert_eq!(
+            parsed.tool_choice,
+            ResponsesToolChoice::AllowedTools {
+                required: true,
+                tools: vec!["read_file".to_string()],
+            }
+        );
+
+        // Direct wire serializer and DOM builder must match byte-for-byte.
+        let dom = responses_response(
+            "resp_1",
+            10,
+            "m",
+            ResponsesStatus::Completed,
+            &[],
+            None,
+            &json!({}),
+            true,
+            &parsed.tool_choice,
+            &[],
+            None,
+        );
+        let mut wire = Vec::new();
+        write_responses_response_into::<std::convert::Infallible, _>(
+            &mut wire,
+            "resp_1",
+            10,
+            "m",
+            ResponsesStatus::Completed,
+            None,
+            &json!({}),
+            true,
+            &parsed.tool_choice,
+            None,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let wire_val: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(wire_val, dom);
+        assert_eq!(
+            wire_val["tool_choice"],
+            json!({
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "name": "read_file"}]
+            })
+        );
+
+        // Undeclared tool, custom tool, and empty allowed list must be refused.
+        for bad_choice in [
+            json!({"type": "allowed_tools", "mode": "auto", "tools": []}),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "missing"}]}),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "patch"}]}),
+            json!({"type": "allowed_tools", "mode": "auto", "tools": [{"type": "custom", "name": "patch"}]}),
+        ] {
+            let mut body = req_body.clone();
+            body["tool_choice"] = bad_choice;
+            assert!(parse_responses(&body).is_err(), "must reject {body}");
+        }
+    }

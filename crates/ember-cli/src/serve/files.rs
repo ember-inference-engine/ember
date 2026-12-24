@@ -216,13 +216,19 @@ fn file_json(id: &str, filename: &str, media_type: &str, size: usize, created_at
 /// hashes the empty credential and therefore shares one scope, so the isolation
 /// exists only when a credential is present.
 pub(super) fn scope(headers: &str) -> String {
-    let credential = super::header_value(headers, "x-api-key")
+    scope_from_values(
+        super::header_value(headers, "x-api-key"),
+        super::header_value(headers, "authorization"),
+    )
+}
+
+pub(super) fn scope_from_values(api_key: Option<&str>, authorization: Option<&str>) -> String {
+    let credential = api_key
         .filter(|value| !value.is_empty())
         .or_else(|| {
             // `authorize` accepts exactly this scheme, so the scope strips the
             // same prefix; a bare or other-scheme value is hashed as sent.
-            super::header_value(headers, "authorization")
-                .map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
+            authorization.map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
         })
         .unwrap_or("");
     hex::encode(Sha256::digest(credential.as_bytes()))

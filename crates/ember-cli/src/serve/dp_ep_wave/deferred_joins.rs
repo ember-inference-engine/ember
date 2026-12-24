@@ -482,6 +482,7 @@ impl Serving {
         while let Ok(job) = work.try_recv() {
             ingest_job(queue, &mut self.metrics, job);
         }
+        self.drain_queued_cache_controls(queue);
         let target_epoch = self.generation;
         // `Queue::is_empty` is `#[cfg(test)]`-only; skip the scan when empty without
         // triggering `clippy::len_zero` under `--tests`.
@@ -705,6 +706,10 @@ impl Serving {
         peer_ranks_active: bool,
     ) -> usize {
         let mut admitted = 0usize;
+        // Retire any async reply snapshot burst that finished on `self.stream`
+        // (e.g. during rank-local rung syncs between the first and second
+        // admission passes) before checking slots or prefix-cache hits.
+        self.poll_async_reply_snapshots();
         self.sync_wide_parked_checkpoints_if_dirty();
         let mut remaining = deferred_joins.len();
         let mut active_pioneers = ActivePioneerSet::from_lanes(lives);
@@ -910,6 +915,23 @@ impl Serving {
                 }
             };
 
+            let mut slot = slot;
+            if self.pending_async_reply_matches_input(&prepared.lane.input) {
+                // This returning turn continues an uncommitted reply leaf in
+                // `PendingAsyncReplyBurst`: drain the in-flight `snapshot1` so
+                // `store_reply_row` commits the reply leaf into `self.cached`
+                // and `DualModeWorldState` before prefix lookup instead of
+                // missing and re-prefilling all reply tokens.
+                self.drain_pending_async_reply_if_needed();
+                slots = OccupiedSlotSet::from_lanes(lives, self.max_batch);
+                for pending in self.pending_async_reply_lanes() {
+                    slots.mark_slot(pending.slot);
+                }
+                if let Some(freed_slot) = slots.peek_free() {
+                    slot = freed_slot;
+                }
+                self.sync_wide_parked_checkpoints_if_dirty();
+            }
             let cohort = lives.len().saturating_add(1);
             let head_key = self.cold_shared_head_key_with_chain(
                 &prepared.lane.input,
@@ -2829,6 +2851,7 @@ mod tests {
                 reply: crate::rank_group::SharedLaneReply::Chat,
                 local_chain: None,
                 dm_chain: None,
+                delta_tokens_saved: 0,
             }),
             1,
         );
@@ -2888,6 +2911,15 @@ mod tests {
     #[test]
     fn vram_tier_busy_mid_wave_join_defers_in_fifo_order_promotes_when_headroom_returns_and_never_deadlocks(
     ) {
+        exercise_busy_join_promotion(false);
+    }
+
+    #[test]
+    fn vram_tier_busy_join_retires_ready_promotion_during_decode_before_admission() {
+        exercise_busy_join_promotion(true);
+    }
+
+    fn exercise_busy_join_promotion(during_decode: bool) {
         use crate::session::vmm_controller::{VmmTierRuntime, VmmTierRuntimeConfig};
         use crate::session::vmm_migrate::tests::MockVmmBackend;
         use crate::session::vmm_tier::VmmPlaneDescriptor;
@@ -3233,6 +3265,11 @@ mod tests {
         // 3b. While J0's copy event is still in flight, pre-admit polling leaves
         //     `unsettled_promoted_slots == 1` and `VramBusyGate` stays closed in O(1).
         let builds_while_promoting = serving.metrics.session_index_builds;
+        if during_decode {
+            serving.deterministic = false;
+            assert!(!serving.enqueue_host_return_shadow(1));
+            assert_eq!(serving.vmm_unsettled_promoted_slot_count(), 1);
+        }
         serving.adopt_deferred_host_rows_pre_admit();
         assert_eq!(serving.vmm_unsettled_promoted_slot_count(), 1);
         assert_eq!(
@@ -3244,15 +3281,24 @@ mod tests {
             "VramBusyGate must stay closed while J0's async H2D promotion is unsettled"
         );
 
-        // 3c. Once the GPU copy event signals during the running wave, pre-admit
-        //     `adopt_deferred_host_rows_pre_admit` retires it in O(1), dropping
-        //     `unsettled_promoted_slots` from 1 -> 0 so `VramBusyGate` opens and
-        //     BOTH J0 and J1 admit 100% in GDDR7 with ZERO stream waits or syncs!
+        // 3c. A ready event can retire during decode or at the pre-admit
+        // fallback. Both paths must open the gate without waiting on CUDA.
         {
             let mut b = backend.borrow_mut();
             let recorded: Vec<u64> = b.recorded_events.iter().map(|&(ev, _)| ev).collect();
             b.ready_events.extend(recorded);
             b.auto_ready_events = true;
+        }
+        if during_decode {
+            assert!(!serving.enqueue_host_return_shadow_phase(2, 0));
+            serving.host_tier.force_peer_drained_for_test = true;
+            assert!(!serving.enqueue_host_return_shadow(2));
+            serving.host_tier.force_peer_drained_for_test = false;
+            assert_eq!(serving.vmm_unsettled_promoted_slot_count(), 1);
+            assert!(!serving.enqueue_host_return_shadow(2));
+            assert_eq!(serving.vmm_unsettled_promoted_slot_count(), 0);
+            assert_eq!(deferred.len(), 2);
+            assert_eq!(lives.len(), 1);
         }
         serving.adopt_deferred_host_rows_pre_admit();
         assert_eq!(serving.vmm_unsettled_promoted_slot_count(), 0);
@@ -3636,5 +3682,232 @@ mod tests {
         );
         assert_eq!(lives[0].slot, 0);
         assert_eq!(lives[0].state_slot, serving.live_state_slot(0));
+    }
+
+    #[test]
+    fn deferred_join_drains_matching_pending_async_reply_below_max_batch_and_hits_reply_leaf() {
+        const PAGE: usize = 64;
+        let world = super::super::dp_ep_audit_tests::dp4_world();
+        let cfg = crate::serve::sim4::sim::SimConfig {
+            max_batch: 8,
+            mtp: true,
+            page_tokens: PAGE,
+            ..Default::default()
+        };
+        let mut serving = crate::serve::sim4::sim::sim_serving(&cfg, 0, &world);
+        crate::serve::tests::declare_restore_graph(&mut serving);
+        if !serving
+            .contracts
+            .model
+            .graphs
+            .iter()
+            .any(|g| g.kind == crate::contract_stage::kind::RESUME)
+        {
+            serving
+                .contracts
+                .model
+                .graphs
+                .push(ember_core::GraphContract {
+                    pending_token: Some("request_pending_token".to_string()),
+                    name: "resume1".to_string(),
+                    kind: crate::contract_stage::kind::RESUME,
+                    state_rows_per_request: 1,
+                    draft_cursor_lag: None,
+                    inputs: Vec::new(),
+                });
+        }
+        serving.exact_resume = true;
+        serving.exact_continue = true;
+        serving.mtp = true;
+        serving.reply_continue = true;
+        serving.page_tokens = PAGE;
+        serving.slot_lo = 8;
+        serving.slot_hi = 23;
+        serving.next_slot = 8;
+        serving.kv_pool = Some(ember_core::PagePool::new(256));
+        let ctrl = crate::serve::reply_continue::AsyncReplyTestControl::new_deferred();
+        serving
+            .wave_ahead
+            .reply_burst_mut()
+            .set_async_reply_test(std::sync::Arc::clone(&ctrl));
+        assert!(serving.can_defer_dp_ep_reply_snapshot());
+
+        // Park exact turn-0 prompt parent in `serving.cached`.
+        let prompt0: Vec<u32> = (10_000..10_000 + (2 * PAGE) as u32).collect();
+        let reply0: Vec<u32> = (20_000..20_000 + (PAGE + 16) as u32).collect();
+        let boot = serving.prefix_boot.as_ref().expect("boot").clone();
+        let parent_key = boot.key(
+            prompt0.clone(),
+            crate::serve::prefix_render(false, &serving.render),
+        );
+        let whole_parent = prompt0.len() / PAGE;
+        let mut parent_lease = serving
+            .kv_pool
+            .as_ref()
+            .unwrap()
+            .lease(whole_parent)
+            .unwrap();
+        let parent_pages: Vec<i32> = parent_lease.pages().iter().map(|&p| p as i32).collect();
+        let mut released = Vec::new();
+        let outcome = crate::serve::insert_checkpoint_releasing(
+            &mut serving.cached,
+            PAGE,
+            None,
+            1,
+            parent_key,
+            serving.slot_lo,
+            None,
+            0,
+            parent_pages.clone(),
+            Some(&mut parent_lease),
+            0,
+            whole_parent,
+            crate::serve::StateArm::Speculative,
+            crate::serve::CHECKPOINTS_PER_CONVERSATION,
+            &mut serving.prefix_seq,
+            &mut serving.prefix_hook,
+            &mut released,
+        );
+        serving.clear_released_entries(released);
+        assert_eq!(outcome, crate::serve::StoreOutcome::Stored);
+
+        // Finish turn 0 on slot 0 into an in-flight `PendingAsyncReplyBurst`.
+        let (conn0, _client0) = crate::serve::tests::pair();
+        let (mut lane0, _, _) = crate::serve::tests::mtp_advanced_live(8, 2, 8, &[]);
+        lane0.sink = crate::serve::LaneSink::new(conn0);
+        lane0.slot = 0;
+        lane0.state_slot = serving.live_state_slot(0);
+        lane0.done = true;
+        lane0.stopped = true;
+        lane0.exact_end_ok = true;
+        lane0.state_arm = crate::serve::StateArm::Speculative;
+        lane0.eos.ignore_eos = false;
+        lane0.ids = std::sync::Arc::new(prompt0.clone());
+        lane0.session_boundary = prompt0.len();
+        lane0.own_session_boundary = prompt0.len();
+        lane0.resume.prefix_len = prompt0.len();
+        lane0.resume.prefix_slot = serving.slot_lo;
+        lane0.resume.snapshot_slot = -1;
+        lane0.resume.generation = 1;
+        let extra_pages = (prompt0.len() + reply0.len()) / PAGE - parent_pages.len() + 1;
+        let tail_lease = serving
+            .kv_pool
+            .as_ref()
+            .unwrap()
+            .lease(extra_pages)
+            .unwrap();
+        let mut all_pages = parent_pages.clone();
+        all_pages.extend(tail_lease.pages().iter().map(|&p| p as i32));
+        lane0.pages = all_pages;
+        lane0.pool_lease = Some(tail_lease);
+        let sidecar = lane0.mtp.as_mut().expect("mtp sidecar");
+        sidecar.host_stopped = false;
+        sidecar.lane.generation = 1;
+        sidecar.lane.last_sequence = Some(10);
+        sidecar.lane.consumed = prompt0.len() + reply0.len();
+        sidecar.lane.generated = reply0.len();
+        sidecar.lane.end = Some(ember_core::mtp::End::Length);
+        sidecar.lane.text = reply0.clone();
+
+        let mut lives = Vec::new();
+        let mut first_error = None;
+        serving.settle_finished_lanes(vec![lane0], &mut lives, &mut first_error);
+        assert!(serving.has_pending_async_reply_snapshots());
+        assert_eq!(serving.metrics.reply_rows_stored, 0);
+
+        let make_direct_join = |ids: Vec<u32>| {
+            let (conn, _client) = crate::serve::tests::pair();
+            let input = crate::serve::ChatInput {
+                ids: std::sync::Arc::new(ids),
+                budget: 16,
+                eos: crate::serve::EosPolicy::default(),
+                token_stops: Vec::new(),
+                sampling: ember_core::stage::Sampling::default(),
+                logprobs: None,
+                grammar: None,
+                packed_grammar: None,
+                tool: false,
+                native: None,
+                reasoning_expected: false,
+                session_boundary: 0,
+                own_session_boundary: 0,
+                replay_anchor: 0,
+                structural_shared_boundary: 0,
+                exact_end_ok: true,
+                shared_head: false,
+                cache_salt: None,
+                prefix_requirement: crate::serve::PrefixRequirement::default(),
+                images: Vec::new(),
+                audio: None,
+                media: Default::default(),
+                streaming: false,
+                include_usage: false,
+                include_timings: false,
+                continuous_usage_stats: false,
+                test: Default::default(),
+                n: 1,
+            };
+            DeferredDpEpJoin {
+                payload: DeferredDpEpPayload::Prepared {
+                    join: Box::new(PreparedBatchJoin {
+                        conn,
+                        lane: crate::serve::BatchLane {
+                            input,
+                            session: None,
+                            req: std::sync::Arc::new(serde_json::json!({})),
+                            reply: crate::serve::LaneReply::Chat,
+                            stamp: crate::serve::RequestStamp { fixed: None },
+                            precomputed_local_chain: None,
+                            precomputed_dm_chain: None,
+                        },
+                        internal_self_test_lane: false,
+                        enqueued_at: None,
+                    }),
+                    head_key: None,
+                },
+                _permit: None,
+            }
+        };
+
+        // 1. Unrelated join while `max_batch = 8` has plenty of free slots must NOT
+        //    force-drain the pending async reply burst (zero stall for unrelated traffic).
+        let unrelated_ids: Vec<u32> = (50_000..50_000 + (2 * PAGE + 10) as u32).collect();
+        let mut deferred = VecDeque::from([make_direct_join(unrelated_ids)]);
+        let mut barriers = Vec::new();
+        let admitted_unrelated =
+            serving.admit_deferred_dp_ep_joins(&mut deferred, &mut lives, &mut barriers);
+        assert_eq!(admitted_unrelated, 1);
+        assert_eq!(lives[0].slot, 1);
+        assert!(
+            serving.has_pending_async_reply_snapshots(),
+            "unrelated join below max_batch must keep async reply burst deferred"
+        );
+
+        // 2. Returning turn 1 (`prompt0 + reply0 + next_user`) arrives while
+        //    6 free slots still exist (`max_batch = 8`, simulating C=128 / C=32).
+        //    Admission must detect the prefix match, drain & commit turn 0's reply leaf
+        //    BEFORE `resident_prefix_lookup`, reuse slot 0, and hit the full reply span!
+        let mut turn1_ids = prompt0.clone();
+        turn1_ids.extend_from_slice(&reply0);
+        turn1_ids.extend_from_slice(&[90_001, 90_002, 90_003, 90_004]);
+        let mut deferred_cont = VecDeque::from([make_direct_join(turn1_ids)]);
+        let admitted_cont =
+            serving.admit_deferred_dp_ep_joins(&mut deferred_cont, &mut lives, &mut barriers);
+        assert_eq!(admitted_cont, 1);
+        assert!(
+            !serving.has_pending_async_reply_snapshots(),
+            "returning continuation must drain matching pending async reply before lookup"
+        );
+        assert_eq!(serving.metrics.reply_rows_stored, 1);
+        let turn1_lane = lives.last().expect("admitted turn 1");
+        assert_eq!(
+            turn1_lane.slot, 0,
+            "draining the completed reply frees slot 0 for immediate reuse"
+        );
+        assert_eq!(
+            turn1_lane.resume.prefix_len,
+            prompt0.len() + reply0.len(),
+            "turn 1 must hit the freshly committed reply leaf instead of re-prefilling reply tokens"
+        );
     }
 }

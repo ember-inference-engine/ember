@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 350" width="860" height="350" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c2410c"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="860" height="350" rx="6" fill="#ffffff"/>
+
+  <!-- Tier 1: Ember Rust Runtime -->
+  <rect x="16" y="12" width="828" height="72" rx="7" fill="#f8fafc" stroke="#334155" stroke-width="1.4"/>
+  <rect x="16" y="12" width="828" height="22" rx="7" fill="#0f172a"/>
+  <rect x="16" y="25" width="828" height="9" fill="#0f172a"/>
+  <text x="430" y="27" text-anchor="middle" fill="#ffffff" font-size="10.4" font-weight="bold">Ember v0.4.0 Standalone Apache-2.0 Rust Runtime (Zero Python / PyTorch / NCCL · libcuda.so.1 only)</text>
+
+  <rect x="28" y="42" width="252" height="34" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <text x="154" y="56" text-anchor="middle" fill="#0f172a" font-size="9.2" font-weight="bold">HTTP+SSE · /v1/continuations · Brain Anchors</text>
+  <text x="154" y="69" text-anchor="middle" fill="#475569" font-size="8.2">Permanent single owner_rank per session</text>
+
+  <rect x="294" y="42" width="272" height="34" rx="4" fill="#fff7ed" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="430" y="56" text-anchor="middle" fill="#9a3412" font-size="9.2" font-weight="bold">DualModeController + CP4 + k4 Shadow EPLB</text>
+  <text x="430" y="69" text-anchor="middle" fill="#7c2d12" font-size="8.2">Narrow ≤ K &amp; KV ≤ 50% · 0.00 ms Widen · Auto-Swaps</text>
+
+  <rect x="580" y="42" width="252" height="34" rx="4" fill="#eff6ff" stroke="#2563eb" stroke-width="1.1"/>
+  <text x="706" y="56" text-anchor="middle" fill="#1e3a8a" font-size="9.2" font-weight="bold">Fail-Closed Boot Contract Attestor</text>
+  <text x="706" y="69" text-anchor="middle" fill="#1e40af" font-size="8.2">277 graphs · L2-hot 64-row strip + mask checks</text>
+
+  <!-- Tier 2: Single Signed Package -->
+  <rect x="16" y="106" width="828" height="114" rx="7" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <rect x="16" y="106" width="828" height="22" rx="7" fill="#b45309"/>
+  <rect x="16" y="119" width="828" height="9" fill="#b45309"/>
+  <text x="430" y="121" text-anchor="middle" fill="#ffffff" font-size="10.2" font-weight="bold">Single Signed CUDA-Graph Package (83.92 GiB/rank VRAM · -6.68 GiB Fleet · C1024 = 256/rank × 4)</text>
+
+  <!-- Shared Weight Arena -->
+  <rect x="28" y="135" width="528" height="34" rx="4" fill="#ffffff" stroke="#b45309" stroke-width="1.1"/>
+  <text x="292" y="149" text-anchor="middle" fill="#78350f" font-size="9.1" font-weight="bold">Zero-Copy Shared Resident Weight Arena (0 B Routed-Expert Duplication)</text>
+  <text x="292" y="162" text-anchor="middle" fill="#475569" font-size="8.2">96 EP4 Routed NVFP4 Experts (67.2 GiB/rank) · MLA qkv_a / q_b / shared wo_a · Vocab-Parallel LM Head · 1× 183.1 GiB Host Engram</text>
+
+  <!-- Repacks + Shadow CSF -->
+  <rect x="568" y="135" width="264" height="34" rx="4" fill="#fef3c7" stroke="#d97706" stroke-width="1.1"/>
+  <text x="700" y="149" text-anchor="middle" fill="#92400e" font-size="9.0" font-weight="bold">TP4 Repacks (839 MiB) + k4 Shadow CSF</text>
+  <text x="700" y="162" text-anchor="middle" fill="#78350f" font-size="8.1">SM120a aligned wo_b/w1w3 · 640 slots (40L×4×4; 34 active)</text>
+
+  <!-- 3 Graph Catalogs -->
+  <rect x="28" y="177" width="252" height="36" rx="4" fill="#eff6ff" stroke="#2563eb" stroke-width="1.2"/>
+  <text x="154" y="192" text-anchor="middle" fill="#1e3a8a" font-size="9.1" font-weight="bold">Narrow Catalog (77 graphs)</text>
+  <text x="154" y="205" text-anchor="middle" fill="#1e40af" font-size="8.1">TP4-16h Attn + EP4-Local MoE · 0 EP All-to-All</text>
+
+  <rect x="294" y="177" width="272" height="36" rx="4" fill="#fff7ed" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="430" y="192" text-anchor="middle" fill="#9a3412" font-size="9.1" font-weight="bold">Wide Catalog (200 graphs · DP4-EP4)</text>
+  <text x="430" y="205" text-anchor="middle" fill="#7c2d12" font-size="8.1">DP4-64h Attn + PCIeEpAllToAll + HeteroMain + SA-16</text>
+
+  <rect x="580" y="177" width="252" height="36" rx="4" fill="#f0fdf4" stroke="#15803d" stroke-width="1.2"/>
+  <text x="706" y="192" text-anchor="middle" fill="#14532d" font-size="9.1" font-weight="bold">CP4 &amp; Maintenance Catalog</text>
+  <text x="706" y="205" text-anchor="middle" fill="#166534" font-size="8.1">cp4_prefill* · cp4_packed-* · restore* · 5 vision</text>
+
+  <!-- Arrows Tier 1 -> Tier 2 -->
+  <line x1="430" y1="84" x2="430" y2="104" stroke="#c2410c" stroke-width="1.6" marker-end="url(#arr-orange)"/>
+  <line x1="706" y1="84" x2="706" y2="104" stroke="#1d4ed8" stroke-width="1.3" stroke-dasharray="3,2" marker-end="url(#arr-blue)"/>
+
+  <!-- Tier 3: 4x RTX PRO 6000 PCIe Gen4 Fabric -->
+  <rect x="16" y="236" width="828" height="106" rx="7" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.4"/>
+  <rect x="16" y="236" width="828" height="22" rx="7" fill="#0f766e"/>
+  <rect x="16" y="249" width="828" height="9" fill="#0f766e"/>
+  <text x="430" y="251" text-anchor="middle" fill="#ffffff" font-size="10.2" font-weight="bold">4× NVIDIA RTX PRO 6000 Blackwell (SM120a, 96 GB GDDR7, PCIe Gen4 ×16 Direct Root Ports, 325 W, 12/12 P2P OK)</text>
+
+  <g font-size="8.6">
+    <rect x="28" y="265" width="186" height="52" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+    <text x="121" y="280" text-anchor="middle" fill="#115e59" font-weight="bold">Rank 0 (Experts 0..95)</text>
+    <text x="121" y="293" text-anchor="middle" fill="#334155">73,249 GDDR7 KV pages</text>
+    <text x="121" y="306" text-anchor="middle" fill="#0f766e">+ 272,839 Host-NUMA VMM</text>
+
+    <rect x="234" y="265" width="186" height="52" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+    <text x="327" y="280" text-anchor="middle" fill="#115e59" font-weight="bold">Rank 1 (Experts 96..191)</text>
+    <text x="327" y="293" text-anchor="middle" fill="#334155">80,539 GDDR7 KV pages</text>
+    <text x="327" y="306" text-anchor="middle" fill="#0f766e">+ 272,839 Host-NUMA VMM</text>
+
+    <rect x="440" y="265" width="186" height="52" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+    <text x="533" y="280" text-anchor="middle" fill="#115e59" font-weight="bold">Rank 2 (Experts 192..287)</text>
+    <text x="533" y="293" text-anchor="middle" fill="#334155">80,539 GDDR7 KV pages</text>
+    <text x="533" y="306" text-anchor="middle" fill="#0f766e">+ 272,839 Host-NUMA VMM</text>
+
+    <rect x="646" y="265" width="186" height="52" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+    <text x="739" y="280" text-anchor="middle" fill="#115e59" font-weight="bold">Rank 3 (Experts 288..383)</text>
+    <text x="739" y="293" text-anchor="middle" fill="#334155">80,539 GDDR7 KV pages</text>
+    <text x="739" y="306" text-anchor="middle" fill="#0f766e">+ 272,839 Host-NUMA VMM</text>
+  </g>
+
+  <!-- P2P links between ranks -->
+  <line x1="214" y1="291" x2="234" y2="291" stroke="#0f766e" stroke-width="1.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line x1="420" y1="291" x2="440" y2="291" stroke="#0f766e" stroke-width="1.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line x1="626" y1="291" x2="646" y2="291" stroke="#0f766e" stroke-width="1.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- Arrows Tier 2 -> Tier 3 -->
+  <line x1="154" y1="220" x2="154" y2="234" stroke="#1d4ed8" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <line x1="430" y1="220" x2="430" y2="234" stroke="#c2410c" stroke-width="1.6" marker-end="url(#arr-orange)"/>
+  <line x1="706" y1="220" x2="706" y2="234" stroke="#334155" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="430" y="333" text-anchor="middle" fill="#0f766e" font-size="8.6" font-weight="bold">Bit-Identical Single-Head MLA KV (113,920 B/page) · 180.0M Two-Tier KV (40.3M GDDR7 + 139.7M Host-NUMA) · 53.9–62.9 GB/s P2P</text>
+</svg>

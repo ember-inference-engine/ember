@@ -1445,6 +1445,63 @@ impl Serving {
             epoch.dual_mode.cp_sharded_kv().remove_lane(id);
         }
     }
+
+    /// Prune retired owned lanes on steady Wide steps where
+    /// [`can_skip_steady_wide_dual_mode_turn`] bypasses `dual_mode_step_turn`
+    /// (and therefore `prune_retired_dual_mode_lanes`), while
+    /// `try_wide_rebalance_step` continues populating `epoch.digests.lanes`.
+    ///
+    /// Keeps `epoch.digests.lanes` bounded by live concurrency (releasing each
+    /// retired request's `ids: Arc<Vec<u32>>`, `BlockChain`, and cached digest
+    /// slice immediately and preventing `build_chain_reusing_prefix` from
+    /// scanning dead lanes) with zero heap allocation for `<= 64` active lanes.
+    pub(in crate::serve) fn prune_retired_wide_digest_lanes(
+        &self,
+        epoch: &mut DualModeEpochState,
+        lives: &[Live],
+    ) {
+        if !epoch.narrow_slots_by_lane.is_empty()
+            || !epoch.enrolled_lanes.is_empty()
+            || !epoch.mirrored_lanes.is_empty()
+            || !epoch.pending_seed_by_lane.is_empty()
+            || !epoch.narrow_mask_cache.is_empty()
+            || !epoch.sharded_kv_lanes.is_empty()
+        {
+            let _ = self.prune_retired_dual_mode_lanes(epoch, lives);
+            return;
+        }
+        if !epoch.digests.has_lanes() {
+            return;
+        }
+        let mut stack_ids = [0u64; 64];
+        let mut count = 0usize;
+        let mut heap_ids: Option<Vec<u64>> = None;
+        for lane in lives {
+            if lane.done {
+                continue;
+            }
+            let lid = dual_mode_lane_id(self.rank, lane.lane_uid);
+            if let Some(vec) = heap_ids.as_mut() {
+                vec.push(lid);
+            } else if count < stack_ids.len() {
+                stack_ids[count] = lid;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(lives.len());
+                vec.extend_from_slice(&stack_ids);
+                vec.push(lid);
+                heap_ids = Some(vec);
+            }
+        }
+        match heap_ids.as_deref() {
+            Some(ids) => {
+                epoch.digests.retain_live_slice(ids);
+            }
+            None => {
+                epoch.digests.retain_live_slice(&stack_ids[..count]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

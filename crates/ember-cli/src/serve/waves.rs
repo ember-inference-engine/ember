@@ -122,6 +122,7 @@ pub(crate) fn drain_empty_wave(
 #[derive(Default)]
 pub(crate) struct DeferredWave {
     pub(crate) rows: Vec<WaveRow>,
+    pub(super) reads: Vec<Arc<super::continuations::dispatch::Read>>,
 }
 
 impl DeferredWave {
@@ -176,6 +177,7 @@ impl DeferredWave {
                 }
             }
         }
+        self.reads.clear();
         first_error
     }
 }

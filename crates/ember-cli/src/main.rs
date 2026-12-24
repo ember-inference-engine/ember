@@ -334,7 +334,7 @@ enum Cmd {
         /// Capture replayable chat request bodies under this directory, one
         /// `ember-agent-replay/1` trace per request, gzip, 0600, capped by
         /// `--capture-max-mib` (default 8192 MiB; off by default). Holds our
-        /// own cells' prompts: keep it on Super and readable only by the
+        /// users' prompts: keep it local and readable only by the
         /// serving user.
         #[arg(
             long,
@@ -4067,6 +4067,12 @@ pub(crate) fn load_graph_for_launch(
                 serve_err!("[  warn  ] Rank args.  {name}: {}", audit.receipt());
             }
         }
+        anyhow::ensure!(
+            audit.unmapped_count() == 0,
+            "refusing to launch graph {name} with {} unmapped reservation argument(s): {}",
+            audit.unmapped_count(),
+            audit.receipt()
+        );
         Ok(lowered.graph)
     })();
     s.rank_ctx = Some(context);

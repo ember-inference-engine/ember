@@ -226,6 +226,12 @@ pub struct ParserConfig {
     /// forces, so the output starts at an invoke (`helios/src/model/
     /// prompt.rs:356-372`, `OutputStart::ToolBody`). Other formats ignore it.
     pub starts_in_tool_calls: bool,
+    /// Constrain DSML invoke names strictly to `declared_tools` at the GPU
+    /// sampling-mask layer even when `require_call` is false (used by
+    /// `tool_choice: {"type": "allowed_tools", "mode": "auto", ...}` so the
+    /// full prompt tool menu stays KV-cacheable while disallowed tools cannot
+    /// be invoked).
+    pub enforce_declared_tools: bool,
 }
 
 impl ParserConfig {
@@ -243,6 +249,7 @@ impl ParserConfig {
             max_call_bytes: None,
             starts_in_reasoning: false,
             starts_in_tool_calls: false,
+            enforce_declared_tools: false,
         }
     }
 

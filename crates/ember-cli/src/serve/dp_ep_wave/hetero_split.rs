@@ -103,7 +103,7 @@ impl Serving {
     ) {
         if self.graph_builds == builds_before {
             let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-            world.record_dp_ep_graph_duration_us(graph, us, true);
+            world.record_dp_ep_graph_duration_us_for_rank(self.rank, graph, us, true);
         }
     }
 
@@ -154,7 +154,7 @@ impl Serving {
                 return;
             }
         }
-        world.record_dp_ep_graph_duration_us(graph, us, false);
+        world.record_dp_ep_graph_duration_us_for_rank(self.rank, graph, us, false);
     }
 
     /// Record a measured homogeneous DP-EP speculative duration when no graph
@@ -180,7 +180,7 @@ impl Serving {
                 })
             })
             .unwrap_or(exec_graph);
-        world.record_dp_ep_graph_duration_us(executed_verify, wall_us, true);
+        world.record_dp_ep_graph_duration_us_for_rank(self.rank, executed_verify, wall_us, true);
     }
 
     /// Eligible `device_prefix` Phase-2 verifiers (`packed <= max_packed`) for

@@ -808,7 +808,7 @@ impl DualModeLiveCoordinatorState {
         page_ids: Vec<u32>,
         snapshot_row: Option<usize>,
         snapshot_source: Option<super::p2p_transfer::PeerStateRowSource>,
-    ) -> u64 {
+    ) -> (u64, Option<u64>) {
         self.parked_checkpoints.register_with_source(
             owner_rank,
             parked_tokens,
@@ -933,6 +933,12 @@ impl DualModeLiveCoordinatorState {
     pub(crate) fn is_parked_slot_pinned(&self, owner_rank: usize, snapshot_row: usize) -> bool {
         self.parked_checkpoints
             .is_rank_slot_pinned(owner_rank, snapshot_row)
+    }
+
+    #[must_use]
+    pub(crate) fn pinned_snapshot_rows_for_rank(&self, owner_rank: usize) -> Vec<usize> {
+        self.parked_checkpoints
+            .pinned_snapshot_rows_for_rank(owner_rank)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

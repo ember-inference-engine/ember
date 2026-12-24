@@ -2,12 +2,13 @@
 //! `contract_stage.rs` unchanged.
 use super::*;
 
-/// The bucket capacity a prefill graph's name declares (`prefill128` and
-/// `terminal_prefill128` -> 128).
+/// Named staging width. CP4 terminals stage the global window, not the
+/// per-rank shard; eligibility for the ordinary ladder is checked separately.
 pub(super) fn capacity_of(name: &str) -> Option<usize> {
     crate::prefill_policy::prefill_rung_tail(name)
         .and_then(|n| n.split('-').next())
         .and_then(|n| n.parse::<usize>().ok())
+        .or_else(|| crate::prefill_policy::cp4_terminal_prefill_capacity(name))
 }
 
 /// Whether `graph` is a complete prefill rung: one that leaves every
@@ -79,6 +80,16 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
+/// Only ordinary wide terminals change how serial and piped rungs complete.
+fn is_wide_ladder_terminal(graph: &ember_core::GraphContract) -> bool {
+    graph.kind == kind::TERMINAL_PREFILL
+        && ember_core::is_served_graph_name(&graph.name)
+        && !ember_core::is_narrow_graph_name(&graph.name)
+        && !crate::prefill_policy::is_packed_prefill(&graph.name)
+        && !crate::prefill_policy::is_coexec_prefill(&graph.name)
+        && !crate::prefill_policy::is_cp_prefill(&graph.name)
+}
+
 /// Pre-indexed `TERMINAL_PREFILL` set for `O(1)` [`is_ladder_prefill`] checks
 /// across a package's graph list.
 pub(super) struct TerminalIndex<'a> {
@@ -90,19 +101,10 @@ impl<'a> TerminalIndex<'a> {
     pub(super) fn new(graphs: &'a [ember_core::GraphContract]) -> Self {
         let mut has_terminals = false;
         let mut terminal_bases = std::collections::HashSet::with_hasher(FxBuildHasher);
-        for g in graphs {
-            if !ember_core::is_served_graph_name(&g.name)
-                || ember_core::is_narrow_graph_name(&g.name)
-            {
-                continue;
-            }
-            if g.kind == kind::TERMINAL_PREFILL
-                && !crate::prefill_policy::is_packed_prefill(&g.name)
-            {
-                has_terminals = true;
-                if let Some(base) = g.name.strip_prefix("terminal_") {
-                    terminal_bases.insert(base);
-                }
+        for g in graphs.iter().filter(|g| is_wide_ladder_terminal(g)) {
+            has_terminals = true;
+            if let Some(base) = g.name.strip_prefix("terminal_") {
+                terminal_bases.insert(base);
             }
         }
         Self {
@@ -149,12 +151,7 @@ pub(crate) fn is_ladder_prefill(
         kind::PREFILL => {
             let mut terminals = graphs
                 .iter()
-                .filter(|g| {
-                    ember_core::is_served_graph_name(&g.name)
-                        && !ember_core::is_narrow_graph_name(&g.name)
-                        && g.kind == kind::TERMINAL_PREFILL
-                        && !crate::prefill_policy::is_packed_prefill(&g.name)
-                })
+                .filter(|g| is_wide_ladder_terminal(g))
                 .peekable();
             terminals.peek().is_none()
                 || (!crate::prefill_policy::is_piped_prefill(&graph.name)
@@ -162,6 +159,19 @@ pub(crate) fn is_ladder_prefill(
         }
         _ => false,
     }
+}
+
+/// Wide graphs whose first sample needs grammar and logprob validation.
+/// CP4 and coexec single-lane terminals may close a lockstep turn but are
+/// never ordinary ladder buckets.
+pub(crate) fn is_sampling_prefill(
+    graphs: &[ember_core::GraphContract],
+    graph: &ember_core::GraphContract,
+) -> bool {
+    (graph.kind == kind::TERMINAL_PREFILL
+        && (crate::prefill_policy::cp4_terminal_prefill_capacity(&graph.name).is_some()
+            || crate::prefill_policy::is_coexec_terminal_prefill(&graph.name)))
+        || is_ladder_prefill(graphs, graph)
 }
 
 /// Mirror of [`is_ladder_prefill`] scoped strictly to embedded `narrow-*`
@@ -349,7 +359,7 @@ pub fn lane_snapshot_graph(pkg: &PackageContracts) -> Option<String> {
 /// `snapshot1` before `snapshot16`. Embedded `narrow-*` graphs are excluded so
 /// dual-mode packages (e.g. `narrow-resume1` sorting ahead of `resume1`) never
 /// hijack wide/rank-local selectors.
-pub(super) fn smallest_twin(contracts: &[ember_core::GraphContract], kind: u64) -> Option<String> {
+pub(crate) fn smallest_twin(contracts: &[ember_core::GraphContract], kind: u64) -> Option<String> {
     smallest_twin_where(contracts, kind, |c| {
         !ember_core::is_narrow_graph_name(&c.name)
     })

@@ -1269,7 +1269,7 @@
     {
       "id": 22,
       "type": "row",
-      "title": "Speculative Decoding (MTP-5 + SA-16) & Dynamic Shadow EPLB (#2537)",
+      "title": "Speculative Decoding (MTP-5 + SA-16) & Dynamic Shadow EPLB",
       "collapsed": false,
       "gridPos": {
         "h": 1,

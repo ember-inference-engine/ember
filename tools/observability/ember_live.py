@@ -251,23 +251,43 @@ class MetricsCollector:
         self,
         target: str,
         interval_s: float = 1.0,
-        max_samples: int = 1800,
+        max_samples: int = 3600,
         quantile_window_s: float = 60.0,
         api_key: str | None = None,
         timeout_s: float = 3.0,
+        page_tokens: int | None = None,
+        page_bytes: int | None = None,
+        archive_hours: float = 24.0,
+        archive_interval_s: float = 30.0,
+        display_target: str | None = None,
+        hide_target: bool = False,
     ) -> None:
         self.target = target.rstrip("/")
+        self.display_target = display_target.strip() if (display_target and display_target.strip()) else None
+        self.hide_target = bool(hide_target)
         self.interval_s = max(0.25, interval_s)
         self.max_samples = max(60, max_samples)
         self.quantile_window_s = max(5.0, quantile_window_s)
         self.api_key = api_key
         self.timeout_s = timeout_s
+        self.page_tokens = page_tokens if (page_tokens and page_tokens > 0) else None
+        self._detected_page_tokens: int | None = None
+        self._models_probed: bool = False
+        self.page_bytes = page_bytes if (page_bytes and page_bytes > 0) else None
+        self.archive_hours = max(0.0, float(archive_hours))
+        self.archive_interval_s = max(1.0, float(archive_interval_s))
+        self._archive_maxlen = (
+            max(1, int(math.ceil((self.archive_hours * 3600.0) / self.archive_interval_s)))
+            if self.archive_hours > 0.0
+            else 0
+        )
 
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._samples: collections.deque[SamplePoint] = collections.deque(maxlen=self.max_samples)
+        self._archive: collections.deque[dict[str, Any]] = collections.deque(maxlen=self._archive_maxlen)
         self._epoch_start_ts = -math.inf
         self._latest_health: dict[str, Any] | None = None
         self._latest_raw: dict[str, Any] = {}
@@ -296,6 +316,44 @@ class MetricsCollector:
         with self._opener.open(req, timeout=self.timeout_s) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
 
+    @staticmethod
+    def _infer_page_tokens_from_models(models_obj: dict[str, Any] | None) -> int | None:
+        if not isinstance(models_obj, dict):
+            return None
+        data = models_obj.get("data")
+        if not isinstance(data, list) or not data:
+            return None
+        fallback_heuristic: int | None = None
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            flare = entry.get("flare")
+            if isinstance(flare, dict):
+                for key in ("kv_page_tokens", "page_tokens"):
+                    val = flare.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        return val
+            model_id = str(entry.get("id") or "").lower()
+            if fallback_heuristic is None and "deepseek-v4.1" in model_id:
+                fallback_heuristic = 128
+        return fallback_heuristic
+
+    def _probe_models_page_tokens(self) -> tuple[bool, int | None]:
+        try:
+            _, models_text = self._fetch("/v1/models")
+            return True, self._infer_page_tokens_from_models(json.loads(models_text))
+        except urllib.error.HTTPError as exc:
+            code = getattr(exc, "code", 0)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if 400 <= code < 500 and code != 429:
+                return True, None
+            return False, None
+        except Exception:
+            return False, None
+
     def poll_once(self) -> bool:
         t0 = time.monotonic()
         now = time.time()
@@ -311,6 +369,17 @@ class MetricsCollector:
                 health_obj = json.loads(health_text)
             except Exception:
                 health_obj = None
+            should_probe_models = False
+            with self._lock:
+                if self.page_tokens is None and self._detected_page_tokens is None and not self._models_probed:
+                    should_probe_models = True
+            if should_probe_models:
+                ok, detected = self._probe_models_page_tokens()
+                with self._lock:
+                    if ok:
+                        self._models_probed = True
+                    if detected is not None:
+                        self._detected_page_tokens = detected
             scrape_ms = (time.monotonic() - t0) * 1000.0
             self.ingest(now, metrics_text, health_obj, scrape_ms)
             return True
@@ -346,6 +415,8 @@ class MetricsCollector:
                         break
             if restarted:
                 short_ref = win_ref = None
+                self._models_probed = False
+                self._detected_page_tokens = None
             else:
                 win_ref = self._find_window_ref(ts, self.quantile_window_s)
                 short_ref = self._find_window_ref(ts, max(self.interval_s * 3.0, 5.0))
@@ -357,6 +428,26 @@ class MetricsCollector:
             if restarted:
                 self._epoch_start_ts = ts
             self._samples.append(SamplePoint(ts=ts, parsed=parsed, histograms=histos, point=point))
+            # Release raw parsed/histogram maps once a sample is strictly older
+            # than both rolling window references so multi-hour retention stays
+            # memory-bounded while preserving full-resolution chart points.
+            prune_before = None
+            if win_ref is not None and short_ref is not None:
+                prune_before = min(win_ref.ts, short_ref.ts)
+            elif win_ref is not None:
+                prune_before = win_ref.ts
+            if prune_before is not None and len(self._samples) > 2:
+                for s in reversed(self._samples):
+                    if s.ts >= prune_before:
+                        continue
+                    if not s.parsed and not s.histograms:
+                        break
+                    s.parsed = {}
+                    s.histograms = {}
+            if self._archive_maxlen > 0 and (
+                not self._archive or (ts - float(self._archive[-1]["ts"])) >= self.archive_interval_s
+            ):
+                self._archive.append(point)
             self._latest_health = health_obj
             self._latest_breakdowns = breakdowns
             self._latest_raw = raw_flat
@@ -459,39 +550,92 @@ class MetricsCollector:
         coll_wait_share = (sum_metric(parsed, "ember_step_collective_wait_share") or 0.0) * 100.0
 
         # Speculation: MTP-5 + SA-16
-        # `ember_planner_tokens_per_spec_launch` and `ember_planner_tokens_per_packed_row`
-        # are emitted per `lanes` label; prefer weighted global ratio from counters when
-        # available, else average across reported lane series rather than summing ratios.
-        # Counters are also split by `shape`, and dense launches have no speculative
-        # tokens or packed rows, so exclude `shape="dense"` from both sides of both ratios.
-        spec_tokens = 0.0
-        spec_launches = 0.0
-        spec_rows = 0.0
-        saw_spec_tokens = False
-        saw_spec_launches = False
-        saw_spec_rows = False
-        for labels, val in parsed.get("ember_planner_launch_tokens_total", ()):
-            if labels.get("shape") != "dense":
-                spec_tokens += val
-                saw_spec_tokens = True
-        for labels, val in parsed.get("ember_planner_launch_shapes_total", ()):
-            if labels.get("shape") != "dense":
-                spec_launches += val
-                saw_spec_launches = True
-        for labels, val in parsed.get("ember_planner_launch_packed_rows_total", ()):
-            if labels.get("shape") != "dense":
-                spec_rows += val
-                saw_spec_rows = True
-        tok_per_spec = (
-            (spec_tokens / spec_launches)
-            if (saw_spec_tokens and saw_spec_launches and spec_launches > 0.0)
-            else (avg_metric(parsed, "ember_planner_tokens_per_spec_launch") or 0.0)
+        # `ember_planner_launch_tokens_total` / `ember_planner_launch_shapes_total`
+        # and `ember_planner_tokens_per_spec_launch` count batch-total tokens per
+        # launch across all `lanes` in that launch. Counters are also split by `shape`,
+        # and dense launches have no speculative tokens or packed rows, so exclude
+        # `shape="dense"` from both sides of the speculative ratios. Compute both:
+        # - `tok_per_lane_step`: true per-lane accepted tokens per step (rolling window
+        #   preferred, falling back to cumulative) by weighting launches by `lanes`,
+        # - `tok_per_spec`: batch-total tokens per launch across all active lanes in the batch.
+        def _planner_launch_totals(
+            p: dict[str, list[tuple[dict[str, str], float]]],
+        ) -> tuple[float, float, float, float, bool, bool, bool]:
+            toks = 0.0
+            launches = 0.0
+            lane_steps = 0.0
+            rows = 0.0
+            saw_toks = False
+            saw_launches = False
+            saw_rows = False
+            for labels, val in p.get("ember_planner_launch_tokens_total", ()):
+                if labels.get("shape") != "dense":
+                    toks += val
+                    saw_toks = True
+            for labels, val in p.get("ember_planner_launch_shapes_total", ()):
+                if labels.get("shape") != "dense":
+                    launches += val
+                    saw_launches = True
+                    try:
+                        n_lanes = int(labels.get("lanes", "0"))
+                    except ValueError:
+                        n_lanes = 0
+                    if n_lanes > 0:
+                        lane_steps += n_lanes * val
+            for labels, val in p.get("ember_planner_launch_packed_rows_total", ()):
+                if labels.get("shape") != "dense":
+                    rows += val
+                    saw_rows = True
+            return toks, launches, lane_steps, rows, saw_toks, saw_launches, saw_rows
+
+        (
+            launch_toks,
+            launch_shapes,
+            launch_lane_steps,
+            launch_rows,
+            saw_spec_tokens,
+            saw_spec_launches,
+            saw_spec_rows,
+        ) = _planner_launch_totals(parsed)
+        ref_toks, ref_shapes, ref_lane_steps, _, _, _, _ = (
+            _planner_launch_totals(win_ref.parsed)
+            if win_ref
+            else (0.0, 0.0, 0.0, 0.0, False, False, False)
         )
+        win_toks = safe_delta(launch_toks, ref_toks) if win_ref else 0.0
+        win_shapes = safe_delta(launch_shapes, ref_shapes) if win_ref else 0.0
+        win_lane_steps = safe_delta(launch_lane_steps, ref_lane_steps) if win_ref else 0.0
+
+        if saw_spec_tokens and win_shapes > 0.0:
+            tok_per_spec = win_toks / win_shapes
+        elif saw_spec_tokens and saw_spec_launches and launch_shapes > 0.0:
+            tok_per_spec = launch_toks / launch_shapes
+        else:
+            tok_per_spec = avg_metric(parsed, "ember_planner_tokens_per_spec_launch") or 0.0
+
+        if saw_spec_tokens and win_lane_steps > 0.0:
+            tok_per_lane_step = win_toks / win_lane_steps
+        elif saw_spec_tokens and launch_lane_steps > 0.0:
+            tok_per_lane_step = launch_toks / launch_lane_steps
+        else:
+            gauge_per_lane: list[float] = []
+            for labels, val in parsed.get("ember_planner_tokens_per_spec_launch", ()):
+                try:
+                    n_lanes = int(labels.get("lanes", "0"))
+                except ValueError:
+                    n_lanes = 0
+                if n_lanes > 0:
+                    gauge_per_lane.append(val / n_lanes)
+            tok_per_lane_step = (
+                (sum(gauge_per_lane) / len(gauge_per_lane)) if gauge_per_lane else 0.0
+            )
+
         tok_per_row = (
-            (spec_tokens / spec_rows)
-            if (saw_spec_tokens and saw_spec_rows and spec_rows > 0.0)
+            (launch_toks / launch_rows)
+            if (saw_spec_tokens and saw_spec_rows and launch_rows > 0.0)
             else (avg_metric(parsed, "ember_planner_tokens_per_packed_row") or 0.0)
         )
+        decode_tps_per_lane = (decode_tps / active_lanes) if active_lanes > 0.0 else None
         sa_acc_total = sum_metric(parsed, "ember_sa_tail_accepted_tokens_total") or 0.0
         sa_draft_total = sum_metric(parsed, "ember_sa_tail_draft_tokens_total") or 0.0
         sa_acc_win = safe_delta(
@@ -603,6 +747,42 @@ class MetricsCollector:
         )
         prefix_refused_restores = sum_metric(parsed, "ember_prefix_refused_restores_total") or 0.0
         prefix_refused_snapshots = sum_metric(parsed, "ember_prefix_refused_snapshots_total") or 0.0
+        # Area-02 keep-alive / prefix-guard / continuation / quarantine /
+        # host-cache telemetry (#2656/#2657/#2658/#2662).
+        # Process-shared series (keep-alive, boot quarantine, host caches) use
+        # max when repeated samples exist; replicated continuation anchors use
+        # authority rank 0 (matching world_proxy::metrics::Scope::Rank0 and
+        # GET /v1/continuations); disjoint rank-owned series (prefix-guard
+        # rejects, committed continuation delta tokens saved) sum across ranks.
+        def area02_max(name: str) -> float:
+            samples = parsed.get(name)
+            return max((val for _, val in samples), default=0.0) if samples else 0.0
+
+        def area02_rank0_or_first(name: str) -> float:
+            samples = parsed.get(name)
+            if not samples:
+                return 0.0
+            for labels, val in samples:
+                if labels.get("rank") == "0":
+                    return val
+            return samples[0][1]
+
+        keep_alive_reused = area02_max("ember_keep_alive_reused_total")
+        keep_alive_closed = area02_max("ember_keep_alive_connections_closed_total")
+        prefix_guard_rejects = sum_metric(parsed, "ember_prefix_guard_rejects_total") or 0.0
+        anchors_active = area02_rank0_or_first("ember_anchors_active")
+        continuation_delta_saved = (
+            sum_metric(parsed, "ember_continuations_delta_tokens_saved_total") or 0.0
+        )
+        quarantined_graphs = area02_max("ember_quarantined_unmapped_graphs_total")
+        prompt_token_cache_mb = area02_max("ember_prompt_token_cache_bytes") / (1024.0 * 1024.0)
+        prompt_token_cache_limit_mb = (
+            area02_max("ember_prompt_token_cache_limit_bytes") / (1024.0 * 1024.0)
+        )
+        raw_prefix_cache_mb = area02_max("ember_raw_prefix_cache_bytes") / (1024.0 * 1024.0)
+        raw_prefix_cache_limit_mb = (
+            area02_max("ember_raw_prefix_cache_limit_bytes") / (1024.0 * 1024.0)
+        )
 
         p2p_hydr_hits = sum_metric(parsed, "ember_wide_peer_hydration_hits_total") or 0.0
         p2p_hydr_attempts = sum_metric(parsed, "ember_wide_peer_hydration_attempts_total") or 0.0
@@ -628,6 +808,31 @@ class MetricsCollector:
         vmm_host_cap = sum_metric(parsed, "ember_vmm_tier_host_capacity_pages")
         vmm_host_used = sum_metric(parsed, "ember_vmm_tier_host_used_pages")
         vmm_host_used_pct = safe_ratio_pct(vmm_host_used, vmm_host_cap)
+        vmm_active = vmm_host_cap is not None and vmm_host_cap > 0.0
+        vmm_vram_free = (
+            max(0.0, vmm_vram_cap - (vmm_vram_used or 0.0)) if vmm_vram_cap is not None else None
+        )
+        vmm_host_free = (
+            max(0.0, vmm_host_cap - (vmm_host_used or 0.0)) if vmm_host_cap is not None else None
+        )
+        kv_vram_cap = vmm_vram_cap if (vmm_active and vmm_vram_cap is not None) else kv_cap
+        kv_vram_used = vmm_vram_used if (vmm_active and vmm_vram_used is not None) else kv_used
+        kv_vram_free = vmm_vram_free if (vmm_active and vmm_vram_free is not None) else kv_free
+        kv_vram_used_pct = safe_ratio_pct(kv_vram_used, kv_vram_cap)
+        # On multi-rank DP-EP worlds, world_proxy/metrics.rs merges both
+        # ember_kv_pool_{capacity,used}_pages and all four
+        # ember_vmm_tier_{vram,host}_{capacity,used}_pages with Scope::Sum,
+        # so the combined numerator and denominator stay in fleet-wide Sum scope
+        # (only ember_kv_pool_watermark_pages is Scope::Max -> peak/rank).
+        kv_total_cap = (
+            max(kv_cap, (vmm_vram_cap or 0.0) + (vmm_host_cap or 0.0)) if vmm_active else kv_cap
+        )
+        kv_total_used = (
+            (vmm_vram_used + (vmm_host_used or 0.0))
+            if (vmm_active and vmm_vram_used is not None)
+            else kv_used
+        )
+        kv_total_used_pct = safe_ratio_pct(kv_total_used, kv_total_cap)
         # The exact/reply counts span both tiers; host rows are a subset.
         overflow_rows = sum_metric(parsed, "ember_snapshot_overflow_rows") or 0.0
         overflow_host_rows = sum_metric(parsed, "ember_snapshot_overflow_host_rows") or 0.0
@@ -642,6 +847,7 @@ class MetricsCollector:
         return {
             "ts": round(ts, 2),
             "decode_tps": round(decode_tps, 1),
+            "decode_tps_per_lane": round(decode_tps_per_lane, 1) if decode_tps_per_lane is not None else None,
             "prefill_tps": round(prefill_tps, 1),
             "active_requests": round(active_reqs, 1),
             "queue_depth": round(queue_depth, 1),
@@ -673,6 +879,7 @@ class MetricsCollector:
             "stall_p95_us": stall_p95_us,
             "coll_wait_share_pct": round(coll_wait_share, 2),
             "tok_per_spec": round(tok_per_spec, 2),
+            "tok_per_lane_step": round(tok_per_lane_step, 2),
             "tok_per_row": round(tok_per_row, 3),
             "sa_accept_pct": round(sa_accept_pct, 2) if sa_accept_pct is not None else None,
             "sa_accept_cum_pct": round(sa_accept_cum_pct, 2) if sa_accept_cum_pct is not None else None,
@@ -707,6 +914,16 @@ class MetricsCollector:
             "prefix_hit_pct": round(prefix_hit_pct, 2) if prefix_hit_pct is not None else None,
             "prefix_refused_restores": int(round(prefix_refused_restores)),
             "prefix_refused_snapshots": int(round(prefix_refused_snapshots)),
+            "keep_alive_reused": int(round(keep_alive_reused)),
+            "keep_alive_closed": int(round(keep_alive_closed)),
+            "prefix_guard_rejects": int(round(prefix_guard_rejects)),
+            "anchors_active": int(round(anchors_active)),
+            "continuation_delta_saved": int(round(continuation_delta_saved)),
+            "quarantined_graphs": int(round(quarantined_graphs)),
+            "prompt_token_cache_mb": round(prompt_token_cache_mb, 1),
+            "prompt_token_cache_limit_mb": round(prompt_token_cache_limit_mb, 1),
+            "raw_prefix_cache_mb": round(raw_prefix_cache_mb, 1),
+            "raw_prefix_cache_limit_mb": round(raw_prefix_cache_limit_mb, 1),
             "p2p_hydr_hits": int(round(p2p_hydr_hits)),
             "p2p_hydr_attempts": int(round(p2p_hydr_attempts)),
             "p2p_recomp_saved_m": round(p2p_recomp_saved / 1e6, 3),
@@ -725,10 +942,20 @@ class MetricsCollector:
             "vmm_failures": int(round(vmm_failures)),
             "vmm_vram_cap_pages": int(round(vmm_vram_cap)) if vmm_vram_cap is not None else None,
             "vmm_vram_used_pages": int(round(vmm_vram_used)) if vmm_vram_used is not None else None,
+            "vmm_vram_free_pages": int(round(vmm_vram_free)) if vmm_vram_free is not None else None,
             "vmm_vram_used_pct": round(vmm_vram_used_pct, 2) if vmm_vram_used_pct is not None else None,
             "vmm_host_cap_pages": int(round(vmm_host_cap)) if vmm_host_cap is not None else None,
             "vmm_host_used_pages": int(round(vmm_host_used)) if vmm_host_used is not None else None,
+            "vmm_host_free_pages": int(round(vmm_host_free)) if vmm_host_free is not None else None,
             "vmm_host_used_pct": round(vmm_host_used_pct, 2) if vmm_host_used_pct is not None else None,
+            "vmm_active": vmm_active,
+            "kv_vram_cap_pages": int(round(kv_vram_cap)),
+            "kv_vram_used_pages": int(round(kv_vram_used)),
+            "kv_vram_free_pages": int(round(kv_vram_free)),
+            "kv_vram_used_pct": round(kv_vram_used_pct, 2) if kv_vram_used_pct is not None else None,
+            "kv_total_cap_pages": int(round(kv_total_cap)),
+            "kv_total_used_pages": int(round(kv_total_used)),
+            "kv_total_used_pct": round(kv_total_used_pct, 2) if kv_total_used_pct is not None else None,
             "overflow_vram_rows": int(round(overflow_vram_rows)),
             "overflow_host_rows": int(round(overflow_host_rows)),
             "overflow_host_cap": int(round(overflow_host_cap)),
@@ -767,32 +994,164 @@ class MetricsCollector:
                     out[name] = val
         return out
 
-    def snapshot(self, window_s: float = 300.0) -> dict[str, Any]:
+    @staticmethod
+    def _build_window_summary(raw_series: list[dict[str, Any]]) -> dict[str, Any]:
+        if not raw_series:
+            return {}
+        n = len(raw_series)
+        span_s = max(0.0, float(raw_series[-1]["ts"]) - float(raw_series[0]["ts"])) if n >= 2 else 0.0
+
+        def _avg_max(key: str) -> tuple[float | None, float | None]:
+            pts = [
+                (float(p["ts"]), float(p[key]))
+                for p in raw_series
+                if p.get(key) is not None and p.get("ts") is not None
+            ]
+            if not pts:
+                return None, None
+            max_v = max(v for _, v in pts)
+            if len(pts) == 1:
+                return round(pts[0][1], 1), round(max_v, 1)
+            # Time-weighted trapezoidal mean so mixed 30s archive + 1s live
+            # points weight every minute equally instead of skewing to the tail.
+            area = 0.0
+            total_dt = 0.0
+            for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+                dt = max(0.0, t1 - t0)
+                if dt > 0.0:
+                    area += 0.5 * (v0 + v1) * dt
+                    total_dt += dt
+            if total_dt > 0.0:
+                return round(area / total_dt, 1), round(max_v, 1)
+            return round(sum(v for _, v in pts) / len(pts), 1), round(max_v, 1)
+
+        def _delta(key: str) -> int:
+            total = 0.0
+            prev: float | None = None
+            for p in raw_series:
+                v = p.get(key)
+                if v is None:
+                    continue
+                fv = float(v)
+                if prev is not None:
+                    total += safe_delta(fv, prev)
+                prev = fv
+            return int(round(total))
+
+        dec_avg, dec_max = _avg_max("decode_tps")
+        pre_avg, pre_max = _avg_max("prefill_tps")
+        act_avg, act_max = _avg_max("active_requests")
+        cache_avg, _ = _avg_max("cached_share_pct")
+        return {
+            "span_s": round(span_s, 1),
+            "points": n,
+            "decode_tps_avg": dec_avg,
+            "decode_tps_max": dec_max,
+            "prefill_tps_avg": pre_avg,
+            "prefill_tps_max": pre_max,
+            "active_requests_avg": act_avg,
+            "active_requests_max": act_max,
+            "cached_share_avg_pct": cache_avg,
+            "requests_delta": _delta("requests_total"),
+            "errors_delta": _delta("errors_total"),
+            "shadow_swaps_delta": _delta("shadow_swaps"),
+            "vmm_demoted_delta": _delta("vmm_demoted_pages"),
+            "vmm_promoted_delta": _delta("vmm_promoted_pages"),
+        }
+
+    def snapshot(
+        self,
+        window_s: float = 300.0,
+        max_points: int = 720,
+        now: float | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            now = time.time()
+            if now is None:
+                if self._samples and self._samples[-1].ts < 1_000_000_000.0:
+                    now = self._samples[-1].ts
+                else:
+                    now = time.time()
             cutoff = now - max(10.0, window_s)
-            series = [s.point for s in self._samples if s.ts >= cutoff]
-            if not series and self._samples:
-                series = [self._samples[-1].point]
+            oldest_sample_ts = self._samples[0].ts if self._samples else math.inf
+            raw_series: list[dict[str, Any]] = []
+            if self._archive and cutoff < oldest_sample_ts:
+                raw_series.extend(
+                    pt for pt in self._archive if cutoff <= float(pt["ts"]) < oldest_sample_ts
+                )
+            raw_series.extend(s.point for s in self._samples if s.ts >= cutoff)
+            if not raw_series and self._samples:
+                raw_series = [self._samples[-1].point]
+            window_summary = self._build_window_summary(raw_series)
+            if max_points == 1 and len(raw_series) > 1:
+                series = [raw_series[-1]]
+            elif max_points > 1 and len(raw_series) > max_points:
+                t_start = float(raw_series[0]["ts"])
+                t_end = float(raw_series[-1]["ts"])
+                span = t_end - t_start
+                if span > 0.0:
+                    series = [raw_series[0]]
+                    idx = 0
+                    last_picked = 0
+                    n_raw = len(raw_series)
+                    for i in range(1, max_points - 1):
+                        target_ts = t_start + (span * i) / float(max_points - 1)
+                        while idx + 1 < n_raw - 1 and float(raw_series[idx + 1]["ts"]) <= target_ts:
+                            idx += 1
+                        cand = idx
+                        if idx + 1 < n_raw - 1 and abs(float(raw_series[idx + 1]["ts"]) - target_ts) < abs(
+                            float(raw_series[idx]["ts"]) - target_ts
+                        ):
+                            cand = idx + 1
+                        if cand > last_picked:
+                            series.append(raw_series[cand])
+                            last_picked = cand
+                    series.append(raw_series[-1])
+                else:
+                    n = len(raw_series)
+                    step = (n - 1) / float(max_points - 1)
+                    series = [raw_series[int(round(i * step))] for i in range(max_points)]
+                    series[0] = raw_series[0]
+                    series[-1] = raw_series[-1]
+            else:
+                series = raw_series
+            earliest_ts = min(
+                (float(self._archive[0]["ts"]) if self._archive else math.inf),
+                (self._samples[0].ts if self._samples else math.inf),
+            )
+            latest_ts = self._samples[-1].ts if self._samples else earliest_ts
+            history_span_s = max(0.0, latest_ts - earliest_ts) if math.isfinite(earliest_ts) else 0.0
             latest = self._samples[-1].point if self._samples else None
             return {
-                "target": self.target,
+                "target": self._public_target(),
+                "hide_target": self.hide_target,
                 "connected": self._connected,
                 "last_error": self._last_error,
                 "last_ok_ts": self._last_ok_ts,
                 "scrape_ms": self._scrape_ms,
                 "scrape_count": self._scrape_count,
                 "samples_buffered": len(self._samples),
+                "archive_points": len(self._archive),
+                "history_span_s": round(history_span_s, 1),
                 "health": self._latest_health,
+                "kv_page_tokens": self.page_tokens if self.page_tokens is not None else self._detected_page_tokens,
+                "kv_page_bytes": self.page_bytes,
                 "latest": latest,
+                "window_summary": window_summary,
                 "breakdowns": self._latest_breakdowns,
                 "series": series,
             }
 
+    def _public_target(self) -> str:
+        if self.display_target:
+            return self.display_target
+        if self.hide_target:
+            return "hidden"
+        return self.target
+
     def raw_metrics(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "target": self.target,
+                "target": self._public_target(),
                 "connected": self._connected,
                 "count": len(self._latest_raw),
                 "metrics": self._latest_raw,
@@ -892,11 +1251,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .kpi {
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 11px 13px;
+    padding: 11px 13px; min-width: 0; overflow: hidden;
   }
   .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi .val { font-size: 22px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
-  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .val { font-size: 21px; font-weight: 700; margin-top: 3px; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .kpi .val-note { font-size: 12px; font-weight: 600; color: var(--cyan); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .charts-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
@@ -929,6 +1289,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .kv-table td:last-child { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .bar-wrap { height: 7px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px; }
   .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--blue)); transition: width 0.25s; }
+  .bar-fill-host { height: 100%; background: linear-gradient(90deg, var(--purple), var(--cyan)); transition: width 0.25s; }
   .explorer { margin-top: 14px; }
   .explorer input {
     width: 100%; max-width: 420px; padding: 7px 10px; border-radius: 6px;
@@ -964,6 +1325,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <button class="btn active" data-win="300">5m</button>
     <button class="btn" data-win="900">15m</button>
     <button class="btn" data-win="1800">30m</button>
+    <button class="btn" data-win="3600">1h</button>
+    <button class="btn" data-win="10800">3h</button>
+    <button class="btn" data-win="21600">6h</button>
+    <button class="btn" data-win="43200">12h</button>
+    <button class="btn" data-win="86400">24h</button>
     <button id="pauseBtn" class="btn">Pause</button>
     <button id="rawToggleBtn" class="btn">Raw Metrics</button>
   </div>
@@ -973,14 +1339,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div id="errBanner" class="banner"></div>
 
   <section class="hero-grid">
-    <div class="kpi"><div class="label">Decode Throughput</div><div id="kDecode" class="val c-cyan">—</div><div id="kDecodeSub" class="sub">tok/s</div></div>
+    <div class="kpi"><div class="label">Decode Throughput</div><div id="kDecode" class="val c-cyan">—</div><div id="kDecodeSub" class="sub">tok/s (fleet)</div></div>
+    <div class="kpi"><div class="label">Decode / Lane</div><div id="kDecodeLane" class="val c-cyan">—</div><div id="kDecodeLaneSub" class="sub">tok/s per lane</div></div>
     <div class="kpi"><div class="label">Prefill Throughput</div><div id="kPrefill" class="val c-amber">—</div><div id="kPrefillSub" class="sub">tok/s</div></div>
     <div class="kpi"><div class="label">Active / Queue</div><div id="kConc" class="val">—</div><div id="kConcSub" class="sub">lanes —</div></div>
     <div class="kpi"><div class="label">TTFT p50 / p95</div><div id="kTtft" class="val c-green">—</div><div id="kTtftSub" class="sub">p99 —</div></div>
     <div class="kpi"><div class="label">ITL p50 / p95</div><div id="kItl" class="val c-blue">—</div><div id="kItlSub" class="sub">p99 —</div></div>
     <div class="kpi"><div class="label">MTP + SA-16</div><div id="kSpec" class="val c-purple">—</div><div id="kSpecSub" class="sub">SA acc —</div></div>
     <div class="kpi"><div class="label">Shadow EPLB</div><div id="kShadow" class="val c-amber">—</div><div id="kShadowSub" class="sub">mode —</div></div>
-    <div class="kpi"><div class="label">KV Pool Used</div><div id="kKv" class="val">—</div><div class="bar-wrap"><div id="kKvBar" class="bar-fill" style="width:0%"></div></div></div>
+    <div class="kpi">
+      <div class="label">KV Cache (VRAM + Host)</div>
+      <div id="kKv" class="val">—</div>
+      <div id="kKvTok" class="val-note" style="display:none;"></div>
+      <div class="bar-wrap"><div id="kKvBar" class="bar-fill" style="width:0%"></div></div>
+      <div id="kKvSub" class="sub">VRAM —</div>
+      <div id="kKvHostBarWrap" class="bar-wrap" style="display:none;margin-top:4px;"><div id="kKvHostBar" class="bar-fill-host" style="width:0%"></div></div>
+      <div id="kKvHostSub" class="sub">Host offload —</div>
+    </div>
     <div class="kpi"><div class="label">Errors / Rejects</div><div id="kErr" class="val c-green">—</div><div id="kErrSub" class="sub">requests —</div></div>
   </section>
 
@@ -1062,7 +1437,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
   <section class="detail-grid">
     <div class="card">
-      <div class="card-head"><h2>Dynamic Shadow EPLB (#2537)</h2></div>
+      <div class="card-head"><h2>Dynamic Shadow EPLB</h2></div>
       <table class="kv-table" id="tShadow"></table>
     </div>
     <div class="card">
@@ -1099,6 +1474,13 @@ const fmtNum = (v, d=1) => (v === null || v === undefined || Number.isNaN(v)) ? 
 const fmtInt = (v) => (v === null || v === undefined) ? "—" : Math.round(v).toLocaleString();
 const fmtPct = (v) => (v === null || v === undefined) ? "—" : `${Number(v).toFixed(1)}%`;
 const fmtCurve = (vals) => vals.every(v => v === null || v === undefined) ? "—" : `${vals.map(v => (v === null || v === undefined) ? "—" : Number(v).toFixed(1)).join(" / ")}%`;
+const fmtWin = (sec) => sec >= 3600 ? `${Math.round(sec / 3600)}h` : (sec >= 60 ? `${Math.round(sec / 60)}m` : `${Math.round(sec)}s`);
+const fmtSpan = (sec) => {
+  if (!sec || sec < 1) return "0s";
+  if (sec >= 3600) return `${(sec / 3600).toFixed(1)}h`;
+  if (sec >= 60) return `${Math.round(sec / 60)}m`;
+  return `${Math.round(sec)}s`;
+};
 
 function setRows(id, rows) {
   const el = document.getElementById(id);
@@ -1175,8 +1557,17 @@ function drawChart(canvasId, series, specs, opts = {}) {
     const ts = t0 + (span * i) / 3;
     const x = padL + (pw * i) / 3;
     const dt = new Date(ts * 1000);
-    const s = dt.toTimeString().slice(0, 8);
-    ctx.fillText(s, Math.min(w - 52, Math.max(padL, x - 20)), h - 5);
+    const pad2 = (n) => String(n).padStart(2, "0");
+    let s;
+    if (span >= 43200) {
+      s = `${pad2(dt.getMonth() + 1)}/${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    } else if (span >= 7200) {
+      s = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    } else {
+      s = dt.toTimeString().slice(0, 8);
+    }
+    const maxW = s.length * 6.2;
+    ctx.fillText(s, Math.min(w - maxW - 4, Math.max(padL, x - maxW / 2)), h - 5);
   }
 
   // Lines
@@ -1220,15 +1611,22 @@ function renderRaw() {
   }
 }
 
-async function refresh() {
-  if (paused) return;
+async function refresh(force = false) {
+  if (paused && !force) return;
   try {
     const r = await fetch(`/api/snapshot?window=${windowSec}`);
     const d = await r.json();
     const dot = document.getElementById("statusDot");
     dot.classList.toggle("down", !d.connected);
-    document.getElementById("targetPill").textContent = d.target;
-    document.getElementById("metaInfo").textContent = `scrape ${d.scrape_ms} ms · ${d.samples_buffered} pts`;
+    const tp = document.getElementById("targetPill");
+    if (d.hide_target) {
+      tp.style.display = "none";
+    } else {
+      tp.style.display = "";
+      tp.textContent = d.target;
+    }
+    const spanTxt = d.history_span_s ? ` · ${fmtSpan(d.history_span_s)} buf` : "";
+    document.getElementById("metaInfo").textContent = `scrape ${d.scrape_ms} ms · ${d.samples_buffered} pts${spanTxt}`;
 
     const banner = document.getElementById("errBanner");
     if (!d.connected && d.last_error) {
@@ -1240,6 +1638,8 @@ async function refresh() {
 
     const L = d.latest;
     if (!L) return;
+    const W = d.window_summary || {};
+    const winLbl = fmtWin(windowSec);
 
     const mp = document.getElementById("modePill");
     const mode = L.narrow_active == null ? "Dual-mode unavailable" :
@@ -1249,21 +1649,79 @@ async function refresh() {
       L.narrow_active ? "mode-pill mode-narrow" : "mode-pill mode-wide";
 
     document.getElementById("kDecode").textContent = fmtNum(L.decode_tps, 0);
-    document.getElementById("kDecodeSub").textContent = `${fmtNum(L.decode_steps_s, 1)} dec steps/s`;
+    document.getElementById("kDecodeSub").textContent = (W.points >= 2 && W.decode_tps_avg !== null && W.decode_tps_avg !== undefined)
+      ? `${fmtNum(L.decode_steps_s, 1)} dec/s · ${winLbl} avg ${fmtNum(W.decode_tps_avg, 0)}`
+      : `${fmtNum(L.decode_steps_s, 1)} dec steps/s · fleet`;
+    document.getElementById("kDecodeLane").textContent = L.decode_tps_per_lane !== null && L.decode_tps_per_lane !== undefined
+      ? `${fmtNum(L.decode_tps_per_lane, 1)} tok/s`
+      : "—";
+    document.getElementById("kDecodeLaneSub").textContent = L.active_lanes > 0
+      ? `across ${fmtInt(L.active_lanes)} active lanes`
+      : "idle (0 active lanes)";
     document.getElementById("kPrefill").textContent = fmtNum(L.prefill_tps, 0);
-    document.getElementById("kPrefillSub").textContent = `cached ${fmtPct(L.cached_share_pct)}`;
+    document.getElementById("kPrefillSub").textContent = (W.points >= 2 && W.prefill_tps_avg !== null && W.prefill_tps_avg !== undefined)
+      ? `cached ${fmtPct(L.cached_share_pct)} · ${winLbl} avg ${fmtNum(W.prefill_tps_avg, 0)}`
+      : `cached ${fmtPct(L.cached_share_pct)}`;
     document.getElementById("kConc").textContent = `${fmtInt(L.active_requests)} / ${fmtInt(L.queue_depth)}`;
     document.getElementById("kConcSub").textContent = `lanes ${fmtInt(L.active_lanes)} · ${fmtNum(L.req_rate, 2)} req/s`;
     document.getElementById("kTtft").textContent = `${fmtNum(L.ttft_p50_ms, 1)} / ${fmtNum(L.ttft_p95_ms, 1)} ms`;
     document.getElementById("kTtftSub").textContent = `p99 ${fmtNum(L.ttft_p99_ms, 1)} ms`;
     document.getElementById("kItl").textContent = `${fmtNum(L.itl_p50_ms, 1)} / ${fmtNum(L.itl_p95_ms, 1)} ms`;
     document.getElementById("kItlSub").textContent = `p99 ${fmtNum(L.itl_p99_ms, 1)} ms`;
-    document.getElementById("kSpec").textContent = `${fmtNum(L.tok_per_spec, 2)} tok/step`;
-    document.getElementById("kSpecSub").textContent = `SA ${fmtPct(L.sa_accept_pct)} (cum ${fmtPct(L.sa_accept_cum_pct)})`;
+    document.getElementById("kSpec").textContent = `${fmtNum(L.tok_per_lane_step, 2)} tok/lane/step`;
+    document.getElementById("kSpecSub").textContent = `${fmtNum(L.tok_per_spec, 1)} tok/launch · SA ${fmtPct(L.sa_accept_pct)}`;
     document.getElementById("kShadow").textContent = fmtPct(L.shadow_hit_pct);
     document.getElementById("kShadowSub").textContent = `${L.shadow_mode} · ${L.shadow_swaps} swaps · ${L.shadow_epochs} ep`;
-    document.getElementById("kKv").textContent = fmtPct(L.kv_used_pct);
-    document.getElementById("kKvBar").style.width = `${Math.min(100, L.kv_used_pct || 0)}%`;
+    const pageTok = d.kv_page_tokens || null;
+    const pageBytes = d.kv_page_bytes || null;
+    const fmtPagesCap = (used, cap) => {
+      if (cap === null || cap === undefined) return "—";
+      const base = `${fmtInt(used)} / ${fmtInt(cap)} pg`;
+      const extras = [];
+      if (pageBytes) {
+        const uG = (used * pageBytes) / (1024 ** 3);
+        const cG = (cap * pageBytes) / (1024 ** 3);
+        extras.push(`${fmtNum(uG, 1)}/${fmtNum(cG, 1)} GiB`);
+      }
+      if (pageTok) {
+        const uM = (used * pageTok) / 1e6;
+        const cM = (cap * pageTok) / 1e6;
+        extras.push(`${fmtNum(uM, 2)}/${fmtNum(cM, 2)}M tok`);
+      }
+      return extras.length ? `${base} (${extras.join(" · ")})` : base;
+    };
+    const fmtSinglePages = (pages) => {
+      if (pages === null || pages === undefined) return "—";
+      const extras = [];
+      if (pageBytes) extras.push(`${fmtNum((pages * pageBytes) / (1024 ** 3), 1)} GiB`);
+      if (pageTok) extras.push(`${fmtNum((pages * pageTok) / 1e6, 2)}M tok`);
+      return extras.length ? `${fmtInt(pages)} pg (${extras.join(" · ")})` : `${fmtInt(pages)} pg`;
+    };
+    const vramPct = L.kv_vram_used_pct !== null && L.kv_vram_used_pct !== undefined ? L.kv_vram_used_pct : L.kv_used_pct;
+    const totalPct = L.vmm_active
+      ? (L.kv_total_used_pct !== null && L.kv_total_used_pct !== undefined ? L.kv_total_used_pct : L.kv_used_pct)
+      : vramPct;
+    document.getElementById("kKv").textContent = fmtPct(totalPct);
+    const kvTokEl = document.getElementById("kKvTok");
+    if (pageTok && L.kv_total_cap_pages) {
+      kvTokEl.style.display = "block";
+      kvTokEl.textContent = `${fmtNum((L.kv_total_used_pages * pageTok) / 1e6, 1)} / ${fmtNum((L.kv_total_cap_pages * pageTok) / 1e6, 1)}M tok`;
+    } else {
+      kvTokEl.style.display = "none";
+      kvTokEl.textContent = "";
+    }
+    document.getElementById("kKvBar").style.width = `${Math.min(100, vramPct || 0)}%`;
+    document.getElementById("kKvSub").textContent = `VRAM ${fmtPct(vramPct)} · ${fmtPagesCap(L.kv_vram_used_pages, L.kv_vram_cap_pages)}`;
+    const hostBarWrap = document.getElementById("kKvHostBarWrap");
+    const hostSub = document.getElementById("kKvHostSub");
+    if (L.vmm_active) {
+      hostBarWrap.style.display = "block";
+      document.getElementById("kKvHostBar").style.width = `${Math.min(100, L.vmm_host_used_pct || 0)}%`;
+      hostSub.textContent = `Host ${fmtPct(L.vmm_host_used_pct)} · ${fmtPagesCap(L.vmm_host_used_pages, L.vmm_host_cap_pages)}`;
+    } else {
+      hostBarWrap.style.display = "none";
+      hostSub.textContent = "Host offload: off (0 pg configured)";
+    }
     const errEl = document.getElementById("kErr");
     errEl.textContent = `${fmtInt(L.errors_total)} / ${fmtInt(L.queue_rejects)}`;
     errEl.className = (L.errors_total > 0 || L.queue_rejects > 0) ? "val c-red" : "val c-green";
@@ -1313,7 +1771,7 @@ async function refresh() {
       ["Oracle Uniform (K=1/2/4/8/16)", fmtCurve([L.shadow_oracle_u1_pct, L.shadow_oracle_u2_pct, L.shadow_oracle_u4_pct, L.shadow_oracle_u8_pct, L.shadow_oracle_u16_pct])],
       ["Oracle Elastic (Kavg=1/2/4/8)", fmtCurve([L.shadow_oracle_e1_pct, L.shadow_oracle_e2_pct, L.shadow_oracle_e4_pct, L.shadow_oracle_e8_pct])],
       ["Refresh Epochs", fmtInt(L.shadow_epochs)],
-      ["Swaps Applied", fmtInt(L.shadow_swaps)],
+      ["Swaps Applied", (W.points >= 2 && W.shadow_swaps_delta > 0) ? `${fmtInt(L.shadow_swaps)} (+${fmtInt(W.shadow_swaps_delta)} / ${winLbl})` : fmtInt(L.shadow_swaps)],
       ["P2P Swap Traffic", `${fmtNum(L.shadow_p2p_mb, 1)} MB`],
     ]);
 
@@ -1331,25 +1789,40 @@ async function refresh() {
       ["Rebalance Reasons", fmtMap(b.rebalance_reasons)],
     ]);
 
-    const vmmTierStr = (L.vmm_host_cap_pages !== null || L.vmm_vram_cap_pages !== null)
-      ? `VRAM ${fmtInt(L.vmm_vram_used_pages)}/${fmtInt(L.vmm_vram_cap_pages)} (${fmtPct(L.vmm_vram_used_pct)}) · Host ${fmtInt(L.vmm_host_used_pages)}/${fmtInt(L.vmm_host_cap_pages)} (${fmtPct(L.vmm_host_used_pct)})`
-      : "inactive";
+    const dpWorld = (d.health && d.health.parallelism && d.health.parallelism.dp_world_size) || 1;
+    const peakLabel = (dpWorld > 1 || (L.kv_water_pages > 0 && L.kv_water_pages < L.kv_vram_used_pages)) ? "peak/rank" : "peak";
+    const kvTotalStr = L.vmm_active
+      ? `${fmtPagesCap(L.kv_total_used_pages, L.kv_total_cap_pages)} (${fmtPct(L.kv_total_used_pct)})`
+      : `${fmtPagesCap(L.kv_used_pages, L.kv_cap_pages)} (${fmtPct(L.kv_used_pct)}) · VRAM only`;
+    const vramPoolStr = `${fmtPagesCap(L.kv_vram_used_pages, L.kv_vram_cap_pages)} (${fmtPct(vramPct)}) · free ${fmtInt(L.kv_vram_free_pages)} · ${peakLabel} ${fmtInt(L.kv_water_pages)}`;
+    const hostTierStr = L.vmm_active
+      ? `${fmtPagesCap(L.vmm_host_used_pages, L.vmm_host_cap_pages)} (${fmtPct(L.vmm_host_used_pct)}) · free ${fmtInt(L.vmm_host_free_pages)} pg`
+      : "Off — 0 pg configured (EMBER_KV_HOST_VMM_GIB=0)";
     setRows("tKv", [
-      ["VRAM KV Pool (used/cap/water)", `${fmtInt(L.kv_used_pages)} / ${fmtInt(L.kv_cap_pages)} (wm ${fmtInt(L.kv_water_pages)})`],
+      ["Total KV Cache (VRAM + Host)", kvTotalStr],
+      ["VRAM KV Tier (used / cap)", vramPoolStr],
+      ["Host-RAM KV Offload (VMM)", hostTierStr],
+      ["Host-RAM Spilled / Promoted", `${fmtInt(L.vmm_demoted_pages)} / ${fmtInt(L.vmm_promoted_pages)} pg (${fmtNum(L.vmm_demoted_mb, 1)} / ${fmtNum(L.vmm_promoted_mb, 1)} MB PCIe)`],
+      ["VMM D2D / Async / Ret / Fail", `${fmtNum(L.vmm_d2d_mb, 1)} MB · ${fmtInt(L.vmm_async_migrations)} async · ${fmtInt(L.vmm_displaced_retired)} ret · ${fmtInt(L.vmm_failures)} fail`],
       ["Prefix Cache Hit %", fmtPct(L.prefix_hit_pct)],
       ["Prefix Refused Restores / Snaps", `${fmtInt(L.prefix_refused_restores)} / ${fmtInt(L.prefix_refused_snapshots)}`],
       ["Prefix Refusals (by reason)", fmtMap(b.prefix_refusals)],
+      ["Keep-Alive Reused / Closed", `${fmtInt(L.keep_alive_reused)} / ${fmtInt(L.keep_alive_closed)}`],
+      ["Prefix Guard 409 Rejects", fmtInt(L.prefix_guard_rejects)],
+      ["Continuation Anchors / Delta Saved", `${fmtInt(L.anchors_active)} / ${fmtInt(L.continuation_delta_saved)} tok`],
+      ["Quarantined Unmapped Graphs", fmtInt(L.quarantined_graphs)],
+      ["Host Prompt / Raw Prefix Cache", `${fmtNum(L.prompt_token_cache_mb, 1)} / ${fmtNum(L.prompt_token_cache_limit_mb, 0)} MB · ${fmtNum(L.raw_prefix_cache_mb, 1)} / ${fmtNum(L.raw_prefix_cache_limit_mb, 0)} MB`],
       ["BAR1 P2P Hydration Hits / Att", `${fmtInt(L.p2p_hydr_hits)} / ${fmtInt(L.p2p_hydr_attempts)} (${fmtNum(L.p2p_hydr_mb, 1)} MB)`],
       ["P2P Recompute Avoided", `${fmtNum(L.p2p_recomp_saved_m, 2)} M tokens`],
       ["P2P Hydration Declines", fmtMap(b.p2p_hydration_declines)],
-      ["Host-NUMA VMM Tier (VRAM / Host)", vmmTierStr],
-      ["Host-NUMA VMM Demote / Promote", `${fmtInt(L.vmm_demoted_pages)} / ${fmtInt(L.vmm_promoted_pages)} pg (${fmtNum(L.vmm_demoted_mb, 1)}/${fmtNum(L.vmm_promoted_mb, 1)} MB)`],
-      ["VMM D2D / Async / Ret / Fail", `${fmtNum(L.vmm_d2d_mb, 1)} MB · ${fmtInt(L.vmm_async_migrations)} async · ${fmtInt(L.vmm_displaced_retired)} ret · ${fmtInt(L.vmm_failures)} fail`],
       ["Overflow Rows (VRAM / Host)", `${fmtInt(L.overflow_vram_rows)} / ${fmtInt(L.overflow_host_rows)} (cap ${fmtInt(L.overflow_host_cap)})`],
     ]);
 
     setRows("tSpec", [
-      ["Tokens / Spec Launch", fmtNum(L.tok_per_spec, 2)],
+      ["Decode / Lane (live)", L.decode_tps_per_lane !== null && L.decode_tps_per_lane !== undefined ? `${fmtNum(L.decode_tps_per_lane, 1)} tok/s/lane (${fmtNum(L.decode_tps, 0)} / ${fmtInt(L.active_lanes)} lanes)` : "—"],
+      ["Window Avg Dec / Pre (pk)", (W.points >= 2 && W.decode_tps_avg !== null && W.decode_tps_avg !== undefined) ? `${winLbl}: ${fmtNum(W.decode_tps_avg, 0)} / ${fmtNum(W.prefill_tps_avg, 0)} tok/s (pk ${fmtNum(W.decode_tps_max, 0)})` : "—"],
+      ["Tokens / Lane / Step (MTP+SA)", `${fmtNum(L.tok_per_lane_step, 2)} tok/lane/step`],
+      ["Tokens / Batch Launch (all lanes)", `${fmtNum(L.tok_per_spec, 2)} tok/launch`],
       ["Tokens / Packed Row", fmtNum(L.tok_per_row, 3)],
       ["SA-16 Accepted / Draft", `${fmtInt(L.sa_acc_total)} / ${fmtInt(L.sa_draft_total)} (${fmtPct(L.sa_accept_cum_pct)})`],
       ["SA-16 Triggered / H2D", `${fmtNum(L.sa_trig_s, 1)}/s · ${fmtNum(L.sa_h2d_kbs, 1)} KB/s`],
@@ -1377,7 +1850,7 @@ document.querySelectorAll(".btn[data-win]").forEach(btn => {
     document.querySelectorAll(".btn[data-win]").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     windowSec = Number(btn.dataset.win);
-    refresh();
+    refresh(true);
   });
 });
 
@@ -1391,7 +1864,7 @@ document.getElementById("rawToggleBtn").addEventListener("click", (e) => {
   rawOpen = !rawOpen;
   document.getElementById("rawPanel").style.display = rawOpen ? "block" : "none";
   e.target.classList.toggle("active", rawOpen);
-  if (rawOpen) refresh();
+  if (rawOpen) refresh(true);
 });
 
 document.getElementById("rawFilter").addEventListener("input", renderRaw);
@@ -1468,7 +1941,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bind", default="127.0.0.1", help="Local bind address (default: 127.0.0.1).")
     p.add_argument("--port", type=int, default=8099, help="Local HTTP port (default: 8099).")
     p.add_argument("--interval", type=float, default=1.0, help="Scrape interval in seconds (default: 1.0).")
-    p.add_argument("--history", type=int, default=1800, help="Max buffered samples (default: 1800 = 30 min at 1s).")
+    p.add_argument("--history", type=int, default=3600, help="Max full-res buffered samples (default: 3600 = 1h at 1s).")
+    p.add_argument(
+        "--archive-hours",
+        type=float,
+        default=24.0,
+        help="Long-horizon downsampled history window in hours for 1h–24h views (default: 24.0; 0 disables).",
+    )
+    p.add_argument(
+        "--archive-interval",
+        type=float,
+        default=30.0,
+        help="Sampling stride in seconds for long-horizon archive points (default: 30.0).",
+    )
     p.add_argument(
         "--quantile-window",
         type=float,
@@ -1476,6 +1961,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Rolling window in seconds for TTFT/ITL/step quantiles and rates (default: 60).",
     )
     p.add_argument("--api-key", default=None, help="Optional Bearer token if Ember runs with --api-key.")
+    p.add_argument(
+        "--display-target",
+        default=None,
+        help="Optional display label shown in the Mission Control header instead of --target (e.g. for public captures).",
+    )
+    p.add_argument(
+        "--hide-target",
+        action="store_true",
+        help="Hide the target URL pill in the Mission Control header.",
+    )
+    p.add_argument(
+        "--page-tokens",
+        type=int,
+        default=None,
+        help="Optional tokens per KV page (e.g. 128) to display KV capacities in M tokens alongside pages.",
+    )
+    p.add_argument(
+        "--page-bytes",
+        type=int,
+        default=None,
+        help="Optional bytes per KV page to display KV capacities in GiB alongside pages.",
+    )
     return p
 
 
@@ -1487,6 +1994,12 @@ def main(argv: list[str] | None = None) -> int:
         max_samples=args.history,
         quantile_window_s=args.quantile_window,
         api_key=args.api_key,
+        page_tokens=args.page_tokens,
+        page_bytes=args.page_bytes,
+        archive_hours=args.archive_hours,
+        archive_interval_s=args.archive_interval,
+        display_target=args.display_target,
+        hide_target=args.hide_target,
     )
     collector.poll_once()
     collector.start()

@@ -639,19 +639,19 @@ pub(crate) fn map_declared_planes(
                             // Reserve owning-GPU MMU page-table headroom (`~2 MiB / GiB`
                             // of Host-NUMA VMM) out of the VRAM KV budget so mapping
                             // Host-NUMA VMM first never erodes `POST_GRAPH_FREE_MARGIN`.
-                            let mmu_pt_reserve = super::vmm_tier::host_vmm_mmu_pt_reserve_bytes(
-                                host_vmm_cfg.host_budget_bytes,
-                                gran,
-                            );
-                            let vram_kv_budget = raw_vram_kv_budget.saturating_sub(mmu_pt_reserve);
+                            // Size that holdback to the Host-NUMA bytes actually
+                            // planned so an unreachable host budget does not hold
+                            // hot KV pages back.
                             let pt_reach = super::layout::vmm_physical_page_reach(plan);
-                            if let Some(tier_plan) = super::vmm_tier::plan_two_tier_vmm_extension(
-                                &layout.entries,
-                                vram_kv_budget,
-                                pt_reach,
-                                host_vmm_cfg,
-                                gran,
-                            )? {
+                            if let Some((tier_plan, mmu_pt_reserve)) =
+                                super::vmm_tier::plan_two_tier_vmm_extension_with_mmu_pt_reserve(
+                                    &layout.entries,
+                                    raw_vram_kv_budget,
+                                    pt_reach,
+                                    host_vmm_cfg,
+                                    gran,
+                                )?
+                            {
                                 struct CudaVmmMapper<'a> {
                                     cuda: &'a ember_cuda::Cuda,
                                     boot: &'a mut BootClear,
@@ -733,8 +733,8 @@ pub(crate) fn map_declared_planes(
                                         const GIB: f64 = (1u64 << 30) as f64;
                                         let budget_mode = if auto_requested {
                                             format!(
-                                                " [auto={} GiB/rank]",
-                                                host_vmm_cfg.host_budget_bytes >> 30
+                                                " [auto={:.2} GiB/rank]",
+                                                host_vmm_cfg.host_budget_bytes as f64 / GIB
                                             )
                                         } else {
                                             String::new()
@@ -778,12 +778,17 @@ pub(crate) fn map_declared_planes(
                                     .map(|e| ((e.declared / gran) * gran) / e.unit_bytes)
                                     .min()
                                     .unwrap_or(0);
+                                let mmu_pt_reserve = super::vmm_tier::host_vmm_mmu_pt_reserve_bytes(
+                                    host_vmm_cfg.host_budget_bytes,
+                                    gran,
+                                );
                                 serve_out!(
                                     "[    NOTE  ] Cache.  {rank_prefix}Host-NUMA VMM planner stayed pure VRAM \
-                                     (host_budget={} MiB, vram_kv={} MiB, kv_planes={}, baseline_pages={}, \
-                                     max_reserved_pages={}, pt_reach={}, gran={} KiB)",
+                                     (host_budget={} MiB, raw_vram_kv={} MiB, mmu_pt_reserve={} MiB, \
+                                     kv_planes={}, baseline_pages={}, max_reserved_pages={}, pt_reach={}, gran={} KiB)",
                                     host_vmm_cfg.host_budget_bytes / (1024 * 1024),
-                                    vram_kv_budget / (1024 * 1024),
+                                    raw_vram_kv_budget / (1024 * 1024),
+                                    mmu_pt_reserve / (1024 * 1024),
                                     kv_count,
                                     declared.pages,
                                     min_reserved_pages,

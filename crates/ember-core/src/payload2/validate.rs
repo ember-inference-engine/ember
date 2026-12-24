@@ -8,6 +8,215 @@ pub use super::facts::{
     NARROW_GRAPH_PREFIX,
 };
 
+const CP4_TERMINAL_PREFIX: &str = "cp4_terminal_prefill";
+const COEXEC_CP2_PREFILL: &str = "coexec_cp2_prefill";
+const COEXEC_PACKED_TERMINAL_FAMILY: &str = "coexec_packed_terminal_prefill";
+const COEXEC_PACKED_TERMINAL_PREFIX: &str = "coexec_packed_terminal_prefill-";
+
+/// Parse a wide single-strip packed co-execution terminal graph name
+/// `coexec_packed_terminal_prefill-b{B}-w{W}-p{P}[-no-mtp]` (`recipes#92`),
+/// returning `(batch, width, packed)` only when the geometry is valid
+/// (`B > 1`, `W > 0`, `W <= P <= B * W`).
+#[must_use]
+pub fn parse_coexec_packed_terminal_prefill(name: &str) -> Option<(u64, u64, u64)> {
+    let rest = name.strip_prefix(COEXEC_PACKED_TERMINAL_PREFIX)?;
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    let mut parts = rest.split('-');
+    let parse_dim = |seg: &str, tag: char| -> Option<u64> {
+        let digits = seg.strip_prefix(tag)?;
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse::<u64>().ok()
+    };
+    let batch = parse_dim(parts.next()?, 'b')?;
+    let width = parse_dim(parts.next()?, 'w')?;
+    let packed = parse_dim(parts.next()?, 'p')?;
+    if parts.next().is_some()
+        || batch <= 1
+        || width == 0
+        || packed < width
+        || packed > batch.saturating_mul(width)
+    {
+        return None;
+    }
+    Some((batch, width, packed))
+}
+
+/// Global token capacity of a wide CP4 closing sample, not the per-rank shard.
+/// Unlike ordinary CP prefill, only the two signed terminal rungs are served.
+#[must_use]
+pub fn cp4_terminal_prefill_capacity(name: &str) -> Option<usize> {
+    let tail = name.strip_prefix(CP4_TERMINAL_PREFIX)?;
+    match tail.strip_suffix("-no-mtp").unwrap_or(tail) {
+        "2048" => Some(2048),
+        "4096" => Some(4096),
+        _ => None,
+    }
+}
+
+/// Whether `name` belongs to Ember's wide-only DP-EP co-execution or CP prefill
+/// families (never allowed with a `narrow-` prefix).
+#[inline]
+pub(super) fn is_wide_coexec_or_cp_prefill_name(name: &str) -> bool {
+    name.starts_with("coexec_prefill")
+        || name.starts_with("coexec_terminal_prefill")
+        || name.starts_with(COEXEC_PACKED_TERMINAL_FAMILY)
+        || name.starts_with(COEXEC_CP2_PREFILL)
+        || name.starts_with("cp4_prefill")
+        || name.starts_with(CP4_TERMINAL_PREFIX)
+        || name.starts_with("cp2_prefill")
+}
+
+fn parse_coexec_prefill_capacity(rest: &str) -> Option<u64> {
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<u64>().ok()?;
+    (cap > 0).then_some(cap)
+}
+
+fn parse_cp_prefill_capacity(rest: &str, cp_group: u64) -> Option<u64> {
+    let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = rest.parse::<u64>().ok()?;
+    let align = 2 * cp_group;
+    (cap > 0 && cap.is_multiple_of(align)).then_some(cap)
+}
+
+/// Validate Ember's wide-only co-execution and CP prefill execution descriptors.
+/// Returns `Ok(true)` when `name` belonged to one of those families and passed.
+pub(super) fn validate_wide_coexec_or_cp_capacity(
+    name: &str,
+    kind: &str,
+    batch: u64,
+    tokens: u64,
+    packed: u64,
+) -> Result<bool> {
+    if name.starts_with(COEXEC_PACKED_TERMINAL_FAMILY) {
+        let Some((name_batch, name_width, name_packed)) =
+            parse_coexec_packed_terminal_prefill(name)
+        else {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must follow {COEXEC_PACKED_TERMINAL_PREFIX}b{{B}}-w{{W}}-p{{P}}[-no-mtp]"
+            )));
+        };
+        if kind != "terminal_prefill" {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind \"terminal_prefill\", got {kind:?}"
+            )));
+        }
+        if batch != name_batch || tokens != name_width || packed != name_packed {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with name geometry \
+                 (b{name_batch}-w{name_width}-p{name_packed})"
+            )));
+        }
+        return Ok(true);
+    }
+    let coexec = if name.starts_with("coexec_terminal_prefill") {
+        let capacity = crate::contract::coexec_terminal_prefill_capacity(name).ok_or_else(|| {
+            Error::Manifest(format!(
+                "execution graph {name} must follow coexec_terminal_prefill{{256,512,1024}}[-no-mtp]"
+            ))
+        })?;
+        Some(("terminal_prefill", capacity as u64))
+    } else if let Some(rest) = name.strip_prefix("coexec_prefill") {
+        let capacity = parse_coexec_prefill_capacity(rest).ok_or_else(|| {
+            Error::Manifest(format!(
+                "execution graph {name} must follow coexec_prefill{{T}}[-no-mtp]"
+            ))
+        })?;
+        Some(("prefill", capacity))
+    } else {
+        None
+    };
+    if let Some((expected, name_tokens)) = coexec {
+        if kind != expected {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind {expected:?}, got {kind:?}"
+            )));
+        }
+        if batch != 1 || tokens != name_tokens || packed != 0 {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with coexec_{expected} geometry \
+                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
+            )));
+        }
+        return Ok(true);
+    }
+    let cp = if name.starts_with(CP4_TERMINAL_PREFIX) {
+        let capacity = cp4_terminal_prefill_capacity(name).ok_or_else(|| {
+            Error::Manifest(format!(
+                "execution graph {name} must follow {CP4_TERMINAL_PREFIX}{{2048,4096}}[-no-mtp]"
+            ))
+        })?;
+        Some((CP4_TERMINAL_PREFIX, "terminal_prefill", capacity as u64))
+    } else if let Some((cp_group, prefix, rest)) = name
+        .strip_prefix("cp4_prefill")
+        .map(|r| (4u64, "cp4_prefill", r))
+        .or_else(|| {
+            name.strip_prefix("cp2_prefill")
+                .map(|r| (2u64, "cp2_prefill", r))
+        })
+        .or_else(|| {
+            name.strip_prefix(COEXEC_CP2_PREFILL)
+                .map(|r| (2u64, COEXEC_CP2_PREFILL, r))
+        })
+    {
+        let Some(name_tokens) = parse_cp_prefill_capacity(rest, cp_group) else {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must follow {prefix}{{T}}[-no-mtp] with T > 0 divisible by {}",
+                2 * cp_group
+            )));
+        };
+        Some((prefix, "prefill", name_tokens))
+    } else {
+        None
+    };
+    if let Some((prefix, expected_kind, name_tokens)) = cp {
+        if kind != expected_kind {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} must declare kind {expected_kind:?}, got {kind:?}"
+            )));
+        }
+        if batch != 1 || tokens != name_tokens || packed != 0 {
+            return Err(Error::Manifest(format!(
+                "execution graph {name} descriptor (batch_capacity {batch}, token_capacity {tokens}, \
+                 packed_token_capacity {packed}) disagrees with {prefix} geometry \
+                 (batch_capacity 1, token_capacity {name_tokens}, packed_token_capacity 0)"
+            )));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Required semantic `GraphOperation` for Ember's wide-only bilateral execution
+/// / semantic contract families (`cp4_terminal_prefill`, `coexec_cp2_prefill`,
+/// `coexec_terminal_prefill`, `coexec_packed_terminal_prefill`).
+#[inline]
+pub(super) fn required_wide_ember_semantic_op(name: &str) -> Option<u64> {
+    if name.starts_with(CP4_TERMINAL_PREFIX)
+        || name.starts_with("coexec_terminal_prefill")
+        || name.starts_with(COEXEC_PACKED_TERMINAL_FAMILY)
+    {
+        Some(crate::contract::TERMINAL_PREFILL)
+    } else if name.starts_with(COEXEC_CP2_PREFILL) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 /// Strip [`NARROW_GRAPH_PREFIX`] when `name` names a served graph inside the
 /// embedded TP-Attention + EP-MoE narrow graph family.
 ///
@@ -15,15 +224,10 @@ pub use super::facts::{
 /// existing unprefixed serving path.
 #[must_use]
 pub fn strip_narrow_graph_prefix(name: &str) -> Option<&str> {
+    // Classify the full spelling: a served wide-only tail (CP or co-exec)
+    // does not imply that the embedded narrow catalog can execute it.
     let tail = name.strip_prefix(NARROW_GRAPH_PREFIX)?;
-    if tail.starts_with(NARROW_GRAPH_PREFIX)
-        || tail.starts_with("coexec_prefill")
-        || tail.starts_with("cp4_")
-        || tail.starts_with("cp2_")
-    {
-        return None;
-    }
-    is_served_graph_name(tail).then_some(tail)
+    is_served_graph_name(name).then_some(tail)
 }
 
 /// Strip either [`NARROW_GRAPH_PREFIX`] or a CP sharded-KV decode prefix
@@ -145,6 +349,31 @@ impl Payload2 {
                     "frontend asset {} must use its whole signed payload",
                     plan.name
                 )));
+            }
+        }
+
+        // A terminal CP4 step samples in lockstep. A signed operation on its
+        // own cannot authorize a larger chunk, a different group, or a rank
+        // without the corresponding executable.
+        for graph in &self.contract.graphs {
+            let Some(tokens) = cp4_terminal_prefill_capacity(&graph.name) else {
+                continue;
+            };
+            if !self.parallelism.supports_cp_group(4)
+                || tokens > self.parallelism.ep_cp_prefill_max_tokens()
+            {
+                return Err(Error::Manifest(format!(
+                    "graph {} requires signed CP4 prefill capacity of at least {tokens} tokens",
+                    graph.name
+                )));
+            }
+            for view in &self.rank_views {
+                if !view.directory.graphs.iter().any(|g| g.name == graph.name) {
+                    return Err(Error::Manifest(format!(
+                        "rank {} lacks CP4 terminal executable {}",
+                        view.rank, graph.name
+                    )));
+                }
             }
         }
 

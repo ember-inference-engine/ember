@@ -23,6 +23,7 @@ use crate::dual_mode::rebalance::WIDE_REBALANCE_REASON_LABELS;
 use crate::dual_mode::runtime::{
     DualModeWorldState, WidePeerHydrationDeclineReason, WidePeerHydrationStatsSnapshot,
 };
+use crate::dual_mode::shadow_eplb::ratio_bps;
 use crate::dual_mode::ExecutionMode;
 use crate::protocols::{push_f64_fixed6_str, push_json_f64_str, push_u64_str};
 use crate::serve::dp_ep_wave::{WideRebalanceStats, WideRebalanceWorld};
@@ -110,6 +111,8 @@ pub(crate) struct PhaseCounters {
     shadow_refresh_epochs: AtomicU64,
     shadow_swaps_applied: AtomicU64,
     shadow_swap_p2p_bytes: AtomicU64,
+    shadow_refresh_elapsed_us_total: AtomicU64,
+    shadow_last_refresh_elapsed_us: AtomicU64,
     shadow_probe_graphs_patched: AtomicU64,
     shadow_probe_nodes_patched: AtomicU64,
     shadow_route_launches: AtomicU64,
@@ -204,6 +207,8 @@ impl PhaseCounters {
                     self.shadow_refresh_epochs.load(Ordering::Relaxed),
                     self.shadow_swaps_applied.load(Ordering::Relaxed),
                     self.shadow_swap_p2p_bytes.load(Ordering::Relaxed),
+                    self.shadow_refresh_elapsed_us_total.load(Ordering::Relaxed),
+                    self.shadow_last_refresh_elapsed_us.load(Ordering::Relaxed),
                     self.shadow_probe_graphs_patched.load(Ordering::Relaxed),
                     self.shadow_probe_nodes_patched.load(Ordering::Relaxed),
                     self.shadow_route_launches.load(Ordering::Relaxed),
@@ -346,6 +351,20 @@ impl PhaseCounters {
             .store(swap_p2p_bytes, Ordering::Relaxed);
     }
 
+    /// Record the wall-clock duration of one completed (committed or safely
+    /// rolled back) shadow EPLB refresh epoch, in microseconds. Skip epochs
+    /// (`elapsed_us == 0`) are ignored so the cumulative denominator only
+    /// counts time spent attempting refresh, including quiesce and rollback.
+    #[inline]
+    pub(crate) fn record_shadow_refresh_timing(&self, elapsed_us: u64) {
+        if elapsed_us > 0 {
+            self.shadow_last_refresh_elapsed_us
+                .store(elapsed_us, Ordering::Relaxed);
+            self.shadow_refresh_elapsed_us_total
+                .fetch_add(elapsed_us, Ordering::Relaxed);
+        }
+    }
+
     /// Record one rank-local CUDA graph patched with `nodes` shadow probe sites.
     #[inline]
     #[cfg_attr(not(test), allow(dead_code))]
@@ -423,10 +442,13 @@ impl PhaseCounters {
                 accepted_tokens: self.sa_tail_accepted_tokens.load(Ordering::Relaxed),
                 h2d_bytes: self.sa_tail_h2d_bytes.load(Ordering::Relaxed),
             });
-        let shadow = self
-            .shadow_armed
-            .load(Ordering::Acquire)
-            .then(|| ShadowMetricsSnapshot {
+        let shadow = if self.shadow_armed.load(Ordering::Acquire) {
+            let remote_routed_tokens = self.shadow_remote_routed_tokens.load(Ordering::Relaxed);
+            let hit_tokens = self.shadow_hit_tokens.load(Ordering::Relaxed);
+            let baseline_remote_sends = self.shadow_baseline_remote_sends.load(Ordering::Relaxed);
+            let eliminated_remote_sends =
+                self.shadow_eliminated_remote_sends.load(Ordering::Relaxed);
+            Some(ShadowMetricsSnapshot {
                 mode: self.shadow_mode.load(Ordering::Relaxed),
                 slots_per_rank: self.shadow_slots_per_rank.load(Ordering::Relaxed),
                 vram_bytes_per_rank: self.shadow_vram_bytes_per_rank.load(Ordering::Relaxed),
@@ -444,19 +466,31 @@ impl PhaseCounters {
                 refresh_epochs: self.shadow_refresh_epochs.load(Ordering::Relaxed),
                 swaps_applied: self.shadow_swaps_applied.load(Ordering::Relaxed),
                 swap_p2p_bytes: self.shadow_swap_p2p_bytes.load(Ordering::Relaxed),
+                remote_deflected_bps: u64::from(ratio_bps(hit_tokens, remote_routed_tokens)),
+                wire_sends_eliminated_bps: u64::from(ratio_bps(
+                    eliminated_remote_sends,
+                    baseline_remote_sends,
+                )),
+                refresh_elapsed_us_total: self
+                    .shadow_refresh_elapsed_us_total
+                    .load(Ordering::Relaxed),
+                last_refresh_elapsed_us: self
+                    .shadow_last_refresh_elapsed_us
+                    .load(Ordering::Relaxed),
                 probe_graphs_patched: self.shadow_probe_graphs_patched.load(Ordering::Relaxed),
                 probe_nodes_patched: self.shadow_probe_nodes_patched.load(Ordering::Relaxed),
                 route_launches: self.shadow_route_launches.load(Ordering::Relaxed),
                 routed_tokens: self.shadow_routed_tokens.load(Ordering::Relaxed),
                 native_local_tokens: self.shadow_native_local_tokens.load(Ordering::Relaxed),
-                remote_routed_tokens: self.shadow_remote_routed_tokens.load(Ordering::Relaxed),
-                hit_tokens: self.shadow_hit_tokens.load(Ordering::Relaxed),
-                baseline_remote_sends: self.shadow_baseline_remote_sends.load(Ordering::Relaxed),
+                remote_routed_tokens,
+                hit_tokens,
+                baseline_remote_sends,
                 actual_remote_sends: self.shadow_actual_remote_sends.load(Ordering::Relaxed),
-                eliminated_remote_sends: self
-                    .shadow_eliminated_remote_sends
-                    .load(Ordering::Relaxed),
-            });
+                eliminated_remote_sends,
+            })
+        } else {
+            None
+        };
         PhaseMetricsSnapshot {
             prefill_active_us: self.prefill_active_us.load(Ordering::Relaxed),
             decode_active_us: self.decode_active_us.load(Ordering::Relaxed),
@@ -511,6 +545,10 @@ pub(crate) struct ShadowMetricsSnapshot {
     pub(crate) refresh_epochs: u64,
     pub(crate) swaps_applied: u64,
     pub(crate) swap_p2p_bytes: u64,
+    pub(crate) remote_deflected_bps: u64,
+    pub(crate) wire_sends_eliminated_bps: u64,
+    pub(crate) refresh_elapsed_us_total: u64,
+    pub(crate) last_refresh_elapsed_us: u64,
     pub(crate) probe_graphs_patched: u64,
     pub(crate) probe_nodes_patched: u64,
     pub(crate) route_launches: u64,
@@ -521,6 +559,33 @@ pub(crate) struct ShadowMetricsSnapshot {
     pub(crate) baseline_remote_sends: u64,
     pub(crate) actual_remote_sends: u64,
     pub(crate) eliminated_remote_sends: u64,
+}
+
+impl ShadowMetricsSnapshot {
+    /// Wall-clock seconds of the most recent completed shadow EPLB refresh
+    /// epoch on this rank (`0` before the first epoch).
+    #[inline]
+    pub(crate) fn refresh_epoch_latency_seconds(&self) -> f64 {
+        self.last_refresh_elapsed_us as f64 / 1_000_000.0
+    }
+
+    /// Cumulative wall-clock seconds spent in completed shadow EPLB refresh
+    /// epochs on this rank.
+    #[inline]
+    pub(crate) fn refresh_elapsed_seconds_total(&self) -> f64 {
+        self.refresh_elapsed_us_total as f64 / 1_000_000.0
+    }
+
+    /// Committed payload per second of refresh attempts, not link bandwidth.
+    #[inline]
+    pub(crate) fn swap_p2p_mib_per_second(&self) -> f64 {
+        if self.refresh_elapsed_us_total == 0 {
+            0.0
+        } else {
+            (self.swap_p2p_bytes as f64 / (1u64 << 20) as f64)
+                / (self.refresh_elapsed_us_total as f64 / 1_000_000.0)
+        }
+    }
 }
 
 /// Pure-value snapshot of [`PhaseCounters`] captured into `MetricsLiveReadings`.
@@ -787,6 +852,8 @@ pub(crate) struct DualModeShadowWorldGauges {
     pub(crate) refresh_epochs: u64,
     pub(crate) swaps_applied: u64,
     pub(crate) swap_p2p_bytes: u64,
+    pub(crate) remote_deflected_bps: u64,
+    pub(crate) wire_sends_eliminated_bps: u64,
 }
 
 /// Pure-value snapshot of [`DualModeWorldState`] captured at `/metrics` time.
@@ -822,6 +889,8 @@ impl DualModeMetricsSnapshot {
             refresh_epochs: s.refresh_epoch,
             swaps_applied: s.total_swaps_applied,
             swap_p2p_bytes: s.total_swap_p2p_bytes,
+            remote_deflected_bps: u64::from(s.routing.remote_deflected_bps()),
+            wire_sends_eliminated_bps: u64::from(s.routing.wire_sends_eliminated_bps()),
         });
         Self {
             narrow_active: matches!(h.active_mode, ExecutionMode::Narrow),
@@ -865,6 +934,8 @@ fn resolve_shadow_metrics(
         s.refresh_epochs = w.refresh_epochs;
         s.swaps_applied = w.swaps_applied;
         s.swap_p2p_bytes = w.swap_p2p_bytes;
+        s.remote_deflected_bps = w.remote_deflected_bps;
+        s.wire_sends_eliminated_bps = w.wire_sends_eliminated_bps;
     }
     Some(s)
 }
@@ -962,7 +1033,7 @@ pub(crate) fn render_prometheus(
         );
         push_u64_str(body, sh.mode);
         body.push_str(
-            "\n# HELP ember_shadow_slots_per_rank Declared hot-expert shadow slots per rank per MoE layer.\n\
+            "\n# HELP ember_shadow_slots_per_rank Declared per-rank shadow slot cap for a MoE layer.\n\
              # TYPE ember_shadow_slots_per_rank gauge\n\
              ember_shadow_slots_per_rank ",
         );
@@ -980,7 +1051,7 @@ pub(crate) fn render_prometheus(
         );
         push_u64_str(body, sh.populated_slots);
         body.push_str(
-            "\n# HELP ember_shadow_total_slots Fleet-wide total shadow slots (num_layers * world_size * shadow_slots_per_rank).\n\
+            "\n# HELP ember_shadow_total_slots Fleet-wide shadow slots (world size times the sum of per-layer slots).\n\
              # TYPE ember_shadow_total_slots gauge\n\
              ember_shadow_total_slots ",
         );
@@ -1026,6 +1097,18 @@ pub(crate) fn render_prometheus(
             push_u64_str(body, sh.oracle_elastic_bps[i]);
         }
         body.push_str(
+            "\n# HELP ember_shadow_remote_deflected_bps Live remote routed token deflection rate in basis points (0..10000) for online adaptive shadow-expert EPLB.\n\
+             # TYPE ember_shadow_remote_deflected_bps gauge\n\
+             ember_shadow_remote_deflected_bps ",
+        );
+        push_u64_str(body, sh.remote_deflected_bps);
+        body.push_str(
+            "\n# HELP ember_shadow_wire_sends_eliminated_bps Live deduplicated remote PCIe Dispatch+Combine sends eliminated rate in basis points (0..10000) for online adaptive shadow-expert EPLB.\n\
+             # TYPE ember_shadow_wire_sends_eliminated_bps gauge\n\
+             ember_shadow_wire_sends_eliminated_bps ",
+        );
+        push_u64_str(body, sh.wire_sends_eliminated_bps);
+        body.push_str(
             "\n# HELP ember_shadow_refresh_epochs_total Completed online adaptive multi-rank shadow-expert EPLB refresh waves.\n\
              # TYPE ember_shadow_refresh_epochs_total counter\n\
              ember_shadow_refresh_epochs_total ",
@@ -1043,6 +1126,24 @@ pub(crate) fn render_prometheus(
              ember_shadow_swap_p2p_bytes_total ",
         );
         push_u64_str(body, sh.swap_p2p_bytes);
+        body.push_str(
+            "\n# HELP ember_shadow_refresh_epoch_latency_seconds Wall-clock seconds of the most recent completed online adaptive shadow-expert EPLB refresh epoch on this rank.\n\
+             # TYPE ember_shadow_refresh_epoch_latency_seconds gauge\n\
+             ember_shadow_refresh_epoch_latency_seconds ",
+        );
+        push_f64_fixed6_str(body, sh.refresh_epoch_latency_seconds());
+        body.push_str(
+            "\n# HELP ember_shadow_refresh_elapsed_seconds_total Cumulative wall-clock seconds spent in completed online adaptive shadow-expert EPLB refresh epochs on this rank.\n\
+             # TYPE ember_shadow_refresh_elapsed_seconds_total counter\n\
+             ember_shadow_refresh_elapsed_seconds_total ",
+        );
+        push_f64_fixed6_str(body, sh.refresh_elapsed_seconds_total());
+        body.push_str(
+            "\n# HELP ember_shadow_swap_p2p_mib_per_second Committed world swap payload in MiB per second spent in refresh attempts on this rank, including rollback.\n\
+             # TYPE ember_shadow_swap_p2p_mib_per_second gauge\n\
+             ember_shadow_swap_p2p_mib_per_second ",
+        );
+        push_f64_fixed6_str(body, sh.swap_p2p_mib_per_second());
         body.push_str(
             "\n# HELP ember_shadow_probe_graphs_patched Total CUDA graph instances patched with in-graph shadow routing probes across all ranks.\n\
              # TYPE ember_shadow_probe_graphs_patched gauge\n\
@@ -1308,6 +1409,16 @@ pub(crate) fn write_json_fields(
         push_u64_str(out, sh.swaps_applied);
         out.push_str(",\"ember_shadow_swap_p2p_bytes_total\":");
         push_u64_str(out, sh.swap_p2p_bytes);
+        out.push_str(",\"ember_shadow_remote_deflected_bps\":");
+        push_u64_str(out, sh.remote_deflected_bps);
+        out.push_str(",\"ember_shadow_wire_sends_eliminated_bps\":");
+        push_u64_str(out, sh.wire_sends_eliminated_bps);
+        out.push_str(",\"ember_shadow_refresh_epoch_latency_seconds\":");
+        push_json_f64_str(out, sh.refresh_epoch_latency_seconds());
+        out.push_str(",\"ember_shadow_refresh_elapsed_seconds_total\":");
+        push_json_f64_str(out, sh.refresh_elapsed_seconds_total());
+        out.push_str(",\"ember_shadow_swap_p2p_mib_per_second\":");
+        push_json_f64_str(out, sh.swap_p2p_mib_per_second());
         out.push_str(",\"ember_shadow_probe_graphs_patched\":");
         push_u64_str(out, sh.probe_graphs_patched);
         out.push_str(",\"ember_shadow_probe_nodes_patched\":");
@@ -1483,6 +1594,26 @@ pub(crate) fn render_json(
         map.insert(
             "ember_shadow_swap_p2p_bytes_total".into(),
             sh.swap_p2p_bytes.into(),
+        );
+        map.insert(
+            "ember_shadow_remote_deflected_bps".into(),
+            sh.remote_deflected_bps.into(),
+        );
+        map.insert(
+            "ember_shadow_wire_sends_eliminated_bps".into(),
+            sh.wire_sends_eliminated_bps.into(),
+        );
+        map.insert(
+            "ember_shadow_refresh_epoch_latency_seconds".into(),
+            sh.refresh_epoch_latency_seconds().into(),
+        );
+        map.insert(
+            "ember_shadow_refresh_elapsed_seconds_total".into(),
+            sh.refresh_elapsed_seconds_total().into(),
+        );
+        map.insert(
+            "ember_shadow_swap_p2p_mib_per_second".into(),
+            sh.swap_p2p_mib_per_second().into(),
         );
         map.insert(
             "ember_shadow_probe_graphs_patched".into(),
@@ -2090,6 +2221,13 @@ mod tests {
             96 * 17_694_720,
         );
         assert_ne!(m.phase.live_scrape_sig(), sig1);
+        let sig_before_timing = m.phase.live_scrape_sig();
+        // Skip epochs (`0` us) do not advance latency or the cumulative timer.
+        m.phase.record_shadow_refresh_timing(0);
+        assert_eq!(m.phase.live_scrape_sig(), sig_before_timing);
+        m.phase.record_shadow_refresh_timing(5_000);
+        m.phase.record_shadow_refresh_timing(15_000);
+        assert_ne!(m.phase.live_scrape_sig(), sig_before_timing);
 
         let prom = metrics_body(&m);
         for line in [
@@ -2108,9 +2246,14 @@ mod tests {
             "ember_shadow_oracle_elastic_k2_bps 3950\n",
             "ember_shadow_oracle_elastic_k4_bps 5600\n",
             "ember_shadow_oracle_elastic_k8_bps 7350\n",
+            "ember_shadow_remote_deflected_bps 2000\n",
+            "ember_shadow_wire_sends_eliminated_bps 1400\n",
             "ember_shadow_refresh_epochs_total 3\n",
             "ember_shadow_swaps_applied_total 96\n",
             "ember_shadow_swap_p2p_bytes_total 1698693120\n",
+            "ember_shadow_refresh_epoch_latency_seconds 0.015000\n",
+            "ember_shadow_refresh_elapsed_seconds_total 0.020000\n",
+            "ember_shadow_swap_p2p_mib_per_second 81000.000000\n",
             "ember_shadow_probe_graphs_patched 1\n",
             "ember_shadow_probe_nodes_patched 40\n",
             "ember_shadow_route_launches_total 40\n",
@@ -2155,6 +2298,105 @@ mod tests {
         assert_eq!(
             direct_parsed["ember_shadow_swap_p2p_bytes_total"],
             1_698_693_120
+        );
+        assert_eq!(direct_parsed["ember_shadow_remote_deflected_bps"], 2000);
+        assert_eq!(
+            direct_parsed["ember_shadow_wire_sends_eliminated_bps"],
+            1400
+        );
+        assert_eq!(
+            direct_parsed["ember_shadow_refresh_epoch_latency_seconds"],
+            0.015
+        );
+        assert_eq!(
+            direct_parsed["ember_shadow_refresh_elapsed_seconds_total"],
+            0.02
+        );
+        assert_eq!(
+            direct_parsed["ember_shadow_swap_p2p_mib_per_second"],
+            81_000.0
+        );
+    }
+
+    #[test]
+    fn shadow_world_routing_bps_overlay_uses_world_summary_and_keeps_local_latency() {
+        let m = Metrics::default();
+        m.phase.arm_shadow_metrics(
+            crate::dual_mode::shadow_eplb::EpShadowMode::Auto,
+            2,
+            1_504_113_920,
+            320,
+            320,
+        );
+        // Local fallback counters would read 20%/14%; the world overlay must win.
+        m.phase.record_shadow_probe_drain(
+            &crate::dual_mode::shadow_probe::ShadowProbeDrain {
+                route_launches: 1,
+                total_routed_tokens: 10,
+                native_local_tokens: 5,
+                remote_routed_tokens: 5,
+                shadow_hit_tokens: 1,
+                baseline_remote_sends: 50,
+                actual_remote_sends: 43,
+                eliminated_remote_sends: 7,
+                layer_hist_deltas: Vec::new(),
+            },
+            None,
+        );
+        m.phase.record_shadow_refresh_timing(25_000);
+        m.phase.update_shadow_world_gauges(
+            1_504_113_920,
+            320,
+            320,
+            3120,
+            crate::dual_mode::shadow_oracle::ShadowOracleCurve::default(),
+            14,
+            385,
+            6_875_677_270,
+        );
+        let dm = DualModeMetricsSnapshot {
+            shadow_world: Some(DualModeShadowWorldGauges {
+                mode: 1,
+                slots_per_rank: 2,
+                vram_bytes_per_rank: 1_504_113_920,
+                populated_slots: 320,
+                total_slots: 320,
+                oracle_topk_remote_deflected_bps: 3120,
+                oracle_uniform_bps: [0; 5],
+                oracle_elastic_bps: [0; 4],
+                refresh_epochs: 14,
+                swaps_applied: 385,
+                swap_p2p_bytes: 6_875_677_270,
+                remote_deflected_bps: 460,
+                wire_sends_eliminated_bps: 215,
+            }),
+            ..Default::default()
+        };
+        let phase = m.phase.snapshot();
+        let resolved = resolve_shadow_metrics(phase, Some(dm)).expect("armed shadow snapshot");
+        assert_eq!(resolved.remote_deflected_bps, 460);
+        assert_eq!(resolved.wire_sends_eliminated_bps, 215);
+        assert_eq!(resolved.refresh_epoch_latency_seconds(), 0.025);
+        assert_eq!(resolved.refresh_elapsed_seconds_total(), 0.025);
+        assert_eq!(resolved.refresh_epochs, 14);
+        assert_eq!(resolved.swaps_applied, 385);
+
+        let mut prom = String::new();
+        render_prometheus(&mut prom, &m, phase, Some(dm), None);
+        assert!(prom.contains("ember_shadow_remote_deflected_bps 460\n"));
+        assert!(prom.contains("ember_shadow_wire_sends_eliminated_bps 215\n"));
+        assert!(prom.contains("ember_shadow_refresh_epoch_latency_seconds 0.025000\n"));
+        assert!(prom.contains("ember_shadow_refresh_elapsed_seconds_total 0.025000\n"));
+        let expected_mibs = 6_875_677_270.0 / (1u64 << 20) as f64 / 0.025;
+        let parsed = prom
+            .lines()
+            .find_map(|line| line.strip_prefix("ember_shadow_swap_p2p_mib_per_second "))
+            .expect("swap MiB/s gauge")
+            .parse::<f64>()
+            .expect("valid float");
+        assert!(
+            (parsed - expected_mibs).abs() < 0.001,
+            "{parsed} vs {expected_mibs}"
         );
     }
 

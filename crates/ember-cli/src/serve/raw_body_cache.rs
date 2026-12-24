@@ -83,6 +83,13 @@ const MAX_CONTROLS_SHELL_KEY_BYTES: usize = 4096;
 const MAX_PREFIX_CHUNKS: usize = 32;
 /// Maximum shared leading-system raw prefixes retained side-by-side.
 const MAX_SHARED_SYSTEM_ENTRIES: usize = 8;
+/// Worst-case bounded host heap of the process-wide raw HTTP prefix cache:
+/// three 1 GiB raw-prefix LRUs (`messages`, `responses_inputs`,
+/// `messages_api`) plus a 1 GiB allowance for the bounded tools, controls and
+/// protocol-shell side tables and shared-system prefixes. Charged once per
+/// world by the auto Host-NUMA VMM sizer headroom.
+pub(crate) const HOST_CACHE_CEILING_BYTES: usize =
+    3 * MAX_MESSAGES_TOTAL_BYTES + 1024 * 1024 * 1024;
 
 const POP_CHAT: u8 = 1 << 0;
 const POP_RESPONSES: u8 = 1 << 1;
@@ -689,6 +696,16 @@ pub(crate) struct RawChatPrefixCache {
     state: RwLock<RawCacheState>,
 }
 
+/// Live host-byte accounting for one [`RawChatPrefixCache`].
+///
+/// `total_bytes` sums the accounted raw message/tool/control-shell/protocol
+/// buffers; `limit_bytes` is the sum of their configured byte budgets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawPrefixCacheBytes {
+    pub(crate) total_bytes: u64,
+    pub(crate) limit_bytes: u64,
+}
+
 impl Default for RawChatPrefixCache {
     fn default() -> Self {
         Self::new()
@@ -706,6 +723,34 @@ impl RawChatPrefixCache {
         Self {
             populated: AtomicU8::new(0),
             state: RwLock::new(RawCacheState::default()),
+        }
+    }
+
+    /// Current live host bytes and configured byte ceiling for this cache.
+    ///
+    /// Sums only the byte-budgeted LRU/list pools (`messages`, `tools`,
+    /// `controls_shells`, and `protocols`) so `total_bytes` is directly
+    /// comparable to `limit_bytes` (`total_bytes <= limit_bytes`). The
+    /// separate count-capped `shared_systems` list shares `RawBytePrefix`
+    /// chunks already charged inside `messages` and is not budgeted in
+    /// `limit_bytes`.
+    pub(crate) fn live_bytes(&self) -> RawPrefixCacheBytes {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let messages_bytes = guard.messages.total_bytes() as u64;
+        let tools_bytes = guard.tools_bytes as u64;
+        let controls_shells_bytes = guard.controls_shells_bytes as u64;
+        let protocols_bytes = guard.protocols.total_bytes() as u64;
+        let total_bytes = messages_bytes
+            .saturating_add(tools_bytes)
+            .saturating_add(controls_shells_bytes)
+            .saturating_add(protocols_bytes);
+        let limit_bytes = MAX_MESSAGES_TOTAL_BYTES
+            .saturating_add(MAX_TOOLS_TOTAL_BYTES)
+            .saturating_add(MAX_CONTROLS_SHELL_TOTAL_BYTES)
+            .saturating_add(guard.protocols.limit_bytes()) as u64;
+        RawPrefixCacheBytes {
+            total_bytes,
+            limit_bytes,
         }
     }
 
@@ -2607,7 +2652,10 @@ pub(crate) fn admit_chat_raw_bytes<C: ChatInputContext>(
     keep_payload: bool,
     allow_elide_tools: bool,
 ) -> RawAdmit {
-    if keep_payload || !serving.chat().is_native() {
+    if keep_payload
+        || !serving.chat().is_native()
+        || super::continuations::raw_body_mentions_continuation_id(body)
+    {
         return RawAdmit::Fallback;
     }
     let cache = serving.raw_body_cache();
@@ -2771,7 +2819,10 @@ pub(crate) fn admit_chat_raw_bytes_shared<C: ChatInputContext>(
 ) -> RawAdmitShared {
     #[cfg(test)]
     super::dp_ep_prep::record_test_admit_chat_raw_call();
-    if keep_payload || !serving.chat().is_native() {
+    if keep_payload
+        || !serving.chat().is_native()
+        || super::continuations::raw_body_mentions_continuation_id(body)
+    {
         return RawAdmitShared::Fallback;
     }
     let cache = serving.raw_body_cache();

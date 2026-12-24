@@ -23,7 +23,7 @@ use super::cache::prefix_model_digest;
 use super::kv_boot::{
     backed_snapshot_hi, boot_cache, boot_seed_host_overflow_rows, kv_pool_boot,
     reference_snapshot_pool_covers, session_auto_pool_capacity, session_cache_auto_pool_note,
-    world_clamped_backing, BootCache,
+    world_clamped_backing, BootCache, AUTO_VIRTUAL_SNAPSHOT_RING_ROWS,
 };
 use super::snapshot_overflow::{
     boot_host_overflow_rows, host_overflow_rows, host_slab_plan, overflow_rows,
@@ -745,6 +745,33 @@ fn effective_deferred_host_rows_for_device_sizing(
     }
 }
 
+/// Whether the boot carves one package-ring row as the overflow reply-store
+/// transfer scratch.
+///
+/// The automatic virtual ring target is
+/// [`AUTO_VIRTUAL_SNAPSHOT_RING_ROWS`] = `32` hot rows + [`TRANSFER_ROWS`]
+/// (`33` total). A package that backs only the `32` hot rows (for example
+/// Export 2's signed `state_pool` snapshot count of `32`, clamped by the
+/// mapper to the physically backed rows) must not lose one of those `32`
+/// rows to a permanent carve: that leaves only `31` resident destinations and
+/// forces the 32nd warm CP snapshot seal to fall back to zero-live. Keep the
+/// legacy carve for every other ring size (including `33+`, where the carve
+/// still leaves the full `32` hot rows).
+pub(super) fn carve_overflow_transfer_row(
+    snapshot_rows: i64,
+    snapshot_overflow: u64,
+    reply_rows: bool,
+) -> bool {
+    if snapshot_overflow == 0
+        || !reply_rows
+        || snapshot_rows <= TRANSFER_ROWS
+        || snapshot_rows == AUTO_VIRTUAL_SNAPSHOT_RING_ROWS as i64 - TRANSFER_ROWS
+    {
+        return false;
+    }
+    true
+}
+
 /// Inputs for [`finalize_boot_cache_state`].
 pub(super) struct FinalizeBootCacheArgs<'a> {
     pub(super) vmm: Option<&'a ember_core::VmmPlan>,
@@ -1094,7 +1121,9 @@ pub(super) fn finalize_boot_cache_state(
         true,
     );
     let snapshot_overflow = snapshot_overflow_rows(reply_rows, snapshot_rows);
-    let transfer_rows: Vec<i64> = if snapshot_overflow > 0 && reply_rows {
+    let carve_transfer_row =
+        carve_overflow_transfer_row(snapshot_rows, snapshot_overflow, reply_rows);
+    let transfer_rows: Vec<i64> = if carve_transfer_row {
         anyhow::ensure!(
             snapshot_rows > TRANSFER_ROWS,
             "the declared {snapshot_rows}-row ring is too small to carve a transfer row \
@@ -1456,7 +1485,7 @@ pub(super) fn finalize_boot_cache_state(
 }
 
 impl Serving {
-    /// Instantiate and upload every boot graph ladder and both catalogue tiers
+    /// Seed the boot graph ladders and both catalogue tiers
     /// *before* mapping runtime-sized KV planes, returning the fail-closed
     /// free-memory margin for [`map_boot_cache_planes`].
     pub(super) fn preinstantiate_boot_graphs_pre_cache(
@@ -1468,6 +1497,7 @@ impl Serving {
         let gran = self.s.cuda.granularity()? as u64;
         let seed_margin =
             crate::session::pre_cache_seed_margin(&self.s.plan, plane_budget, state_rows, gran)?;
+        let free_before = self.s.cuda.mem_info().ok().map(|(free, _)| free);
         let decode_ok = self.preinstantiate_decode_ladder_with_margin(seed_margin, false);
         self.probe_spec_frames();
         let restore_ok = self.preinstantiate_restore_graph_with_margin(seed_margin, false);
@@ -1476,6 +1506,17 @@ impl Serving {
         let twins_ok = self.preinstantiate_speculative_twins_with_margin(seed_margin, false);
         self.preinstantiate_catalogue_with_margin(seed_margin, false);
         self.preinstantiate_catalogue_deferred_with_margin(seed_margin, false);
+
+        // Probe once before overflow and KV sizing. Only unused CUDA async
+        // graph pool pages can be trimmed, not fixed export allocations.
+        crate::vram_ledger::trim_and_log_graph_stage(
+            &self.s.cuda,
+            self.rank,
+            self.rank_world_ref().map_or(1, |world| world.degree()),
+            "pre-cache-graphs",
+            "after ladder and catalogue passes",
+            free_before,
+        );
 
         let lazy = self.graphs_ready.report().lazy;
         let all_boot_graphs_seeded =
@@ -1589,6 +1630,7 @@ pub(crate) fn format_dp_ep_boot_features(inputs: &DpEpBootFeatureInputs<'_>) -> 
         "off(no_pkg_graphs)".to_string()
     };
     let shadow = match (parallelism.ep_shadow, inputs.shadow_eplb) {
+        (Some(c), _) if c.layer_experts == Some([0; 40]) => "off(all_layers_cold)".to_string(),
         (Some(_), Some(snap)) if snap.mode == crate::dual_mode::shadow_eplb::EpShadowMode::Off => {
             "off(ab_control)".to_string()
         }
@@ -1674,9 +1716,9 @@ fn clamp_peer_rank_memory_to_vram_tier(
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_rank_tag_for, mapped_page_bytes, pre_cache_graph_seed_eligible,
-        resolve_overflow_device_rows, validate_self_test_snapshot_rows,
-        SELF_TEST_MIN_RESIDENT_SNAPSHOT_ROWS, TRANSFER_ROWS,
+        boot_rank_tag_for, carve_overflow_transfer_row, mapped_page_bytes,
+        pre_cache_graph_seed_eligible, resolve_overflow_device_rows,
+        validate_self_test_snapshot_rows, SELF_TEST_MIN_RESIDENT_SNAPSHOT_ROWS, TRANSFER_ROWS,
     };
     use crate::session::{BackedPages, KvPlane};
 
@@ -2179,5 +2221,20 @@ mod tests {
         // Low-batch boot (`seed_rows == 0`): keeps deferred `host_rows` target (`2` device rows).
         let eff_low = super::effective_deferred_host_rows_for_device_sizing(2_560, 0, 0);
         assert_eq!(eff_low, 2_560);
+    }
+
+    #[test]
+    fn all_32_declared_snapshot_rows_stay_hot_without_a_transfer_carve() {
+        // Export 2 state_pool = 32 snapshot rows: 32 hot, zero carve.
+        assert!(!carve_overflow_transfer_row(32, 256, true));
+        // The automatic 33-row ring (32 hot + 1 transfer) keeps its carve.
+        assert!(carve_overflow_transfer_row(33, 256, true));
+        // Legacy >33 rings keep the carve; small rings keep legacy behavior;
+        // no overflow / no reply rows / <=1 row never carve.
+        assert!(carve_overflow_transfer_row(256, 256, true));
+        assert!(carve_overflow_transfer_row(8, 256, true));
+        assert!(!carve_overflow_transfer_row(1, 256, true));
+        assert!(!carve_overflow_transfer_row(32, 0, true));
+        assert!(!carve_overflow_transfer_row(32, 256, false));
     }
 }

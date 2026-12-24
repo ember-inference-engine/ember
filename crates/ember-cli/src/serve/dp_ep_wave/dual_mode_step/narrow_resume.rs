@@ -541,9 +541,9 @@ impl Serving {
         // parent exists: `prefix_store_with_dense` would otherwise release the
         // duplicate leading pages from `lane.pool_lease` while `lane` still
         // reads them during narrow prefill and decode.
-        let key = crate::serve::store_key_with_salt(
+        let key = crate::serve::store_key_with_salt_shared(
             boot,
-            head,
+            &lane.ids,
             lane.reasoning_expected,
             &self.render,
             hydrated_tokens,
@@ -586,7 +586,7 @@ impl Serving {
                 || local_prefix_slot_before == Some(cand)
                 || !self.snapshot_row_in_ring(cand)
                 || self.reserved_snapshots.contains(&cand)
-                || self.cached.iter().any(|entry| entry.slot == cand)
+                || self.cached_entry_by_slot(cand).is_some()
             {
                 continue;
             }
@@ -644,9 +644,9 @@ impl Serving {
             self.reserved_snapshots.remove(&hyd_snap_slot);
             return false;
         };
-        let Some(key) = crate::serve::store_key_with_salt(
+        let Some(key) = crate::serve::store_key_with_salt_shared(
             boot,
-            head,
+            &lane.ids,
             lane.reasoning_expected,
             &self.render,
             hydrated_tokens,
@@ -678,7 +678,7 @@ impl Serving {
             self.cache_events.set_owner(cache_owner);
         }
         self.cache_events.last_store_suppressed = None;
-        let stored = self.prefix_store_with_dense_and_salt(
+        let stored = self.prefix_store_with_dense_and_salt_shared(
             &lane.ids,
             hydrated_tokens,
             lane.session_boundary.max(hydrated_tokens),
@@ -696,6 +696,7 @@ impl Serving {
         );
         self.reserved_snapshots.remove(&hyd_snap_slot);
         if stored {
+            self.note_session_slot(lane.session.as_deref(), lane.cache_salt, hyd_snap_slot);
             if let Some((tag, pages)) = self.cached.mutate_metadata_by_slot_ret(
                 hyd_snap_slot,
                 &mut self.resident_chain_index,
@@ -2466,7 +2467,7 @@ mod tests {
                 s0.cached.push_back(crate::serve::CachedPrefix {
                     key: crate::prefix_cache::PackageIdentity::new(
                         crate::prefix_cache::PrefixIdentity {
-                            tokens: prompt[..64].to_vec(),
+                            tokens: prompt[..64].into(),
                             render: crate::prefix_cache::RenderIdentity {
                                 style: 0,
                                 thinking: false,

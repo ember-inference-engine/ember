@@ -2174,3 +2174,137 @@
             old_cold_us / new_cold_us.max(0.001)
         );
     }
+
+    #[test]
+    fn direct_batched_row_source_matches_mapped_honors_stop_and_retains_hot_slru_rows() {
+        const TABLE_ROWS: u64 = 1_024;
+        const W_ROW: u64 = 256;
+        const S_ROW: u64 = 8;
+        let (path, w_ref, s_ref) =
+            write_wide_planes_file("direct_batch_slru_e2e", TABLE_ROWS, W_ROW, S_ROW, 128);
+
+        let mut ref_src = RowSource::mapped(
+            1,
+            TABLE_ROWS,
+            W_ROW,
+            S_ROW,
+            w_ref,
+            s_ref,
+            open_planes(&path),
+        )
+        .expect("mapped ref");
+        ref_src
+            .mapped_weights()
+            .expect("mapped")
+            .mark_populated();
+
+        // Direct weight plane + resident HugePlane scales + small SLRU RowCache (128 rows).
+        let mut direct_src = RowSource {
+            layer: 1,
+            rows: TABLE_ROWS,
+            weight_row: W_ROW,
+            scale_row: S_ROW,
+            weights: Backing::Direct {
+                reader: crate::direct_io::DirectReader::open(&path).expect("direct weights"),
+                base: w_ref.offset,
+                len: w_ref.bytes,
+            },
+            scales: Backing::Direct {
+                reader: crate::direct_io::DirectReader::open(&path).expect("direct scales"),
+                base: s_ref.offset,
+                len: s_ref.bytes,
+            },
+            cache: Arc::new(SharedRowCache::new_slru(128)),
+            pacing: None,
+            stats: SourceStats::default(),
+            mapped_weight_bytes: 0,
+            stage_scratch: StageScratch::default(),
+            backing_id: (next_backing_id(), next_backing_id()),
+        };
+        direct_src
+            .make_scales_resident()
+            .expect("make scales resident");
+        direct_src.stats = SourceStats::default();
+
+        // 1. Seed 48 hot Zipfian decode rows and hit them a second time to promote
+        //    into SLRU Protected.
+        let hot_ids: Vec<i64> = (0..48i64).map(|i| i * 3 + 1).collect();
+        let mut ref_w = vec![0u8; hot_ids.len() * W_ROW as usize];
+        let mut ref_s = vec![0u8; hot_ids.len() * S_ROW as usize];
+        ref_src
+            .stage_ids_into(&hot_ids, &mut ref_w, &mut ref_s, &|| false)
+            .expect("ref hot");
+
+        let mut got_w = vec![0xAAu8; hot_ids.len() * W_ROW as usize];
+        let mut got_s = vec![0xBBu8; hot_ids.len() * S_ROW as usize];
+        direct_src
+            .stage_ids_into(&hot_ids, &mut got_w, &mut got_s, &|| false)
+            .expect("cold hot direct");
+        assert_eq!(got_w, ref_w);
+        assert_eq!(got_s, ref_s);
+        // Same-block coalescing: 48 rows at stride 3 cover 144 rows = ~9-10 4 KiB
+        // blocks, strictly fewer than 48 individual disk reads!
+        assert!(
+            direct_src.stats.reads < hot_ids.len() as u64,
+            "expected block-coalesced reads < {}, got {}",
+            hot_ids.len(),
+            direct_src.stats.reads
+        );
+
+        // Second pass promotes all 48 hot rows into SLRU Protected with 0 new disk reads.
+        let reads_before_warm = direct_src.stats.reads;
+        direct_src
+            .stage_ids_into(&hot_ids, &mut got_w, &mut got_s, &|| false)
+            .expect("warm hot direct");
+        assert_eq!(direct_src.stats.reads, reads_before_warm);
+        assert_eq!(direct_src.stats.cache_hits, hot_ids.len() as u64);
+
+        // 2. Run a 4x-capacity one-shot cold prefill scan (512 distinct rows,
+        //    mixed with DEAD -1 ids and duplicates) across multiple batches.
+        let mut scan_ids: Vec<i64> = (300..812i64).collect();
+        scan_ids.push(-1);
+        scan_ids.push(300);
+        let mut scan_ref_w = vec![0u8; scan_ids.len() * W_ROW as usize];
+        let mut scan_ref_s = vec![0u8; scan_ids.len() * S_ROW as usize];
+        ref_src
+            .stage_ids_into(&scan_ids, &mut scan_ref_w, &mut scan_ref_s, &|| false)
+            .expect("ref scan");
+        let mut scan_got_w = vec![0xCCu8; scan_ids.len() * W_ROW as usize];
+        let mut scan_got_s = vec![0xDDu8; scan_ids.len() * S_ROW as usize];
+        direct_src
+            .stage_ids_into(&scan_ids, &mut scan_got_w, &mut scan_got_s, &|| false)
+            .expect("direct scan");
+        assert_eq!(scan_got_w, scan_ref_w);
+        assert_eq!(scan_got_s, scan_ref_s);
+
+        // 3. Re-query the 48 hot decode rows: 100% must still hit SLRU Protected
+        //    with ZERO disk reads after the 4x cold prefill scan!
+        let reads_after_scan = direct_src.stats.reads;
+        let hits_after_scan = direct_src.stats.cache_hits;
+        direct_src
+            .stage_ids_into(&hot_ids, &mut got_w, &mut got_s, &|| false)
+            .expect("post-scan hot direct");
+        assert_eq!(got_w, ref_w);
+        assert_eq!(got_s, ref_s);
+        assert_eq!(
+            direct_src.stats.reads, reads_after_scan,
+            "SLRU Protected hot rows must survive 4x cold prefill scan with zero disk reads"
+        );
+        assert_eq!(
+            direct_src.stats.cache_hits,
+            hits_after_scan + hot_ids.len() as u64
+        );
+
+        // 4. Stop callback cancels cleanly between batches on uncached rows.
+        let uncached: Vec<i64> = (820..1_024i64).step_by(2).collect();
+        let mut uw = vec![0u8; uncached.len() * W_ROW as usize];
+        let mut us = vec![0u8; uncached.len() * S_ROW as usize];
+        let err = direct_src
+            .stage_ids_into(&uncached, &mut uw, &mut us, &|| true)
+            .expect_err("cancelled direct batch must stop");
+        assert!(err.to_string().contains("gather stopped"), "{err}");
+
+        drop(direct_src);
+        drop(ref_src);
+        std::fs::remove_file(&path).ok();
+    }

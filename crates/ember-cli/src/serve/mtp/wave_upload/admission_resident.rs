@@ -336,10 +336,19 @@ impl WaveResident {
         staging: &crate::session::StagingIndex,
         slot: i64,
     ) {
+        self.invalidate_sampling_grammar_mask_span(staging.grammar_mask, slot);
+    }
+
+    /// Span-parameterized core of [`Self::invalidate_sampling_grammar_mask_slot`].
+    pub(crate) fn invalidate_sampling_grammar_mask_span(
+        &mut self,
+        grammar_mask: Option<(u64, usize, u64)>,
+        slot: i64,
+    ) {
         let Ok(slot_u64) = u64::try_from(slot) else {
             return;
         };
-        let Some((base_va, row_bytes, slots)) = staging.grammar_mask else {
+        let Some((base_va, row_bytes, slots)) = grammar_mask else {
             return;
         };
         if slot_u64 >= slots || row_bytes == 0 {
@@ -358,6 +367,17 @@ impl WaveResident {
     #[cfg(test)]
     pub(crate) fn admission_committed_len(&self) -> usize {
         self.admission.committed_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_committed_all_ones_for_test(&mut self, va: u64, len: usize) {
+        self.committed
+            .insert(va, super::ResidentValue::AllOnes(len));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_committed_for_test(&self, va: u64) -> bool {
+        self.committed.contains_key(&va)
     }
 }
 

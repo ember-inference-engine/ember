@@ -607,7 +607,11 @@ impl GapIndex {
         // Only a forced first call is unambiguously structural before the
         // tool name is known. An undeclared auto invoke may become verbatim
         // text; a parameter-header tail is a value, not an inter-tag gap.
-        if first_invoke && (parser.config.require_call || parser.config.selected_tool.is_some()) {
+        if first_invoke
+            && (parser.config.require_call
+                || parser.config.selected_tool.is_some()
+                || parser.config.enforce_declared_tools)
+        {
             if let Some(attrs) = DSML_INVOKE_OPEN
                 .iter()
                 .find_map(|p| parser.buf.strip_prefix(*p))
@@ -630,7 +634,9 @@ impl GapIndex {
         if kind == 2
             && !first_invoke
             && !parser.config.allow_parallel
-            && (parser.config.require_call || parser.config.selected_tool.is_some())
+            && (parser.config.require_call
+                || parser.config.selected_tool.is_some()
+                || parser.config.enforce_declared_tools)
             && &*parser.buf == "<"
             && tail.is_empty()
         {

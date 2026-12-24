@@ -47,12 +47,16 @@ pub(crate) fn messages_plan_stamped(
     if let Err(message) = parse_cache_salt_json(body) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_prefix_requirement_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
     let (mut canonical, stop_sequences) =
         protocols::parse_messages_to_chat_body(body, true, deepseek_surface)?;
     let (id, _) = stamp.request_id("msg");
     let plan = MessagesPlan { id, stop_sequences };
     TestControls::carry(body, &mut canonical);
     carry_cache_salt(body, &mut canonical);
+    carry_prefix_requirement(body, &mut canonical);
     Ok((canonical, plan))
 }
 
@@ -470,13 +474,27 @@ pub(crate) fn responses_chat_body(
                     "custom tool choices are not supported",
                 ));
             }
+            ResponsesToolChoice::AllowedTools { required, tools } => json!({
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": if *required { "required" } else { "auto" },
+                    "tools": tools
+                        .iter()
+                        .map(|name| json!({"type": "function", "function": {"name": name}}))
+                        .collect::<Vec<_>>(),
+                }
+            }),
         };
     }
     if let Err(message) = parse_cache_salt_json(original) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_prefix_requirement_json(original) {
+        return Err(ProtocolError::bad_request(message));
+    }
     TestControls::carry(original, &mut body);
     carry_cache_salt(original, &mut body);
+    carry_prefix_requirement(original, &mut body);
     let plan = ResponsesPlan {
         id: new_responses_id(stamp),
         created_at: responses_now(stamp),
@@ -635,6 +653,8 @@ pub(super) struct ResponsesFastControls<'a> {
     pub(super) raw_tools: Option<&'a serde_json::Value>,
     pub(super) raw_ember_test: Option<&'a serde_json::Value>,
     pub(super) raw_cache_salt: Option<&'a serde_json::Value>,
+    pub(super) raw_require_exact_prefix: Option<&'a serde_json::Value>,
+    pub(super) raw_min_cached_tokens: Option<&'a serde_json::Value>,
     pub(super) sampling: [Option<&'a serde_json::Value>; 10],
 }
 
@@ -659,6 +679,8 @@ pub(super) fn parse_responses_fast_controls(
     let mut raw_text: Option<&Value> = None;
     let mut raw_ember_test: Option<&Value> = None;
     let mut raw_cache_salt: Option<&Value> = None;
+    let mut raw_require_exact_prefix: Option<&Value> = None;
+    let mut raw_min_cached_tokens: Option<&Value> = None;
     let mut sampling: [Option<&Value>; 10] = [None; 10];
 
     for (k, v) in object {
@@ -688,6 +710,18 @@ pub(super) fn parse_responses_fast_controls(
                     return None;
                 }
                 raw_cache_salt = Some(v);
+            }
+            "require_exact_prefix" => {
+                if !v.is_null() && !v.is_boolean() {
+                    return None;
+                }
+                raw_require_exact_prefix = Some(v);
+            }
+            "min_cached_tokens" => {
+                if !v.is_null() && v.as_u64().is_none() {
+                    return None;
+                }
+                raw_min_cached_tokens = Some(v);
             }
             "prompt"
             | "max_tokens"
@@ -805,6 +839,8 @@ pub(super) fn parse_responses_fast_controls(
         raw_tools,
         raw_ember_test,
         raw_cache_salt,
+        raw_require_exact_prefix,
+        raw_min_cached_tokens,
         sampling,
     })
 }
@@ -1087,6 +1123,29 @@ pub(super) fn build_responses_chat_and_plan(
                 Value::Object(outer)
             }
             ResponsesToolChoice::Custom(_) => return None,
+            ResponsesToolChoice::AllowedTools { required, tools } => {
+                let items: Vec<Value> = tools
+                    .iter()
+                    .map(|name| {
+                        let mut fn_obj = Map::with_capacity(1);
+                        fn_obj.insert("name".into(), Value::String(name.clone()));
+                        let mut item = Map::with_capacity(2);
+                        item.insert("type".into(), Value::String("function".into()));
+                        item.insert("function".into(), Value::Object(fn_obj));
+                        Value::Object(item)
+                    })
+                    .collect();
+                let mut inner = Map::with_capacity(2);
+                inner.insert(
+                    "mode".into(),
+                    Value::String(if *required { "required" } else { "auto" }.into()),
+                );
+                inner.insert("tools".into(), Value::Array(items));
+                let mut outer = Map::with_capacity(2);
+                outer.insert("type".into(), Value::String("allowed_tools".into()));
+                outer.insert("allowed_tools".into(), Value::Object(inner));
+                Value::Object(outer)
+            }
         };
         chat.insert("tool_choice".into(), choice_val);
     }
@@ -1095,6 +1154,12 @@ pub(super) fn build_responses_chat_and_plan(
     }
     if let Some(cache_salt) = controls.raw_cache_salt.filter(|v| !v.is_null()) {
         chat.insert(CACHE_SALT_FIELD.into(), cache_salt.clone());
+    }
+    if let Some(val) = controls.raw_require_exact_prefix.filter(|v| !v.is_null()) {
+        chat.insert(REQUIRE_EXACT_PREFIX_FIELD.into(), val.clone());
+    }
+    if let Some(val) = controls.raw_min_cached_tokens.filter(|v| !v.is_null()) {
+        chat.insert(MIN_CACHED_TOKENS_FIELD.into(), val.clone());
     }
 
     let plan = ResponsesPlan {

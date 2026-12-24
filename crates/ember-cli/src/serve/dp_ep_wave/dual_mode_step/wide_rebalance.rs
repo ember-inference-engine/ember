@@ -744,7 +744,7 @@ impl Serving {
             && self.dp_ep_graph_index().has_wide_coexec_prefills()
     }
 
-    /// Build the zero-allocation Phase-0 scalar summary in a single pass over
+    /// Build the Phase-0 scalar summary in a single pass over
     /// `lives`. `eligible_decode_lanes` matches the exact candidate predicate
     /// used in Phase 1 (`build_wide_rebalance_snapshot_for_phase0`).
     #[cfg(test)]
@@ -932,7 +932,7 @@ impl Serving {
     /// Count conflict-free physical transfer snapshot rows immediately available
     /// on this rank for Stage 1a/1b of live Wide lane rebalancing (unpinned and
     /// unreserved rows in `[ring_lo..=ring_hi]` plus the idle carved overflow
-    /// `transfer_row`, if any). Zero heap allocations for rings `<= 1,024` rows.
+    /// `transfer_row`, if any). The dense bitmap is stack-backed through 1,024 rows.
     pub(in crate::serve::dp_ep_wave) fn count_wide_rebalance_available_tx_rows(
         &self,
         lives: &[Live],
@@ -948,10 +948,17 @@ impl Serving {
             _ => self.slot_hi,
         };
         let ring_avail = if ring_lo > 0 && ring_lo <= ring_hi {
+            // Reclaim cannot displace an idle anchor or any of its parents.
+            // Merge with reservations before counting so overlaps cost one row.
+            let pins = self.pinned_anchor_protected_slots();
+            let unavailable = self
+                .reserved_snapshots
+                .iter()
+                .chain(pins.iter().flat_map(|slots| slots.iter()));
             let ring_span = usize::try_from(ring_hi - ring_lo + 1).unwrap_or(0);
             if ring_span <= 1024 {
                 let mut blocked = [0u64; 16];
-                for &row in &self.reserved_snapshots {
+                for &row in unavailable {
                     if row >= ring_lo && row <= ring_hi {
                         let rel = (row - ring_lo) as usize;
                         blocked[rel >> 6] |= 1u64 << (rel & 63);
@@ -970,7 +977,7 @@ impl Serving {
                 ring_span.saturating_sub(blocked_count)
             } else {
                 let mut blocked: BTreeSet<i64> = BTreeSet::new();
-                for &row in &self.reserved_snapshots {
+                for &row in unavailable {
                     if row >= ring_lo && row <= ring_hi {
                         blocked.insert(row);
                     }
@@ -1141,6 +1148,7 @@ impl Serving {
         summary: WideRankLoadSummary,
         phase0: WideRebalancePhase0,
     ) -> WideRankLoadSnapshot {
+        self.prune_retired_wide_digest_lanes(epoch, lives);
         let mut resident_digests = if phase0.is_dst(self.rank) {
             epoch
                 .digests
@@ -1809,7 +1817,7 @@ impl Serving {
                         .alloc_slot_epoch(dst_slot_i64, cur_gen.max(old_gen))
                 });
 
-            if let Some(mask) = lane.native.as_mut().and_then(|n| n.mask.as_deref_mut()) {
+            if let Some(mask) = lane.packed_mask_mut() {
                 let _ =
                     mask.move_slot_with_generation(old_slot, old_gen, dst_slot_i64, restored_gen);
             }
@@ -1940,7 +1948,7 @@ impl Serving {
     /// D2D/P2P copies write onto `self.stream`, and fails closed if `clear_list`
     /// remains non-empty so `stage_batch` (`KvHygiene::ReuseAsync`) can never
     /// `cuMemsetD8Async` over freshly migrated KV pages on the next decode step.
-    pub(super) fn reserve_wide_rebalance_dst_lease(
+    pub(in crate::serve) fn reserve_wide_rebalance_dst_lease(
         &mut self,
         dst_slot: usize,
         total_pages: usize,
@@ -1975,9 +1983,9 @@ impl Serving {
                 // `SessionCache` prefixes on demand so a warm prefix cache does
                 // not abort Stage 1b live migrations. Stage 2 refreshes
                 // `epoch.digests` after Stage 1b before any local D2D dedup.
-                // On Two-Tier VMM pools, both passes filter strictly to
-                // physical VRAM (`pid < vram_capacity`) so older warm
-                // Host-NUMA VMM entries are never churned.
+                // On Two-Tier VMM pools, peer-cache eviction filters strictly
+                // to VRAM and prefix reclaim demotes idle VRAM to L2 Host-VMM
+                // first (evicting cold L2 only if Host-VMM is saturated).
                 if is_vmm {
                     let ts = pool.tier_stats();
                     let missing = total_pages.saturating_sub(ts.vram_free).max(1);
@@ -1990,7 +1998,7 @@ impl Serving {
                 }
                 if free_now() < total_pages {
                     if is_vmm {
-                        let _ = self.evict_idle_vram_prefixes_until(total_pages);
+                        let _ = self.reclaim_idle_vram_prefixes_until(total_pages);
                     } else {
                         let _ = self.evict_idle_prefixes_until(total_pages);
                     }
@@ -2937,7 +2945,7 @@ mod tests {
         serving.page_tokens = page_tokens;
         serving.cached.push_back(CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens: tokens.clone(),
+                tokens: tokens.as_slice().into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -3118,7 +3126,7 @@ mod tests {
         assert_eq!(digests.len(), 2);
         serving.cached.push_back(CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens: tokens.clone(),
+                tokens: tokens.as_slice().into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -4167,7 +4175,7 @@ mod tests {
                 let entry = crate::serve::cache::CachedPrefix {
                     key: crate::prefix_cache::PackageIdentity::new(
                         crate::prefix_cache::PrefixIdentity {
-                            tokens: toks,
+                            tokens: toks.into(),
                             render: crate::prefix_cache::RenderIdentity {
                                 style: 0,
                                 thinking: false,
@@ -4339,7 +4347,7 @@ mod tests {
             let count = pages.len();
             CachedPrefix {
                 key: PackageIdentity::new(PrefixIdentity {
-                    tokens: vec![(1000 + slot) as u32; count * 128],
+                    tokens: vec![(1000 + slot) as u32; count * 128].into(),
                     render: RenderIdentity {
                         style: 0,
                         thinking: false,
@@ -4837,7 +4845,7 @@ mod tests {
         for (idx, slot) in (257i64..=263i64).enumerate() {
             serving.cached.push_back(CachedPrefix {
                 key: PackageIdentity::new(PrefixIdentity {
-                    tokens: vec![(9000 + idx) as u32; 128],
+                    tokens: vec![(9000 + idx) as u32; 128].into(),
                     render: RenderIdentity {
                         style: 0,
                         thinking: false,

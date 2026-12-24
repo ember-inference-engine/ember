@@ -280,6 +280,172 @@ pub(crate) fn duplicate(entry: &CachedPrefix) -> CachedPrefix {
     }
 }
 
+#[test]
+fn pinned_alias_does_not_hide_the_first_parent_from_a_pinned_child() {
+    let linked = |slot, parent, token| {
+        let mut entry = cached(&[token; 16], slot, 0, 1);
+        entry.link = Some(crate::serve::ChainLink {
+            parent: Some(parent),
+            reply: false,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: false,
+            shared_or_forked: false,
+            reused: false,
+        });
+        entry
+    };
+    let mut ring = std::collections::VecDeque::from([
+        cached(&[1; 16], 10, 0, 1),
+        cached(&[2; 16], 20, 0, 1),
+        linked(30, 10, 3),
+        linked(30, 20, 4),
+        linked(40, 30, 5),
+        cached(&[6; 16], 50, 0, 1),
+    ]);
+    let pins = [3, 4]
+        .map(|idx| {
+            let chain = ring[idx].chain.as_ref().unwrap();
+            (chain.domain(), *chain.hashes().last().unwrap())
+        })
+        .into_iter()
+        .collect();
+    let ctx = crate::serve::cache::EvictionContext::default().with_pinned_anchors(Some(&pins));
+    for _ in 0..2 {
+        let blocked = crate::serve::cache::extra_reclaim_blocks(&ring, &ctx, true);
+        assert_eq!(blocked.len(), 4);
+        assert!([10, 20, 30, 40].iter().all(|s| blocked.contains(s)));
+        ring.swap(3, 4);
+    }
+}
+
+#[test]
+fn idle_alias_cannot_evict_a_pinned_or_live_slot() {
+    use crate::serve::cache::{idle_victim_index_with, EvictionContext};
+    let pool = ember_core::PagePool::new(16);
+    for slot in [10, 70_000] {
+        let mut ring = std::collections::VecDeque::from([
+            cached(&[1; 16], slot, 0, 1),
+            cached(&[2; 16], slot, 0, 1),
+            cached(&[3; 16], 20, 0, 1),
+        ]);
+        for e in &mut ring {
+            e.lease = Some(pool.lease(1).unwrap());
+        }
+        let chain = ring[1].chain.as_ref().unwrap();
+        let pins =
+            std::collections::HashSet::from([(chain.domain(), *chain.hashes().last().unwrap())]);
+        for anchor in [true, false] {
+            let keys = anchor.then_some(&pins);
+            let ctx = EvictionContext::default().with_pinned_anchors(keys);
+            for _ in 0..2 {
+                assert_eq!(
+                    idle_cached_reclaimable_pages_with_pinned_anchors(&ring, keys),
+                    1
+                );
+                assert_eq!(idle_victim_index_with(&ring, 0, &ctx), Some(2));
+                ring.swap(0, 1);
+            }
+            ring[1].in_use = true;
+        }
+        ring.pop_back();
+        assert_eq!(
+            idle_victim_index_with(&ring, 0, &EvictionContext::default()),
+            None
+        );
+        ring[1].in_use = false;
+        assert_eq!(idle_cached_reclaimable_pages_fast(&ring), 2);
+    }
+}
+
+#[test]
+fn idle_reclaimable_pages_exclude_pinned_anchors_and_their_ancestor_chain() {
+    use crate::serve::{CachedPrefix, ChainLink};
+    use ember_core::{KvHygiene, PagePool};
+    use std::collections::HashSet;
+
+    fn with_parent(
+        mut entry: CachedPrefix,
+        pool: &PagePool,
+        pages: usize,
+        parent: Option<i64>,
+    ) -> CachedPrefix {
+        entry.lease = Some(pool.lease(pages).expect("fixture lease"));
+        entry.link = Some(ChainLink {
+            parent,
+            reply: false,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: false,
+            shared_or_forked: false,
+            reused: false,
+        });
+        entry
+    }
+    fn pin_key(entry: &CachedPrefix) -> crate::serve::continuations::AnchorPinKey {
+        let chain = entry.chain.as_ref().expect("fixture chain");
+        (
+            chain.domain(),
+            *chain.hashes().last().expect("fixture chain tip"),
+        )
+    }
+
+    let pool = PagePool::with_hygiene(32, KvHygiene::Off);
+    let ancestor = with_parent(cached(&[1u32; 16], 10, 0, 1), &pool, 3, None);
+    let pinned_mid = with_parent(cached(&[1u32; 32], 11, 0, 2), &pool, 2, Some(10));
+    let child = with_parent(cached(&[1u32; 48], 12, 0, 3), &pool, 1, Some(11));
+    let sibling = with_parent(cached(&[2u32; 16], 13, 0, 4), &pool, 4, None);
+    let mid_key = pin_key(&pinned_mid);
+    let ancestor_key = pin_key(&ancestor);
+    let mut ring = std::collections::VecDeque::from([ancestor, pinned_mid, child, sibling]);
+
+    // No pins: every idle entry is reclaimable headroom (3 + 2 + 1 + 4 pages).
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, None),
+        10
+    );
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, Some(&HashSet::new())),
+        10
+    );
+
+    // Pinning the mid anchor protects that entry AND its ancestor chain; the
+    // sibling and the pinned entry's own child leaf stay reclaimable.
+    let mid_pins = HashSet::from([mid_key]);
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, Some(&mid_pins)),
+        5,
+        "ancestor (3) + pinned mid (2) are protected; sibling (4) + child (1) are reclaimable"
+    );
+
+    // Pinning the head protects only the head itself; descendants remain
+    // peelable leaf-up because the head is not removed by eviction.
+    let head_pins = HashSet::from([ancestor_key]);
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, Some(&head_pins)),
+        7
+    );
+
+    // in_use and pinned protection share one union: overlapping ancestors are
+    // not double-subtracted (mid in_use already protects ancestor + mid).
+    ring[1].in_use = true;
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, None),
+        5
+    );
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, Some(&mid_pins)),
+        5
+    );
+
+    // The fast unpinned path agrees with the old counter.
+    ring[1].in_use = false;
+    assert_eq!(
+        idle_cached_reclaimable_pages_with_pinned_anchors(&ring, None),
+        idle_cached_reclaimable_pages_fast(&ring)
+    );
+}
+
 /// An in-memory device for the strict-clear seams: every byte starts at
 /// 0xA5, a memset writes zeroes, and fences are recorded in order.
 pub(crate) struct RecordingClear {
@@ -2473,7 +2639,7 @@ fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
         released: &mut released,
         park_victims: &mut park_victims,
     };
-    let (slot, removed) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0);
+    let (slot, removed) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0, None);
     assert_eq!(slot, Some(2), "a conflicting alias falls back to scratch");
     assert_eq!(removed, 0);
 
@@ -2492,7 +2658,7 @@ fn an_alias_conflict_on_a_reclaimable_ring_uses_a_scratch_row() {
         released: &mut released,
         park_victims: &mut park_victims,
     };
-    let (slot, _) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0);
+    let (slot, _) = ring.fresh_slot(&[], 0, &[1, 2], 4, 0, None);
     assert_eq!(slot, None, "a fully reserved ring is the typed refusal");
 }
 

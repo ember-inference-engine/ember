@@ -19,8 +19,8 @@ use std::sync::Arc;
 use super::{is_ep_collective_graph, parse_prefill_capacity};
 use crate::contract_stage::kind;
 use crate::prefill_policy::{
-    cp_prefill_spec, is_coexec_prefill, is_cp_decode, is_cp_prefill, is_packed_prefill,
-    is_piped_prefill,
+    cp_prefill_spec, is_coexec_cp2_prefill, is_coexec_prefill, is_cp_decode, is_cp_prefill,
+    is_packed_prefill, is_piped_prefill,
 };
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -339,12 +339,22 @@ pub(in crate::serve) struct DpEpGraphIndex {
     /// Declared wide DP-EP co-execution prefill graphs (`coexec_prefill{T}[-no-mtp]`),
     /// indexed by `[usize::from(no_mtp)]`, sorted & deduplicated by `(cap, name)`.
     wide_coexec_prefills: [Vec<UpcastTarget>; 2],
+    /// Sampling targets must not deduplicate against same-capacity prefix graphs.
+    wide_coexec_terminals: [Vec<UpcastTarget>; 2],
+    /// Wide single-strip packed co-execution terminals
+    /// (`coexec_packed_terminal_prefill-b{B}-w{W}-p{P}[-no-mtp]`, `recipes#92`),
+    /// kept strictly off the native homogeneous trigger list.
+    wide_coexec_packed_terminals: Vec<crate::prefill_batch::BatchGraph>,
     /// Declared wide `CP4-EP4` context-parallel prefill graphs (`cp4_prefill{T}[-no-mtp]`),
     /// indexed by `[usize::from(no_mtp)]`, sorted & deduplicated by `(cap, name)`.
     wide_cp4_prefills: [Vec<UpcastTarget>; 2],
+    /// Sampling CP4 graphs are lockstep closers, never encoder or single-rank offers.
+    cp4_terminals: [Vec<UpcastTarget>; 2],
     /// Declared wide `DP2-CP2-EP4` context-parallel prefill graphs (`cp2_prefill{T}[-no-mtp]`),
     /// indexed by `[usize::from(no_mtp)]`, sorted & deduplicated by `(cap, name)`.
     wide_cp2_prefills: [Vec<UpcastTarget>; 2],
+    /// Single-strip CP2 pairs may overlap decode, unlike the ordinary CP2 ladder.
+    wide_coexec_cp2_prefills: [Vec<UpcastTarget>; 2],
     /// Declared wide dense decode graphs (`kind::DECODE && !narrow`), stably
     /// sorted and deduplicated by width so `partition_point` picks the first
     /// minimum covering graph in exact contract order.
@@ -393,13 +403,26 @@ impl DpEpGraphIndex {
                 list.clear();
             }
         }
-        for list in &mut self.wide_coexec_prefills {
+        for list in self
+            .wide_coexec_prefills
+            .iter_mut()
+            .chain(&mut self.wide_coexec_terminals)
+        {
             list.clear();
         }
-        for list in &mut self.wide_cp4_prefills {
+        self.wide_coexec_packed_terminals.clear();
+        for list in self
+            .wide_cp4_prefills
+            .iter_mut()
+            .chain(&mut self.cp4_terminals)
+        {
             list.clear();
         }
-        for list in &mut self.wide_cp2_prefills {
+        for list in self
+            .wide_cp2_prefills
+            .iter_mut()
+            .chain(&mut self.wide_coexec_cp2_prefills)
+        {
             list.clear();
         }
         for group in &mut self.narrow_prefill_ladders {
@@ -423,7 +446,10 @@ impl DpEpGraphIndex {
         // every graph's `is_complete_prefill` resolves in O(1) without an O(G)
         // inner scan.
         for g in graphs {
-            if g.kind != kind::TERMINAL_PREFILL {
+            if g.kind != kind::TERMINAL_PREFILL
+                || is_cp_prefill(&g.name)
+                || is_coexec_prefill(&g.name)
+            {
                 continue;
             }
             if let Some(tail) = ember_core::strip_narrow_graph_prefix(&g.name) {
@@ -446,6 +472,7 @@ impl DpEpGraphIndex {
         // prefill ladders, and wide zero-live fallback graphs.
         let mut best_wide_full: Option<(usize, &str)> = None;
         let mut best_wide_enc: Option<(usize, &str)> = None;
+        let mut coexec_packed_names: Vec<&str> = Vec::new();
         for g in graphs {
             let is_served = ember_core::is_served_graph_name(&g.name);
             let narrow_tail = ember_core::strip_narrow_graph_prefix(&g.name);
@@ -455,6 +482,7 @@ impl DpEpGraphIndex {
                 .unwrap_or(&g.name);
             let is_prefill_kind = kind::is_prefill(g.kind);
             let is_coexec = !is_narrow && is_coexec_prefill(&g.name);
+            let coexec_cp2_family = logical.starts_with("coexec_cp2_prefill");
             let cp_spec = if is_narrow {
                 None
             } else {
@@ -482,8 +510,17 @@ impl DpEpGraphIndex {
                         _ => false,
                     }
                 }
-            } else if !is_served || is_packed_prefill(logical) || is_coexec || cp_spec.is_some() {
+            } else if coexec_cp2_family {
                 false
+            } else if cp_spec.is_some() {
+                is_served
+                    && g.kind == kind::TERMINAL_PREFILL
+                    && crate::prefill_policy::cp4_terminal_prefill_capacity(&g.name).is_some()
+            } else if !is_served || is_packed_prefill(logical) {
+                false
+            } else if is_coexec {
+                g.kind == kind::TERMINAL_PREFILL
+                    && crate::prefill_policy::is_coexec_terminal_prefill(&g.name)
             } else {
                 match g.kind {
                     kind::TERMINAL_PREFILL => true,
@@ -513,9 +550,27 @@ impl DpEpGraphIndex {
                         }
                     }
                 }
+            } else if coexec_cp2_family {
+                // Reserve the family even for a malformed descriptor: it must
+                // never fall through to an ordinary upcast or zero-live anchor.
+                if is_served && g.kind == kind::PREFILL && is_coexec_cp2_prefill(&g.name) {
+                    self.wide_coexec_cp2_prefills[usize::from(no_mtp)].push(UpcastTarget {
+                        name: g.name.as_str().into(),
+                        cap,
+                    });
+                }
             } else if is_served && is_prefill_kind && is_coexec {
-                if cap > 0 {
-                    self.wide_coexec_prefills[usize::from(no_mtp)].push(UpcastTarget {
+                let targets = if is_complete {
+                    Some(&mut self.wide_coexec_terminals)
+                } else if g.kind == kind::PREFILL
+                    && !crate::prefill_policy::is_coexec_terminal_prefill(&g.name)
+                {
+                    Some(&mut self.wide_coexec_prefills)
+                } else {
+                    None
+                };
+                if let Some(targets) = targets {
+                    targets[usize::from(no_mtp)].push(UpcastTarget {
                         name: g.name.as_str().into(),
                         cap,
                     });
@@ -527,10 +582,21 @@ impl DpEpGraphIndex {
                     name: g.name.as_str().into(),
                     cap: cp_cap,
                 };
-                match cp_group {
-                    4 => self.wide_cp4_prefills[usize::from(no_mtp)].push(target),
-                    2 => self.wide_cp2_prefills[usize::from(no_mtp)].push(target),
-                    _ => {}
+                if is_complete {
+                    self.cp4_terminals[usize::from(no_mtp)].push(target);
+                } else if crate::prefill_policy::cp_encoder_prefill_spec(&g.name).is_some() {
+                    match cp_group {
+                        4 => self.wide_cp4_prefills[usize::from(no_mtp)].push(target),
+                        2 => self.wide_cp2_prefills[usize::from(no_mtp)].push(target),
+                        _ => {}
+                    }
+                }
+            } else if is_served
+                && g.kind == kind::TERMINAL_PREFILL
+                && crate::prefill_policy::is_coexec_packed_terminal_prefill(&g.name)
+            {
+                if !coexec_packed_names.contains(&g.name.as_str()) {
+                    coexec_packed_names.push(&g.name);
                 }
             } else if is_served && is_prefill_kind && !is_packed_or_piped {
                 self.wide_upcast_targets[usize::from(is_complete)][usize::from(no_mtp)].push(
@@ -626,17 +692,55 @@ impl DpEpGraphIndex {
                 ladder.dedup_by_key(|(cap, _)| *cap);
             }
         }
-        for list in &mut self.wide_coexec_prefills {
+        for list in self
+            .wide_coexec_prefills
+            .iter_mut()
+            .chain(&mut self.wide_coexec_terminals)
+        {
             list.sort_by(|a, b| a.cap.cmp(&b.cap).then_with(|| a.name.cmp(&b.name)));
             list.dedup_by_key(|t| t.cap);
         }
-        for list in &mut self.wide_cp4_prefills {
+        for list in self
+            .wide_cp4_prefills
+            .iter_mut()
+            .chain(&mut self.cp4_terminals)
+        {
             list.sort_by(|a, b| a.cap.cmp(&b.cap).then_with(|| a.name.cmp(&b.name)));
             list.dedup_by_key(|t| t.cap);
         }
-        for list in &mut self.wide_cp2_prefills {
+        for list in self
+            .wide_cp2_prefills
+            .iter_mut()
+            .chain(&mut self.wide_coexec_cp2_prefills)
+        {
             list.sort_by(|a, b| a.cap.cmp(&b.cap).then_with(|| a.name.cmp(&b.name)));
             list.dedup_by_key(|t| t.cap);
+        }
+        if !coexec_packed_names.is_empty() {
+            let has_plain = coexec_packed_names.iter().any(|n| !n.ends_with("-no-mtp"));
+            let has_no_mtp = coexec_packed_names.iter().any(|n| n.ends_with("-no-mtp"));
+            for name in coexec_packed_names {
+                let no_mtp = name.ends_with("-no-mtp");
+                let speculation_enabled = if has_plain && has_no_mtp {
+                    Some(!no_mtp)
+                } else if no_mtp {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(bg) = crate::prefill_batch::BatchGraph::coexec_packed_terminal_from_name(
+                    name,
+                    speculation_enabled,
+                ) {
+                    self.wide_coexec_packed_terminals.push(bg);
+                }
+            }
+            self.wide_coexec_packed_terminals.sort_by(|a, b| {
+                a.tokens
+                    .cmp(&b.tokens)
+                    .then_with(|| a.batch.cmp(&b.batch))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
         }
         self.wide_zero_live_prefill_full = best_wide_full.map(|(_, n)| Arc::<str>::from(n));
         self.wide_zero_live_encoder = best_wide_enc.map(|(_, n)| Arc::<str>::from(n));
@@ -732,11 +836,48 @@ impl DpEpGraphIndex {
         self.wide_zero_live_encoder.as_ref()
     }
 
-    /// Whether the package declares any wide DP-EP co-execution prefill graphs
-    /// (`coexec_prefill{T}[-no-mtp]`).
+    /// Prefix support also gates prefill evacuation; a terminal-only export
+    /// cannot make progress on a long encoder chunk.
     #[inline]
     pub(in crate::serve) fn has_wide_coexec_prefills(&self) -> bool {
         !self.wide_coexec_prefills[0].is_empty() || !self.wide_coexec_prefills[1].is_empty()
+    }
+
+    #[inline]
+    pub(super) fn has_wide_coexec_terminals(&self) -> bool {
+        !self.wide_coexec_terminals[0].is_empty() || !self.wide_coexec_terminals[1].is_empty()
+    }
+
+    #[inline]
+    pub(in crate::serve) fn wide_coexec_packed_terminals(
+        &self,
+    ) -> &[crate::prefill_batch::BatchGraph] {
+        &self.wide_coexec_packed_terminals
+    }
+
+    /// One whole sampling window, never a prefix. Offset the fused collector's
+    /// position by the prefix ladder length so equal capacities stay distinct.
+    pub(super) fn coexec_terminal_target(
+        &self,
+        tokens: usize,
+        no_mtp: bool,
+        max_cap: usize,
+        refused: &BTreeSet<String>,
+    ) -> Option<(usize, &str, usize)> {
+        let nm = usize::from(no_mtp);
+        self.wide_coexec_terminals[nm]
+            .iter()
+            .enumerate()
+            .find(|(_, t)| {
+                t.cap >= tokens && t.cap <= max_cap && !refused.contains(t.name.as_ref())
+            })
+            .map(|(i, t)| {
+                (
+                    self.wide_coexec_prefills[nm].len() + i,
+                    t.name.as_ref(),
+                    t.cap,
+                )
+            })
     }
 
     /// Iterate every non-refused wide `coexec_prefill{T}[-no-mtp]` graph
@@ -888,6 +1029,20 @@ impl DpEpGraphIndex {
         best.map(|(_, name)| name)
     }
 
+    /// Keep short tails on TP4. Require over half a bucket live so a missing
+    /// 2048 rung cannot upcast a 2048-token turn to a padded 4096 launch.
+    pub(in crate::serve) fn cp4_terminal_for(
+        &self,
+        remaining: usize,
+        max_cap: usize,
+        no_mtp: bool,
+    ) -> Option<&str> {
+        self.cp4_terminals[usize::from(no_mtp)]
+            .iter()
+            .find(|t| remaining > t.cap / 2 && remaining <= t.cap && t.cap <= max_cap)
+            .map(|t| t.name.as_ref())
+    }
+
     /// Whether the package declares any wide `CP4-EP4` (`cp4_prefill{T}[-no-mtp]`) graphs.
     #[inline]
     pub(in crate::serve) fn has_wide_cp4_prefills(&self) -> bool {
@@ -898,6 +1053,28 @@ impl DpEpGraphIndex {
     #[inline]
     pub(in crate::serve) fn has_wide_cp2_prefills(&self) -> bool {
         !self.wide_cp2_prefills[0].is_empty() || !self.wide_cp2_prefills[1].is_empty()
+    }
+
+    #[inline]
+    pub(super) fn has_wide_coexec_cp2_prefills(&self) -> bool {
+        self.wide_coexec_cp2_prefills.iter().any(|v| !v.is_empty())
+    }
+
+    /// Mixed CP2 has its own signed capacity ladder, even when a homogeneous
+    /// CP2 graph has the same width and MTP mode. Capacities are global.
+    pub(super) fn wide_coexec_cp2_prefills_for<'a>(
+        &'a self,
+        no_mtp: bool,
+        max_cap: usize,
+        refused: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = (&'a str, usize)> {
+        let targets = &self.wide_coexec_cp2_prefills[usize::from(no_mtp)];
+        let end = targets.partition_point(|t| t.cap <= max_cap);
+        targets[..end]
+            .iter()
+            .rev()
+            .filter(move |t| !refused.contains(t.name.as_ref()))
+            .map(|t| (t.name.as_ref(), t.cap))
     }
 
     /// Largest non-refused `cp{cp_group}_prefill{T}[-no-mtp]` graph whose
@@ -1569,7 +1746,7 @@ mod tests {
             if ember_core::is_narrow_graph_name(&contract.name) {
                 crate::contract_stage::is_narrow_ladder_prefill(graphs, contract)
             } else {
-                crate::contract_stage::is_ladder_prefill(graphs, contract)
+                crate::contract_stage::is_sampling_prefill(graphs, contract)
             }
         } else {
             let logical = ember_core::strip_narrow_graph_prefix(graph).unwrap_or(graph);
@@ -1585,6 +1762,8 @@ mod tests {
                 .filter(|g| {
                     ember_core::is_narrow_graph_name(&g.name) == is_narrow
                         && g.kind == kind::TERMINAL_PREFILL
+                        && !is_cp_prefill(&g.name)
+                        && !is_coexec_prefill(&g.name)
                         && !is_packed_prefill(
                             ember_core::strip_narrow_graph_prefix(&g.name).unwrap_or(&g.name),
                         )
@@ -2723,6 +2902,70 @@ mod tests {
     }
 
     #[test]
+    fn coexec_cp2_is_a_separate_signed_prefix_ladder() {
+        let mut serving = replay_serving(false, &[], false);
+        serving.contracts.model.graphs = [
+            "coexec_cp2_prefill1024",
+            "coexec_cp2_prefill1024",
+            "coexec_cp2_prefill4096",
+            "coexec_cp2_prefill1024-no-mtp",
+            "coexec_cp2_prefill1025",
+            "narrow-coexec_cp2_prefill512",
+        ]
+        .map(|g| transfer_graph(g, kind::PREFILL))
+        .into();
+        let empty = BTreeSet::new();
+        {
+            let idx = serving.dp_ep_graph_index();
+            assert!(idx.has_wide_coexec_cp2_prefills());
+            assert!(!idx.has_wide_cp2_prefills() && !idx.has_wide_coexec_prefills());
+            assert!(!idx.resolve("coexec_cp2_prefill4096").is_sampling_launch);
+            assert!(idx.wide_zero_live_encoder().is_none());
+            assert!(idx.wide_zero_live_prefill_full().is_none());
+            assert!(idx
+                .smallest_wide_non_terminal_prefill_for(1, false, &empty)
+                .is_none());
+            assert_eq!(
+                idx.wide_coexec_cp2_prefills_for(false, 4096, &empty)
+                    .collect::<Vec<_>>(),
+                [
+                    ("coexec_cp2_prefill4096", 4096),
+                    ("coexec_cp2_prefill1024", 1024)
+                ]
+            );
+            assert_eq!(
+                idx.wide_coexec_cp2_prefills_for(true, 1024, &empty)
+                    .collect::<Vec<_>>(),
+                [("coexec_cp2_prefill1024-no-mtp", 1024)]
+            );
+        }
+        serving
+            .contracts
+            .model
+            .graphs
+            .push(transfer_graph("cp2_prefill1024", kind::PREFILL));
+        let refused = BTreeSet::from(["coexec_cp2_prefill1024".to_owned()]);
+        {
+            let idx = serving.dp_ep_graph_index();
+            assert_eq!(
+                idx.wide_coexec_cp2_prefills_for(false, 2048, &refused)
+                    .next(),
+                None
+            );
+            assert_eq!(
+                idx.widest_non_terminal_cp_prefill_for(2, 8192, false, 4096, &refused),
+                Some(("cp2_prefill1024", 1024))
+            );
+        }
+        serving
+            .contracts
+            .model
+            .graphs
+            .retain(|g| g.name == "cp2_prefill1024");
+        assert!(!serving.dp_ep_graph_index().has_wide_coexec_cp2_prefills());
+    }
+
+    #[test]
     fn wide_coexec_subchunk_enumeration_and_remainder_retargeting_are_exact() {
         let mut serving = replay_serving(false, &[], false);
         serving.contracts.model.graphs = vec![
@@ -2852,6 +3095,63 @@ mod tests {
         assert_eq!(
             idx.smallest_wide_non_terminal_prefill_for(0, false, &no_refused),
             None
+        );
+    }
+
+    #[test]
+    fn coexec_packed_terminal_prefill_indexes_separately_from_single_lane_and_narrow() {
+        let mut serving = replay_serving(false, &[], false);
+        serving.contracts.model.graphs = vec![
+            transfer_graph("terminal_prefill512", kind::TERMINAL_PREFILL),
+            transfer_graph(
+                "coexec_packed_terminal_prefill-b2-w2048-p4096",
+                kind::TERMINAL_PREFILL,
+            ),
+            transfer_graph(
+                "coexec_packed_terminal_prefill-b2-w2048-p4096-no-mtp",
+                kind::TERMINAL_PREFILL,
+            ),
+            transfer_graph(
+                "narrow-coexec_packed_terminal_prefill-b2-w2048-p4096",
+                kind::TERMINAL_PREFILL,
+            ),
+        ];
+        let idx = serving.dp_ep_graph_index();
+        assert_eq!(
+            idx.wide_zero_live_prefill_full().map(|s| s.as_ref()),
+            Some("terminal_prefill512")
+        );
+        let names: Vec<(&str, u64, u64, u64, Option<bool>)> = idx
+            .wide_coexec_packed_terminals()
+            .iter()
+            .map(|b| {
+                (
+                    b.name.as_str(),
+                    b.batch,
+                    b.max_query_tokens,
+                    b.tokens,
+                    b.speculation_enabled,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (
+                    "coexec_packed_terminal_prefill-b2-w2048-p4096",
+                    2,
+                    2048,
+                    4096,
+                    Some(true)
+                ),
+                (
+                    "coexec_packed_terminal_prefill-b2-w2048-p4096-no-mtp",
+                    2,
+                    2048,
+                    4096,
+                    Some(false)
+                ),
+            ]
         );
     }
 }

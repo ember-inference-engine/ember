@@ -1147,7 +1147,7 @@ pub(crate) fn infer(
                     "[    OK    ] Stop.    status={} after {step} step(s){}",
                     rec.5,
                     if rec.5 == 3 {
-                        format!(" (error {})", rec.6)
+                        format!(" ({})", ember_core::completion::format_record_error(rec.6))
                     } else {
                         String::new()
                     }
@@ -1476,7 +1476,7 @@ pub(crate) fn infer(
                 .with_context(|| format!("closing snapshot ({snapshot})"))?;
             let after = read_record_full(&s, 0)?;
             println!(
-                "[    OK    ] Finish.   {snapshot} -> slot {} at {} consumed, rec={},{},{},{} status={} err={}",
+                "[    OK    ] Finish.   {snapshot} -> slot {} at {} consumed, rec={},{},{},{} status={} {}",
                 max_dest + 1,
                 rec.2,
                 after.0,
@@ -1484,7 +1484,7 @@ pub(crate) fn infer(
                 after.2,
                 after.3,
                 after.5,
-                after.6
+                ember_core::completion::format_record_error(after.6)
             );
             s.cuda.graph_exec_destroy(exec)?;
         }
@@ -1624,8 +1624,8 @@ pub(crate) fn infer(
                     let rec = read_record_full(&s, 0)?;
                     let pending = read_pending(&s, 0);
                     println!(
-                        "[    OK    ] Followup launch {name:<12} pending={pending:<7} rec={},{},{},{} status={} err={}",
-                        rec.0, rec.1, rec.2, rec.3, rec.5, rec.6
+                        "[    OK    ] Followup launch {name:<12} pending={pending:<7} rec={},{},{},{} status={} {}",
+                        rec.0, rec.1, rec.2, rec.3, rec.5, ember_core::completion::format_record_error(rec.6)
                     );
                     s.cuda.graph_exec_destroy(exec)?;
                 }
@@ -1709,8 +1709,9 @@ pub(crate) fn infer(
                         let pending = read_pending(&s, 0);
                         let rec = read_record_full(&s, 0)?;
                         println!(
-                            "[    OK    ] Followup step.  {} pending={pending:<7} rec={},{},{},{} status={} err={}",
-                            names[names.len() - 1], rec.0, rec.1, rec.2, rec.3, rec.5, rec.6
+                            "[    OK    ] Followup step.  {} pending={pending:<7} rec={},{},{},{} status={} {}",
+                            names[names.len() - 1], rec.0, rec.1, rec.2, rec.3, rec.5,
+                            ember_core::completion::format_record_error(rec.6)
                         );
                         if pending >= 0 && !guard.contains(&(pending as u32)) {
                             guard.push(pending as u32);

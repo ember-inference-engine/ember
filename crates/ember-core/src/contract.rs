@@ -222,6 +222,19 @@ pub const RESUME_OPERATION: u64 = 6;
 /// `PREFILL` graphs encoder-only.
 pub const TERMINAL_PREFILL: u64 = 14;
 
+/// Signed single-lane terminal captures for heterogeneous DP-EP waves. The
+/// optional MTP suffix changes the continuation state, not the token extent.
+#[must_use]
+pub fn coexec_terminal_prefill_capacity(name: &str) -> Option<usize> {
+    let tail = name.strip_prefix("coexec_terminal_prefill")?;
+    match tail.strip_suffix("-no-mtp").unwrap_or(tail) {
+        "256" => Some(256),
+        "512" => Some(512),
+        "1024" => Some(1024),
+        _ => None,
+    }
+}
+
 /// Whether a `GraphOperation` stages a prompt chunk: `PREFILL` (4) or
 /// `TERMINAL_PREFILL` (14). Both bind the same prefill input set.
 #[must_use]

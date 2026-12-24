@@ -210,9 +210,9 @@ fn admission_record(
     let header = header?;
     if header.status == 3 || header.error != 0 {
         anyhow::bail!(
-            "MTP admission failed: status {} error {}",
+            "MTP admission failed: status {} {}",
             header.status,
-            header.error
+            header.error_detail()
         );
     }
     let record = record?;

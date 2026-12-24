@@ -138,6 +138,63 @@ fn dp_ep_async_prep_chat_messages_responses_match_local_bit_for_bit() {
 }
 
 #[test]
+fn dp_ep_async_continuation_inherits_trace_tools_without_caching_delta_bytes() {
+    const PATH: &str = "/v1/chat/completions";
+    const HEADERS: &str =
+        "X-Ember-Request-Stamp: 1.c003\r\nX-Ember-Continuation-Clock-Ms: 3600099\r\n";
+    const EXPIRED: &str =
+        "X-Ember-Request-Stamp: 1.c004\r\nX-Ember-Continuation-Clock-Ms: 3600100\r\n";
+    let world = make_dp_ep_world();
+    let (mut serving, _) = agent_conformance::trace_serving_at_dsv41(128);
+    let mut delta = agent_conformance::trace_bodies("real-01").remove(0);
+    let expected = chat_input(&serving, &serving.tokenizer, &delta, PATH).unwrap();
+    let tools = delta
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("tools")
+        .unwrap();
+    let prefix: Vec<_> = delta["messages"]
+        .as_array_mut()
+        .unwrap()
+        .drain(..2)
+        .collect();
+    serving.cache_now_override = Some(100);
+    let created = run_handle_request_raw(
+        &mut serving,
+        "POST",
+        "/v1/continuations",
+        serde_json::to_vec(&serde_json::json!({"messages":prefix,"tools":tools,"ttl_secs":3600}))
+            .unwrap(),
+        "",
+    );
+    assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+    delta["continuation_id"] = response_body(&created)["id"].clone();
+    let body = serde_json::to_vec(&delta).unwrap();
+    serving.world = true;
+    serving.test_world = Some(Arc::clone(&world));
+    serving.prompt_tokens = world.prompt_tokens();
+    serving.dp_ep_pre_prep_active = true;
+    let env = serving.batch_prep_env(Arc::new(AtomicBool::new(false)));
+    let before = serving.raw_body_cache.stats();
+    pre_prepare_dp_ep_batch_lane(&env, &world, "POST", PATH, &body, HEADERS);
+    let (mut conn, _client) = pair();
+    let lane = prepare_batch_lane(&mut serving, &mut conn, HEADERS, &body, PATH).unwrap();
+    assert_eq!(world.batch_prep().dp_ep_hits(), 1);
+    assert_eq!(lane.input.ids, expected.ids);
+    assert_eq!(lane.req["tools"], tools);
+    assert_eq!(lane.input.session_boundary, expected.session_boundary);
+    assert_eq!(serving.raw_body_cache.stats(), before);
+
+    // Same delta and rank, new stamp: the worker's local uptime cannot
+    // extend the anchor lifetime or turn the prior result into a cache hit.
+    pre_prepare_dp_ep_batch_lane(&env, &world, "POST", PATH, &body, EXPIRED);
+    let (mut conn, _client) = pair();
+    assert!(prepare_batch_lane(&mut serving, &mut conn, EXPIRED, &body, PATH).is_none());
+    assert_eq!(world.batch_prep().dp_ep_hits(), 1);
+    assert_eq!(serving.raw_body_cache.stats(), before);
+}
+
+#[test]
 fn dp_ep_async_prep_respects_auth_files_context_dead_and_refusals() {
     let world = make_dp_ep_world();
     let (mut serving, _) = agent_conformance::trace_serving_at_dsv41(128);

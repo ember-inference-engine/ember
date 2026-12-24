@@ -171,7 +171,7 @@ fn hit_destination_skips_kv_checks_only_for_an_entirely_dedicated_ring() {
             released: &mut Vec::new(),
             park_victims: &mut Vec::new(),
         };
-        assert_eq!(ring.alloc_for(&[], &[1; 48], 8, 0), (expected, 0));
+        assert_eq!(ring.alloc_for(&[], &[1; 48], 8, 0, None), (expected, 0));
         assert!(ring.cached[0].in_use);
         assert!(ring.reserved_snapshots.contains(&11));
         assert_eq!(ring.reserved_snapshots.contains(&12), expected.is_some());
@@ -482,7 +482,7 @@ fn ring_reclaim_dense_and_sparse_match_legacy_hashset_oracle() {
                 released: &mut released,
                 park_victims: &mut victims,
             };
-            assert_eq!(ring.is_full(), legacy_full, "trial={trial} is_full");
+            assert_eq!(ring.is_full(None), legacy_full, "trial={trial} is_full");
         }
     }
     assert_eq!(
@@ -528,7 +528,7 @@ fn ring_reclaim_dense_and_sparse_match_legacy_hashset_oracle() {
         park_victims: &mut victims,
     };
     assert!(
-        !wide_ring.is_full(),
+        !wide_ring.is_full(None),
         "wide sparse ring must not report full"
     );
 }
@@ -572,7 +572,7 @@ fn snapshot_ring_is_full_word_boundaries_match_legacy_hashset_oracle() {
             released: &mut released,
             park_victims: &mut victims,
         };
-        assert_eq!(ring.is_full(), expected, "{label}");
+        assert_eq!(ring.is_full(None), expected, "{label}");
     };
 
     // Cover every 64-bit word boundary (partial tail, exact multiple, +1,
@@ -1474,7 +1474,7 @@ fn bench_ring_reclaim_dense_vs_legacy_hashset() {
         };
         let t5 = Instant::now();
         for _ in 0..iters {
-            black_box(ring.is_full());
+            black_box(ring.is_full(None));
         }
         let new_full = t5.elapsed().as_nanos() as f64 / iters as f64;
         println!(
@@ -2821,13 +2821,13 @@ fn pages_zero_alloc_bitset_and_admission_match_legacy_oracles() {
             park_victims: &mut park_victims,
         };
         assert!(
-            ring.is_full(),
+            ring.is_full(None),
             "span={span} must be full via 2-per-entry blocking"
         );
         // Unpin one row -> must immediately report not full.
         ring.cached.front_mut().unwrap().in_use = false;
         assert!(
-            !ring.is_full(),
+            !ring.is_full(None),
             "span={span} with 1 unpinned row must not be full"
         );
     }
@@ -3376,7 +3376,7 @@ fn bench_pages_zero_alloc_admission_ab() {
                 released: &mut released,
                 park_victims: &mut park_victims,
             };
-            let (got, _) = ring.alloc_for(black_box(&lives), &ids, 64, 20_000);
+            let (got, _) = ring.alloc_for(black_box(&lives), &ids, 64, 20_000, None);
             let g = got.unwrap();
             reserved.remove(&g);
             s1 = s1.wrapping_add(g);
@@ -3590,7 +3590,7 @@ fn bench_pages_zero_alloc_admission_ab() {
                     released: &mut rel,
                     park_victims: &mut pv,
                 };
-                s1 += usize::from(ring.is_full());
+                s1 += usize::from(ring.is_full(None));
             }
             ot[r] = t1.elapsed().as_nanos() as f64 / is_full_iters as f64;
             assert_eq!(s0, s1);
@@ -3723,4 +3723,149 @@ fn bench_pages_zero_alloc_admission_ab() {
             lt[2] / ot[2].max(1e-6)
         );
     }
+}
+
+#[test]
+fn snapshot_ring_pinned_slots_survive_ring_pressure_and_unpin_allows_reclaim() {
+    let boot = test_boot(0x67, 16);
+    let slot_lo = 10i64;
+    let slot_hi = 11i64;
+    let aliases: Vec<std::ops::Range<u32>> = vec![0..0, 0..0];
+    let mut cached = std::collections::VecDeque::from([
+        cached_for(&boot, &[1; 32], 10, 0, 1),
+        cached_for(&boot, &[2; 32], 11, 0, 1),
+    ]);
+    let mut next_slot = slot_lo;
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut released = Vec::new();
+    let mut victims = Vec::new();
+    let protected = [10i64].into_iter().collect();
+    let mut ring = SnapshotRing {
+        slot_lo,
+        slot_hi,
+        snapshot_row_lo: slot_lo,
+        page_tokens: 16,
+        max_batch: 1,
+        snapshot_pages: &aliases,
+        next_slot: &mut next_slot,
+        cached: &mut cached,
+        reserved_snapshots: &mut reserved,
+        released: &mut released,
+        park_victims: &mut victims,
+    };
+
+    // The older pinned anchor leaf (slot 10) is protected; the unpinned
+    // sibling slot 11 is the only legal ring victim.
+    let (slot, removed) = ring.alloc_for(&[], &[1; 32], 1, 0, Some(&protected));
+    assert_eq!(slot, Some(11));
+    assert_eq!(removed, 1);
+    assert_eq!(
+        ring.cached
+            .iter()
+            .map(|entry| entry.slot)
+            .collect::<Vec<_>>(),
+        vec![10]
+    );
+
+    // With only the pinned anchor remaining, ring pressure refuses to evict it.
+    let (slot, removed) = ring.alloc_for(&[], &[1; 32], 1, 0, Some(&protected));
+    assert_eq!(slot, None);
+    assert_eq!(removed, 0);
+    assert_eq!(ring.cached.len(), 1);
+    assert_eq!(ring.cached[0].slot, 10);
+
+    // Full, not an alias conflict: do not silently return a scratch row.
+    assert_eq!(
+        ring.fresh_slot(&[], 0, &[1; 32], 1, 0, Some(&protected)),
+        (None, 0)
+    );
+
+    // Exercise the sparse fullness fallback with one unreserved row.
+    ring.slot_hi = 70_000;
+    ring.reserved_snapshots.extend(12..=ring.slot_hi);
+    assert!(ring.is_full(Some(&protected)));
+    assert!(!ring.is_full(None));
+    ring.slot_hi = slot_hi;
+
+    // Once the anchor pin is gone the same ring pass reclaims it normally.
+    let (slot, removed) = ring.alloc_for(&[], &[1; 32], 1, 0, None);
+    assert_eq!(slot, Some(10));
+    assert_eq!(removed, 1);
+    assert!(ring.cached.is_empty());
+}
+
+#[test]
+fn pinned_anchor_protected_slots_includes_anchor_and_parent_lineage() {
+    use crate::serve::continuations::PinBasis;
+    use crate::serve::tests::replay_serving;
+    use crate::session_cache::BlockChain;
+
+    let boot = test_boot(0x68, 16);
+    let mut serving = replay_serving(false, &[], false);
+    serving.page_tokens = 16;
+    serving.prefix_boot = Some(boot.clone());
+    let domain = [0x5Au8; 32];
+    let tokens: Vec<u32> = (0..64).collect();
+    let root_chain = std::sync::Arc::new(BlockChain::new(16, domain, &tokens[..32]));
+    let child_chain = std::sync::Arc::new(BlockChain::new(16, domain, &tokens));
+    let pin_key = (
+        child_chain.domain(),
+        *child_chain.hashes().last().expect("child chain tip"),
+    );
+    let mut root = cached_for(&boot, &tokens[..32], 10, 0, 2);
+    root.chain = Some(std::sync::Arc::clone(&root_chain));
+    let mut child = cached_for(&boot, &tokens, 11, 0, 2);
+    child.chain = Some(std::sync::Arc::clone(&child_chain));
+    child.link = Some(ChainLink {
+        parent: Some(10),
+        reply: false,
+        stored_alloc: 2,
+        stored_turns: 2,
+        had_child: false,
+        shared_or_forked: false,
+        reused: false,
+    });
+    let sibling = cached_for(&boot, &[9; 32], 12, 0, 2);
+    *serving.cached = std::collections::VecDeque::from([root, child, sibling]);
+
+    assert_eq!(serving.pinned_anchor_protected_slots(), None);
+    serving
+        .continuations
+        .create_or_append(
+            &serde_json::json!({
+                "name": "ring-pinned-anchor",
+                "messages": [{"role": "user", "content": "pinned"}],
+                "pinned": true,
+            }),
+            None,
+            "",
+            "",
+            serving.cache_now_ms(),
+            |_, _, _, _, _| PinBasis {
+                token_count: tokens.len(),
+                pin_keys: vec![pin_key],
+            },
+        )
+        .expect("create pinned continuation");
+    let protected = serving
+        .pinned_anchor_protected_slots()
+        .expect("pinned slots");
+    assert!(
+        protected.contains(&11),
+        "pinned anchor tip must be protected"
+    );
+    assert!(
+        protected.contains(&10),
+        "pinned anchor parent/ancestor must be protected"
+    );
+    assert!(
+        !protected.contains(&12),
+        "unrelated sibling must stay reclaimable"
+    );
+
+    serving
+        .continuations
+        .delete("ring-pinned-anchor", "", serving.cache_now_ms())
+        .expect("delete pinned continuation");
+    assert_eq!(serving.pinned_anchor_protected_slots(), None);
 }

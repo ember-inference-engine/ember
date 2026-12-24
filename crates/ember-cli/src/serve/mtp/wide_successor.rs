@@ -1174,6 +1174,40 @@ impl Serving {
         })
     }
 
+    /// TP can agree a successor here. DP-EP has independent lane sets and
+    /// idle participants, so only predict a repeat of this rank's input
+    /// shape. Never enter a board, fund a page or enqueue a copy for it.
+    pub(super) fn prepare_wave_successor(
+        &mut self,
+        prepare_next: bool,
+        group: &mut [Live],
+        lanes: &[crate::mtp_serve::ServingLane],
+        plan: &RoundPlan,
+        input: &crate::mtp_serve::NamedSpecGraph,
+    ) -> Result<()> {
+        if prepare_next {
+            return self.prepare_wide_window(group, lanes);
+        }
+        if plan.submitted.len() > 1 && !self.deterministic && self.is_dp_ep_world() {
+            self.wide_stage.frame = None;
+            // Peer-copy epochs have already waited out the device window.
+            // Never apply this rank-local check to TP's collective above.
+            if self.last_launch_peer_drained() {
+                return Ok(());
+            }
+            // A fused width-one mask override has its own frame builder.
+            // Split proposals, in contrast, precede the verifier's masks.
+            if input.graph.width == 1 && group.iter().any(Live::needs_packed_mask) {
+                return Ok(());
+            }
+            if let Some(catalog) = &self.mtp_catalog {
+                let execution_rows = catalog.execution_rows_for(input);
+                self.stage_window_candidate(group, lanes, plan, &input.name, execution_rows);
+            }
+        }
+        Ok(())
+    }
+
     /// Steps (a) and (b) in round k's device window: agree the next
     /// boundary's plan ([`Self::prepare_wide_plan`]), fund predicted page
     /// crossings from the board's world-minimum free count
@@ -1328,21 +1362,37 @@ impl Serving {
             next
         };
         let execution_rows = catalog.execution_rows_for(&next.named);
+        self.stage_window_candidate(group, lanes, &next, &next.named.name, execution_rows);
+    }
+
+    // Split DP-EP uses the agreed verifier's submission and lengths, but
+    // the next frame belongs to the proposal, not to the chosen verifier.
+    fn stage_window_candidate(
+        &mut self,
+        group: &[Live],
+        lanes: &[crate::mtp_serve::ServingLane],
+        next: &RoundPlan,
+        graph: &str,
+        execution_rows: u64,
+    ) {
         let seq = crate::serve::wave_plan::spec_wave_sequence(self.submission, lanes);
-        let _ = with_wave_stage_lanes(&next, lanes, group, execution_rows, |stage_lanes| {
-            let wave = wave_inputs(&next, group, stage_lanes, seq, execution_rows);
+        let _ = with_wave_stage_lanes(next, lanes, group, execution_rows, |stage_lanes| {
+            let wave = SpecWaveInputs {
+                graph,
+                ..wave_inputs(next, group, stage_lanes, seq, execution_rows)
+            };
             #[cfg(test)]
             let load_plan = self.plan_override.as_ref().unwrap_or_else(|| &self.s.plan);
             #[cfg(not(test))]
             let load_plan = &self.s.plan;
             let verdict = match self.wide_stage.probe.first() {
-                Some((k, v)) if k.as_ref() == next.named.name.as_str() => *v,
+                Some((k, v)) if k.as_ref() == graph => *v,
                 _ => {
                     if let Some(pos) = self
                         .wide_stage
                         .probe
                         .iter()
-                        .position(|(k, _)| k.as_ref() == next.named.name.as_str())
+                        .position(|(k, _)| k.as_ref() == graph)
                     {
                         let v = self.wide_stage.probe[pos].1;
                         self.wide_stage.probe.swap(0, pos);
@@ -1356,9 +1406,7 @@ impl Serving {
                         )
                         .ok();
                         let pos = self.wide_stage.probe.len();
-                        self.wide_stage
-                            .probe
-                            .push((next.named.name.as_str().into(), verdict));
+                        self.wide_stage.probe.push((graph.into(), verdict));
                         if pos > 0 {
                             self.wide_stage.probe.swap(0, pos);
                         }
@@ -1494,6 +1542,138 @@ impl Serving {
             self.note_spec_frame_built(true);
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod dp_ep_window_tests {
+    use super::*;
+    use crate::serve::tests::{mtp_advanced_live, replay_serving};
+
+    #[test]
+    fn rank_local_preview_reuses_only_exact_independent_fused_or_proposal_frames() {
+        const FUSED: &str = "packed-speculative4x8-drafts7-tokens32";
+        const PROPOSAL: &str = "packed-proposal4x8-drafts7";
+        const VERIFY: &str = "packed-verify4x8-drafts7-tokens32";
+        for input in [FUSED, PROPOSAL] {
+            for counter in [
+                None,
+                Some(("pending_token_ids", 8)),
+                Some(("consumed_tokens", 19)),
+            ] {
+                let names = [FUSED, PROPOSAL, VERIFY];
+                let (mut pkg, mut load) = crate::contract_spec::measured_packed_gb202(&names);
+                pkg.model
+                    .graphs
+                    .retain(|g| names.contains(&g.name.as_str()));
+                let crate::mtp_serve::PackageEligibility::Eligible(catalog) =
+                    crate::mtp_serve::SpeculativeCatalog::classify(&pkg.model)
+                else {
+                    panic!("expected a split catalogue");
+                };
+                if let Some((name, source)) = counter {
+                    crate::contract_spec::bind_counter(&mut pkg, &mut load, input, name, source);
+                }
+                let mut serving = replay_serving(false, &[], false);
+                serving.test_world = Some(crate::serve::dp_ep_wave::dp_ep_audit_tests::dp4_world());
+                serving.contracts = pkg;
+                serving.plan_override = Some(load);
+                let mut group: Vec<_> = (0..4)
+                    .map(|slot| {
+                        let mut live = mtp_advanced_live(41, 7, 512, &[]).0;
+                        live.slot = slot;
+                        live.pages = vec![10 + slot as i32, 20 + slot as i32];
+                        live
+                    })
+                    .collect();
+                // The Wide executor can move every sidecar out of the live set.
+                let mut lanes: Vec<_> = group.iter_mut().map(|l| l.mtp.take().unwrap()).collect();
+                let fused = catalog.graphs().iter().find(|g| g.name == FUSED).unwrap();
+                let mut plan = RoundPlan {
+                    named: if input == PROPOSAL {
+                        catalog.split_verifiers()[0].clone()
+                    } else {
+                        fused.clone()
+                    },
+                    lengths: vec![Some(8); 4],
+                    submitted: vec![0, 1, 2, 3],
+                    total_rows: 32,
+                    width_reason: None,
+                    probe: false,
+                    ledger_decision: None,
+                };
+                let named = if input == PROPOSAL {
+                    catalog.split_proposals()[0].clone()
+                } else {
+                    fused.clone()
+                };
+                let rows = catalog.execution_rows_for(&named);
+                serving.mtp_catalog = Some(catalog);
+                serving.submission = serving.wave_sequence(&lanes);
+                let seq = serving.wave_sequence(&lanes);
+                serving.deterministic = true;
+                serving
+                    .prepare_wave_successor(false, &mut group, &lanes, &plan, &named)
+                    .unwrap();
+                assert_eq!(serving.spec_frames_built_during_flight, 0);
+                serving.deterministic = false;
+                serving.host_tier.force_peer_drained_for_test = true;
+                serving
+                    .prepare_wave_successor(false, &mut group, &lanes, &plan, &named)
+                    .unwrap();
+                assert_eq!(serving.spec_frames_built_during_flight, 0);
+                serving.host_tier.force_peer_drained_for_test = false;
+                serving
+                    .prepare_wave_successor(false, &mut group, &lanes, &plan, &named)
+                    .unwrap();
+                assert!(serving.prepared_step_plan.is_none());
+                assert_eq!(
+                    serving.spec_frames_built_during_flight,
+                    u64::from(counter.is_none())
+                );
+                plan.named = named;
+                lanes[0].lane.consumed += 1;
+                lanes[0].lane.pending = Some(17);
+                let (preview, report, _, _) = serving
+                    .wave_frame(&plan, &lanes, &group, rows, seq)
+                    .unwrap();
+                assert_eq!(
+                    serving.spec_frames_built_after_sync,
+                    u64::from(counter.is_some())
+                );
+                let (fresh, fresh_report, _, _) = serving
+                    .wave_frame(&plan, &lanes, &group, rows, seq)
+                    .unwrap();
+                assert_eq!(preview.writes, fresh.writes);
+                assert_eq!(report.frame, fresh_report.frame);
+                assert_eq!(report.graph, input);
+                if counter.is_some() {
+                    continue;
+                }
+                for change in 0..5 {
+                    serving
+                        .prepare_wave_successor(false, &mut group, &lanes, &plan, &plan.named)
+                        .unwrap();
+                    match change {
+                        0 => group[3].pages[1] += 1,
+                        1 => lanes[1].lane.generation += 1,
+                        2 => plan.lengths[2] = Some(7),
+                        3 => serving.wave_resident.invalidate(),
+                        _ => serving.submission += 1,
+                    }
+                    let seq = serving.wave_sequence(&lanes);
+                    let before = serving.spec_frames_built_after_sync;
+                    let (rebuilt, _, _, _) = serving
+                        .wave_frame(&plan, &lanes, &group, rows, seq)
+                        .unwrap();
+                    assert_eq!(serving.spec_frames_built_after_sync, before + 1);
+                    let (fresh, _, _, _) = serving
+                        .wave_frame(&plan, &lanes, &group, rows, seq)
+                        .unwrap();
+                    assert_eq!(rebuilt.writes, fresh.writes);
+                }
+            }
+        }
     }
 }
 

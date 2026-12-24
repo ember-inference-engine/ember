@@ -1004,3 +1004,25 @@ fn purged_stale_join_discards_inflight_batch_prep_entry() {
     drop(reclaimed);
     drop(guard);
 }
+
+#[test]
+fn follower_metrics_refresh_skips_idle_rounds_and_keeps_edge_and_interval() {
+    // A C=1 follower keeps only `DualModeEpochState::mirrors`: its local
+    // `lives` is empty from the first lockstep round. It must not trigger the
+    // shadow-probe D2H drain and full metrics snapshot every round.
+    let interval = super::DP_EP_METRICS_REFRESH_INTERVAL;
+    assert!(!super::dp_ep_metrics_due(false, false, Duration::ZERO));
+    assert!(!super::dp_ep_metrics_due(false, false, interval / 2));
+    // The owner refreshes once when its last local lane finishes.
+    assert!(super::dp_ep_metrics_due(true, false, Duration::ZERO));
+    // Active ranks still refresh on the fixed interval and never on every
+    // active round.
+    assert!(!super::dp_ep_metrics_due(true, true, Duration::ZERO));
+    assert!(super::dp_ep_metrics_due(true, true, interval));
+    // A rank that was already idle (e.g. a follower after its mirror retires)
+    // does not turn every idle loop iteration into a metrics refresh.
+    for elapsed in [Duration::ZERO, Duration::from_millis(1), interval / 4] {
+        assert!(!super::dp_ep_metrics_due(false, false, elapsed));
+    }
+    assert!(super::dp_ep_metrics_due(false, false, interval));
+}

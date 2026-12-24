@@ -166,6 +166,7 @@ impl Direct {
             "anthropic-beta",
             "x-agent-replay-session",
             "x-session-id",
+            "x-deepseek-harness-session-id",
         ];
         let headers = if headers.is_empty() {
             Vec::new()

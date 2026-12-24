@@ -376,7 +376,7 @@ pub(crate) const DEFAULT_MAX_DEMOTE_BYTES_PER_STEP: u64 = 256 * 1024 * 1024;
 /// Default per-step PCIe DMA ceiling for active-lane promotion (`8 MiB` ≈
 /// `0.28 ms` at `28.0 GB/s`).
 pub(crate) const DEFAULT_MAX_PROMOTE_BYTES_PER_STEP: u64 = 8 * 1024 * 1024;
-/// Default PCIe Gen4 x16 unidirectional DMA bandwidth on Super (`28.0 GB/s`).
+/// Default PCIe Gen4 x16 unidirectional DMA bandwidth on the reference host (`28.0 GB/s`).
 pub(crate) const DEFAULT_PCIE_GEN4_BW_GB_S: f64 = 28.0;
 /// Default per-step DSA sparse-prefetch latency budget (`500 µs` ≈ `14 MiB`).
 pub(crate) const DEFAULT_DSA_PREFETCH_MAX_US: u64 = 500;
@@ -870,11 +870,11 @@ pub(crate) fn execute_vmm_lease_migration<B: VmmCopyBackend>(
         ember_core::PagePoolError::ForeignLease
     );
     let lease_pages = lease.pages();
-    let tier_stats = pool.tier_stats();
-    let vram_boundary = tier_stats.vram_capacity as u64;
-    let total_capacity = tier_stats
-        .vram_capacity
-        .saturating_add(tier_stats.host_vmm_capacity) as u64;
+    // Pool tier geometry is immutable after construction; read the cached
+    // lock-free bounds instead of taking the PagePool mutex for `tier_stats`
+    // once per migrated entry on the wave boundary.
+    let vram_boundary = pool.vram_boundary() as u64;
+    let total_capacity = pool.capacity() as u64;
     let mut src_pages = Vec::with_capacity(positions.len());
 
     // Fast path: live callers always pass strictly ascending `positions`, so a

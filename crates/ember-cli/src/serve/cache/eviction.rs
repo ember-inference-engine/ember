@@ -160,6 +160,43 @@ pub(crate) fn idle_cached_reclaimable_pages_fast(
     index::idle_cached_reclaimable_pages_fast(cached)
 }
 
+/// Idle reclaimable page count that also excludes explicitly pinned Brain
+/// Anchor entries (`#2658`) and every ancestor whose pages their restore may
+/// still read.
+///
+/// [`idle_cached_reclaimable_pages_fast`] cannot see the continuation store's
+/// pinned `(domain, tip_hash)` keys, so a pinned multi-turn anchor and its
+/// parent chain were still reported as reclaimable headroom by callers such as
+/// Wide P2P hydration, CP warm hydration, and transfer-index admission. Those
+/// callers use the count to decide whether a P2P copy can be admitted or a
+/// cold eviction is needed; over-counting pinned pages can trigger a pointless
+/// eviction pass before the real `InsufficientHeadroom` refusal and can leave
+/// a caller believing it freed pages that the eviction path is forbidden to
+/// drop. When no anchors are pinned (the default) this is the exact fast path
+/// with one atomic-load-equivalent branch at the caller.
+pub(crate) fn idle_cached_reclaimable_pages_with_pinned_anchors(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    pinned_anchors: Option<&std::collections::HashSet<crate::serve::continuations::AnchorPinKey>>,
+) -> usize {
+    let Some(pinned) = pinned_anchors.filter(|pins| !pins.is_empty()) else {
+        return idle_cached_reclaimable_pages_fast(cached);
+    };
+    let ctx = super::gdsf::EvictionContext::default().with_pinned_anchors(Some(pinned));
+    idle_pages_by_slot(cached, &ctx)
+}
+
+pub(super) fn idle_pages_by_slot(
+    cached: &std::collections::VecDeque<CachedPrefix>,
+    ctx: &super::gdsf::EvictionContext<'_>,
+) -> usize {
+    let blocked = super::protected_reclaim_slots(cached, |e| e.in_use || ctx.is_pinned(e));
+    cached
+        .iter()
+        .filter(|entry| !blocked.contains(&entry.slot))
+        .map(|entry| entry.lease.as_ref().map_or(0, ember_core::PageLease::len))
+        .sum()
+}
+
 /// How long a checkpoint stays "active" for eviction ordering.
 ///
 /// The agent replay alternates C1 and C4 passes over the same eight
@@ -312,13 +349,20 @@ pub(crate) fn idle_victim_index_with(
     ctx: &super::gdsf::EvictionContext<'_>,
 ) -> Option<usize> {
     let children = index::SlotPresence::from_parents(cached);
+    // This path removes every alias of the selected leaf. Parent slots
+    // already have a child and are not candidates.
+    let blocked: index::SlotSet = cached
+        .iter()
+        .filter(|entry| entry.in_use || ctx.is_pinned(entry))
+        .map(|entry| entry.slot)
+        .collect();
     let (s0, s1) = cached.as_slices();
     let mut best: Option<IdleVictimKey> = None;
     for (index, entry) in s0.iter().chain(s1.iter()).enumerate() {
         // Leaves first: a chain parent's pages back its descendants, so an
         // idle parent is not a victim until the last child has retired. A
         // reply leaf goes before any exact boundary.
-        if children.contains(entry.slot) || entry.in_use {
+        if children.contains(entry.slot) || blocked.contains(&entry.slot) {
             continue;
         }
         let (flags, idle_ms) = IdleVictimKey::flags_and_idle(entry, now_ms);
@@ -555,7 +599,7 @@ pub(crate) fn take_idle_victims_for_pages_with(
             if slot_idx < child_len && child_gen[slot_idx] == g {
                 continue;
             }
-            if entry.in_use {
+            if entry.in_use || ctx.is_pinned(entry) {
                 continue;
             }
             let key = IdleVictimKey::from_entry(entry, now_ms, ctx, idx);
@@ -618,7 +662,7 @@ pub(crate) fn take_idle_victims_for_pages_with(
                         *count -= 1;
                         if *count == 0 {
                             let pidx = scratch.idx_val[p_slot] as usize;
-                            if !cached[pidx].in_use {
+                            if !cached[pidx].in_use && !ctx.is_pinned(&cached[pidx]) {
                                 heap.push(Reverse(IdleVictimKey::from_entry(
                                     &cached[pidx],
                                     now_ms,
@@ -712,7 +756,7 @@ pub(crate) fn take_idle_victims_for_pages_with(
         }
     }
     for (idx, entry) in cached.iter().enumerate() {
-        if !entry.in_use && child_count[idx] == 0 {
+        if !entry.in_use && !ctx.is_pinned(entry) && child_count[idx] == 0 {
             leaves.push(Reverse(IdleVictimKey::from_entry(entry, now_ms, ctx, idx)));
         }
     }
@@ -743,7 +787,7 @@ pub(crate) fn take_idle_victims_for_pages_with(
         if pidx != NO_IDX {
             let pidx = pidx as usize;
             child_count[pidx] -= 1;
-            if child_count[pidx] == 0 && !cached[pidx].in_use {
+            if child_count[pidx] == 0 && !cached[pidx].in_use && !ctx.is_pinned(&cached[pidx]) {
                 let parent = &cached[pidx];
                 heap.push(Reverse(IdleVictimKey::from_entry(
                     parent, now_ms, ctx, pidx,
@@ -788,11 +832,7 @@ fn entry_own_host_vmm_pages(
     total_capacity: u64,
 ) -> usize {
     entry.lease.as_ref().map_or(0, |lease| {
-        lease
-            .pages()
-            .iter()
-            .filter(|&&pid| pid >= vram_boundary && pid < total_capacity)
-            .count()
+        lease.host_vmm_pages_in_range(vram_boundary, total_capacity)
     })
 }
 
@@ -857,7 +897,11 @@ pub(crate) fn take_idle_host_vmm_victims_for_pages_with(
         }
     }
     for (idx, entry) in cached.iter().enumerate() {
-        if entry.in_use || entry.shared_readers > 0 || entry.row_reuse_inflight {
+        if entry.in_use
+            || entry.shared_readers > 0
+            || entry.row_reuse_inflight
+            || ctx.is_pinned(entry)
+        {
             blocked[idx] = true;
         }
         if let Some(parent_slot) = entry.parent_slot() {

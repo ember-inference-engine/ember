@@ -316,27 +316,36 @@ pub(crate) fn state_transfer_refusal_no_retry(
     }
 }
 
-/// True when any burst item whose completion row is validated in Phase 4 lacks
-/// an async `header_span` read-ahead AND a later launch in the same unsynced
-/// burst writes to the same completion `frame`.
+/// Mark each frame overwritten by a later launch for Phase 4. Reject the
+/// burst before submission if a required readback would be lost.
 ///
 /// Ignition's `_complete` zeroes every inactive slot on `frame`, so without an
 /// in-stream read-ahead captured before the later launch runs, the earlier
 /// item's mapped completion row would be wiped before Phase 4 reads it.
-pub(crate) fn burst_has_unprotected_frame_collision<I>(items: I) -> bool
+pub(crate) fn burst_frame_overwrites<I>(items: I) -> Option<Vec<bool>>
 where
     I: IntoIterator<Item = (usize, bool, bool)>,
+    I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
-    let list: Vec<(usize, bool, bool)> = items.into_iter().collect();
-    list.iter()
-        .enumerate()
-        .any(|(i, &(frame, needs_readback, has_ahead))| {
-            needs_readback
-                && !has_ahead
-                && list[i + 1..]
-                    .iter()
-                    .any(|&(later_frame, _, _)| later_frame == frame)
-        })
+    let items = items.into_iter();
+    let mut overwritten = vec![false; items.len()];
+    let mut seen = [0u64; 4];
+    let mut sparse = std::collections::HashSet::new();
+    for (i, (frame, needs_readback, has_ahead)) in items.enumerate().rev() {
+        let repeated = if let Some(word) = seen.get_mut(frame / 64) {
+            let bit = 1u64 << (frame % 64);
+            let present = *word & bit != 0;
+            *word |= bit;
+            present
+        } else {
+            !sparse.insert(frame)
+        };
+        if repeated && needs_readback && !has_ahead {
+            return None;
+        }
+        overwritten[i] = repeated;
+    }
+    Some(overwritten)
 }
 
 /// Settle a state-transfer row before [`state_transfer_refusal`] decides it.
@@ -679,10 +688,26 @@ pub(crate) fn format_wide_spec_refusal(d: &WideSpecRefusalDiag<'_>) -> String {
 }
 
 impl Serving {
+    /// Resolve a resident prefix-cache entry by exact slot in O(1) when
+    /// `resident_chain_index` is synchronized to `cached` without duplicate
+    /// slots, falling back to the exact linear scan when the index is
+    /// unsynced or duplicate slots exist.
+    #[inline]
+    pub(crate) fn cached_entry_by_slot(&self, slot: i64) -> Option<&CachedPrefix> {
+        cached_entry_by_slot_in(&self.resident_chain_index, &self.cached, slot, |_| true)
+    }
+
+    /// Publication may use any healthy alias covering the requested span,
+    /// not necessarily the first diagnostic match for the slot.
+    #[inline]
+    pub(super) fn cached_slot_covers(&self, slot: i64, span: usize) -> bool {
+        cached_slot_covers_in(&self.resident_chain_index, &self.cached, slot, span)
+    }
+
     /// Inspect the local prefix-cache entry backing `prefix_slot` BEFORE
     /// `invalidate_prefix_entry` removes it and clears `wide_p2p_hydrated_sources`.
     pub(crate) fn wide_restore_prefix_origin(&self, prefix_slot: i64) -> (Option<u64>, bool) {
-        let Some(entry) = self.cached.iter().find(|entry| entry.slot == prefix_slot) else {
+        let Some(entry) = self.cached_entry_by_slot(prefix_slot) else {
             return (None, false);
         };
         let peer_cid = self.wide_p2p_hydrated_sources.get(&entry.seq).copied();
@@ -717,10 +742,8 @@ impl Serving {
             host_tier: live.host_origin.is_some() || entry_host_origin,
             grammar_enabled: live.grammar.is_some(),
             native_mask: live
-                .native
-                .as_ref()
-                .and_then(|n| n.mask_active())
-                .unwrap_or(false),
+                .packed_mask()
+                .is_some_and(crate::serve::mtp::packed_mask::MaskLane::is_active),
             replan,
             total_refusals: self.metrics.prefix_refused_restores,
             refusal,
@@ -763,10 +786,41 @@ impl Serving {
     }
 }
 
+/// Shared slot lookup used by [`Serving::cached_entry_by_slot`] and its tests.
+#[inline]
+fn cached_entry_by_slot_in<'a>(
+    index: &ResidentChainIndex,
+    cached: &'a CachedRing,
+    slot: i64,
+    matches: impl Fn(&CachedPrefix) -> bool,
+) -> Option<&'a CachedPrefix> {
+    match index.try_find_slot_deque_index(cached, slot) {
+        Some(Some(idx)) => cached.get(idx).filter(|entry| matches(entry)),
+        Some(None) => None,
+        None => cached
+            .iter()
+            .find(|entry| entry.slot == slot && matches(entry)),
+    }
+}
+
+#[inline]
+fn cached_slot_covers_in(
+    index: &ResidentChainIndex,
+    cached: &CachedRing,
+    slot: i64,
+    span: usize,
+) -> bool {
+    cached_entry_by_slot_in(index, cached, slot, |entry| {
+        !entry.poisoned && entry.key.span() >= span
+    })
+    .is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::contract_stage::{kind, Resume};
+    use crate::prefix_cache::{PackageIdentity, PrefixIdentity, RenderIdentity, StateArm};
     use ember_core::completion::{RecordHeader, StateTransferFacts};
     use std::collections::VecDeque;
 
@@ -817,6 +871,105 @@ mod tests {
         .check()
         .expect_err("a zeroed header does not decode");
         Err(ember_core::completion::ReadFault::Record(fault).into())
+    }
+
+    fn slot_entry(slot: i64) -> CachedPrefix {
+        CachedPrefix {
+            key: PackageIdentity::new(PrefixIdentity {
+                tokens: vec![slot as u32; 16].into(),
+                render: RenderIdentity {
+                    style: 0,
+                    thinking: false,
+                },
+                images: Vec::new(),
+                page_tokens: 16,
+            }),
+            slot,
+            page_base: 0,
+            pages: Vec::new(),
+            lease: None,
+            stored_pages: 0,
+            page_count: 0,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            writer: None,
+            seq: slot as u64,
+            last_used: slot as u64,
+            last_active_ms: 0,
+            arm: StateArm::Speculative,
+            chain: None,
+            link: None,
+        }
+    }
+
+    #[test]
+    fn publication_accepts_any_healthy_alias_covering_the_boundary() {
+        for reverse in [false, true] {
+            for poisoned in [false, true] {
+                let mut ineligible = slot_entry(7);
+                ineligible.poisoned = poisoned;
+                if !poisoned {
+                    ineligible.key.prefix.tokens.truncate(8);
+                }
+                let mut aliases = [ineligible, slot_entry(7)];
+                if reverse {
+                    aliases.reverse();
+                }
+                let ring = CachedRing::from(VecDeque::from(aliases));
+                let mut index = ResidentChainIndex::default();
+                for synced in [false, true] {
+                    if synced {
+                        index.ensure_synced(&ring, 16);
+                    }
+                    assert!(cached_slot_covers_in(&index, &ring, 7, 16));
+                    assert!(!cached_slot_covers_in(&index, &ring, 7, 17));
+                    assert!(!cached_slot_covers_in(&index, &ring, 8, 16));
+                    let first = cached_entry_by_slot_in(&index, &ring, 7, |_| true).unwrap();
+                    assert!(std::ptr::eq(first, &ring[0]));
+                }
+            }
+        }
+    }
+
+    /// The indexed lookup must answer exactly like the linear fallback for
+    /// synced rings, unsynced/empty indices and duplicate-slot rings.
+    #[test]
+    fn cached_entry_by_slot_matches_linear_fallback_for_synced_and_stale_index() {
+        let ring = CachedRing::from(VecDeque::from([slot_entry(10), slot_entry(20)]));
+        let mut index = ResidentChainIndex::default();
+        index.ensure_synced(&ring, 16);
+        assert_eq!(
+            cached_entry_by_slot_in(&index, &ring, 20, |_| true).map(|entry| entry.slot),
+            Some(20)
+        );
+        assert!(cached_entry_by_slot_in(&index, &ring, 30, |_| true).is_none());
+        assert!(cached_slot_covers_in(&index, &ring, 20, 16));
+        assert!(!cached_slot_covers_in(&index, &ring, 20, 17));
+
+        let stale = ResidentChainIndex::default();
+        assert_eq!(
+            cached_entry_by_slot_in(&stale, &ring, 10, |_| true).map(|entry| entry.slot),
+            Some(10)
+        );
+        assert!(cached_entry_by_slot_in(&stale, &ring, 30, |_| true).is_none());
+
+        let duplicate = CachedRing::from(VecDeque::from([
+            slot_entry(10),
+            slot_entry(10),
+            slot_entry(20),
+        ]));
+        let mut duplicate_index = ResidentChainIndex::default();
+        duplicate_index.ensure_synced(&duplicate, 16);
+        assert_eq!(
+            cached_entry_by_slot_in(&duplicate_index, &duplicate, 10, |_| true)
+                .map(|entry| entry.slot),
+            Some(10)
+        );
+        assert!(cached_entry_by_slot_in(&duplicate_index, &duplicate, 30, |_| true).is_none());
     }
 
     /// Settle the read results `copies` in order. Returns the settled copy and
@@ -1013,25 +1166,34 @@ mod tests {
     }
 
     #[test]
-    fn burst_has_unprotected_frame_collision_detects_mapped_frame_reuse() {
-        assert!(!burst_has_unprotected_frame_collision([
-            (0, true, false),
-            (1, true, false),
-        ]));
-        assert!(!burst_has_unprotected_frame_collision([
-            (0, true, true),
-            (1, true, true),
-            (0, true, true),
-        ]));
-        assert!(!burst_has_unprotected_frame_collision([
-            (0, false, false),
-            (0, true, false),
-        ]));
-        assert!(burst_has_unprotected_frame_collision([
-            (0, true, false),
-            (1, true, false),
-            (0, true, false),
-        ]));
+    fn burst_frame_overwrites_detects_mapped_frame_reuse() {
+        for frame in [0, 63, 64, 255, 256, usize::MAX] {
+            assert_eq!(
+                burst_frame_overwrites([(frame, true, false), (1, true, false)]),
+                Some(vec![false, false])
+            );
+            assert_eq!(
+                burst_frame_overwrites([
+                    (frame, true, true),
+                    (1, true, true),
+                    (frame, true, true),
+                    (frame, true, false),
+                ]),
+                Some(vec![true, false, true, false])
+            );
+            assert_eq!(
+                burst_frame_overwrites([(frame, false, false), (frame, true, false)]),
+                Some(vec![true, false])
+            );
+            assert_eq!(
+                burst_frame_overwrites([
+                    (frame, true, false),
+                    (1, true, false),
+                    (frame, false, false),
+                ]),
+                None
+            );
+        }
     }
 
     #[test]

@@ -1646,3 +1646,167 @@ fn shared_context_end_tracks_trailing_user_pair_with_full_continuation_parity() 
     .unwrap();
     assert_eq!(tool_then_user, enc.run_transformed(&ttu_case).unwrap());
 }
+
+#[test]
+fn shared_context_end_stops_before_direct_user_prompt_past_leading_system_reminders() {
+    let enc = DsmlEncoder::from_builtin_asset();
+    let opts = RenderOptions::default();
+
+    let agents_md = "<system-reminder>\nInstructions from: AGENTS.md\nShared repo guidance.\n</system-reminder>";
+    let skills = "<system-reminder>\n<available_skills>\n- `build`: build project\n</available_skills>\n</system-reminder>";
+    let runtime_a = "<system-reminder>\nWorking directory: /cells/cell-a\n</system-reminder>";
+    let runtime_b = "<system-reminder>\nWorking directory: /cells/cell-b\n</system-reminder>";
+    let clock_a = "<system-reminder>\nCurrent time: 2026-12-22T09:50:00Z\n</system-reminder>";
+    let clock_b = "<system-reminder>\nCurrent time: 2026-12-22T09:51:00Z\n</system-reminder>";
+
+    // 1) dsh#5 `before-prompt` Turn 1: [system, <sr>AGENTS, <sr>skills, unique_task, <sr>runtime, <sr>clock]
+    //    `shared_context_end` must land immediately after `<sr>skills` and ahead of `unique_task`
+    //    so trailing per-turn reminders never overwrite it past the cell-specific prompt.
+    let cell_a = vec![
+        Message::system("You are a coding agent."),
+        Message::user(agents_md),
+        Message::user(skills),
+        Message::user("Fix bug A in crates/foo.rs."),
+        Message::user(runtime_a),
+        Message::user(clock_a),
+    ];
+    let cell_b = vec![
+        Message::system("You are a coding agent."),
+        Message::user(agents_md),
+        Message::user(skills),
+        Message::user("Fix bug B in crates/bar.rs."),
+        Message::user(runtime_b),
+        Message::user(clock_b),
+    ];
+
+    let full_a = enc.render_prompt(&cell_a, None, &opts).unwrap();
+    let full_b = enc.render_prompt(&cell_b, None, &opts).unwrap();
+    let ctx_a = full_a
+        .shared_context_end
+        .expect("before-prompt leading reminders publish shared_context_end");
+    let ctx_b = full_b
+        .shared_context_end
+        .expect("sibling cell publishes identical shared_context_end");
+    assert_eq!(ctx_a, ctx_b);
+    assert_eq!(&full_a.text[..ctx_a], &full_b.text[..ctx_b]);
+    assert!(full_a.text[..ctx_a].ends_with(skills));
+    assert_eq!(&full_a.text[ctx_a..ctx_a + 2], "\n\n");
+    assert!(full_a.text[ctx_a + 2..].starts_with("Fix bug A in crates/foo.rs."));
+
+    let case_a = Case::from_serving(&cell_a, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(full_a, enc.run_transformed(&case_a).unwrap());
+
+    // Continuation parity from [system], [system, AGENTS], and [system, AGENTS, skills].
+    for split in [1usize, 2usize, 3usize] {
+        let prior = enc.render_prompt(&cell_a[..split], None, &opts).unwrap();
+        let cut = prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+        let pfx_text = &prior.text[..cut];
+        let pfx_ranges: Vec<_> = prior
+            .special_ranges
+            .iter()
+            .take_while(|r| r.end <= cut)
+            .cloned()
+            .collect();
+        let parts = enc
+            .render_prompt_continuing_parts(
+                &cell_a[split..],
+                split,
+                &opts,
+                pfx_text,
+                &pfx_ranges,
+                prior.leading_system_end,
+                Some(cell_a[split - 1].role.as_str()),
+                false,
+            )
+            .unwrap();
+        let suffix = enc
+            .render_prompt_continuing_suffix(
+                &cell_a[split..],
+                split,
+                &opts,
+                pfx_text.len(),
+                prior.leading_system_end,
+                Some(cell_a[split - 1].role.as_str()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(parts, full_a, "continuing_parts split={split}");
+        assert_eq!(
+            suffix.shared_context_end, full_a.shared_context_end,
+            "continuing_suffix split={split}"
+        );
+    }
+
+    // 2) Multi-part direct prompt after leading reminders locks at the first direct prompt.
+    let multi_prompt = vec![
+        Message::system("You are a coding agent."),
+        Message::user(agents_md),
+        Message::user(skills),
+        Message::user("Part 1 of task A."),
+        Message::user("Part 2 of task A."),
+        Message::user(runtime_a),
+    ];
+    let full_multi = enc.render_prompt(&multi_prompt, None, &opts).unwrap();
+    assert_eq!(full_multi.shared_context_end, Some(ctx_a));
+    let multi_case = Case::from_serving(&multi_prompt, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(full_multi, enc.run_transformed(&multi_case).unwrap());
+
+    // 3) Default `after-prompt` shape: [system, unique_task, <sr>AGENTS, <sr>runtime, <sr>skills]
+    //    must yield `shared_context_end == None` so `serve/chat.rs` falls back to
+    //    `leading_system_boundary` instead of shadowing it with a private boundary.
+    let after_prompt = vec![
+        Message::system("You are a coding agent."),
+        Message::user("Fix bug A in crates/foo.rs."),
+        Message::user(agents_md),
+        Message::user(runtime_a),
+        Message::user(skills),
+    ];
+    let full_after = enc.render_prompt(&after_prompt, None, &opts).unwrap();
+    assert_eq!(full_after.shared_context_end, None);
+    let after_case = Case::from_serving(&after_prompt, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(full_after, enc.run_transformed(&after_case).unwrap());
+
+    for split in [1usize, 2usize] {
+        let prior = enc
+            .render_prompt(&after_prompt[..split], None, &opts)
+            .unwrap();
+        let cut = prior.replay_end.unwrap() - BUILTIN_ASSISTANT_MARKER.len();
+        let suffix = enc
+            .render_prompt_continuing_suffix(
+                &after_prompt[split..],
+                split,
+                &opts,
+                cut,
+                prior.leading_system_end,
+                Some(after_prompt[split - 1].role.as_str()),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            suffix.shared_context_end, None,
+            "after-prompt continuing_suffix split={split} must stay None"
+        );
+    }
+
+    // 4) Aider-style `[system, user(READ ONLY), assistant(ack), user(editable), user(<sr>clock)]`
+    //    keeps `shared_context_end` ahead of `<｜User｜>` rather than advancing past `editable`.
+    let aider_with_reminder = vec![
+        Message::system("Act as an expert software developer."),
+        Message::user("READ ONLY context."),
+        Message::assistant("Ok."),
+        Message::user("Editable file contents."),
+        Message::user(clock_a),
+    ];
+    let full_aider = enc
+        .render_prompt(&aider_with_reminder, None, &opts)
+        .unwrap();
+    let aider_ctx = full_aider
+        .shared_context_end
+        .expect("assistant->user boundary preserved despite trailing reminder");
+    assert!(full_aider.text[..aider_ctx].ends_with(EOS));
+    assert!(full_aider.text[aider_ctx..].starts_with(USER_SP));
+    assert!(full_aider.text[aider_ctx + USER_SP.len()..].starts_with("Editable file contents."));
+    let aider_case =
+        Case::from_serving(&aider_with_reminder, None, &opts, &enc.tag_separator).unwrap();
+    assert_eq!(full_aider, enc.run_transformed(&aider_case).unwrap());
+}

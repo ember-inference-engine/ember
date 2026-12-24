@@ -89,6 +89,7 @@ pub(super) struct SeedPassState {
     upload_us: u64,
     pending_uploads: bool,
     unverified: Vec<UnverifiedSeed>,
+    quarantined_unmapped: std::collections::BTreeSet<String>,
 }
 
 impl SeedPassState {
@@ -105,6 +106,16 @@ impl SeedPassState {
             upload_us: 0,
             pending_uploads: false,
             unverified: Vec::new(),
+            quarantined_unmapped: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn note_unmapped_quarantine(&mut self, name: &str, unmapped_count: usize) {
+        if self.quarantined_unmapped.insert(name.to_string()) {
+            serve_err!(
+                "[  warn  ] Graph quarantine.  {name}: skipping instantiation \
+                 ({unmapped_count} unmapped reservation argument(s))"
+            );
         }
     }
 
@@ -416,8 +427,8 @@ impl Serving {
         //
         // Only the named state rungs stay in tier one: a package declares a
         // twin per batch width, and seeding all of them cost more than the
-        // `/health` budget. [`first_turn_inits`] and [`smallest_twin_name`] are
-        // the same choices the request ladders make.
+        // `/health` budget. Keep rank-local alternatives deferred when their
+        // suffix ordering differs from the ordinary ladder's twin key.
         //
         // Keep every complete speculative graph on an MTP boot; split phases
         // also need executables, but only if this boot can dispatch them.
@@ -429,8 +440,10 @@ impl Serving {
         // launch, so the second shape is not seeded there.
         let graphs = &self.contracts.model.graphs;
         let inits = first_turn_inits(graphs);
-        let snapshot = smallest_twin_name(graphs, kind::SNAPSHOT);
-        let restore = smallest_twin_name(graphs, kind::RESTORE);
+        let snapshot = crate::contract_stage::lane_snapshot_graph(&self.contracts);
+        let restore = crate::contract_stage::restore_graph_name(&self.contracts.model);
+        let local_init = self.rank_local_init_graph_name();
+        let local_snapshot = self.rank_local_snapshot_graph_name();
         let serves_images = graphs.iter().any(|graph| graph.kind == kind::VISION);
         // The speculative catalog is `(batch, width)`-sorted; keep that order
         // inside each speculative band (the one-lane family first) so a
@@ -560,6 +573,19 @@ impl Serving {
                         kind::RESTORE => restore.as_deref() == Some(graph.name.as_str()),
                         _ => false,
                     };
+                    // Wide state transfers run per lane, even in a burst.
+                    // Narrow and CP graphs retain their existing policy gates.
+                    if !first_turn && narrow_tail.is_none() {
+                        let reachable = match graph.kind {
+                            kind::INIT => local_init == Some(logical_name),
+                            kind::SNAPSHOT => local_snapshot.as_deref() == Some(logical_name),
+                            kind::RESTORE => false,
+                            _ => true,
+                        };
+                        if !reachable {
+                            continue;
+                        }
+                    }
                     let priority = seed_priority(logical_name, graph.kind, false);
                     add(self.catalogue_seed(&graph.name, false, !first_turn, priority));
                 }
@@ -777,8 +803,20 @@ impl Serving {
             );
         }
         let free_after = state.ledger.last_probed_free();
+        if !state.quarantined_unmapped.is_empty() {
+            self.metrics.quarantined_unmapped_graphs.fetch_add(
+                state.quarantined_unmapped.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let pruned_any = self.apply_unmapped_graph_quarantine(&mut state);
+        let final_plan = if pruned_any {
+            self.catalogue_seed_plan()
+        } else {
+            plan
+        };
         self.finish_catalogue_tier(
-            &plan,
+            &final_plan,
             deferred,
             state.seeded,
             Some(free_before),
@@ -786,6 +824,63 @@ impl Serving {
             state.local,
             started,
         );
+    }
+
+    /// Prune quarantined redundant split-verifier graphs from the active
+    /// speculative catalogs so no planner or DP-EP step report ever selects a
+    /// graph whose rank-argument audit reported unmapped reservation pointers.
+    ///
+    /// Any quarantined graph that is not a redundant split verifier (e.g. a
+    /// prefill/state graph or the sole verifier for a proposal rung) is left
+    /// unpruned and marks the tier with [`SeedRefusal::Build`] so boot fails
+    /// closed instead of claiming `graphs_ready`.
+    fn apply_unmapped_graph_quarantine(&mut self, state: &mut SeedPassState) -> bool {
+        if state.quarantined_unmapped.is_empty() {
+            return false;
+        }
+        let mut pruned: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for catalog in [
+            self.mtp_catalog.as_mut(),
+            self.narrow_mtp_catalog.as_mut(),
+            self.cp_decode_mtp_catalog.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for name in catalog.prune_redundant_split_verifiers(&state.quarantined_unmapped) {
+                pruned.insert(name);
+            }
+        }
+        if !pruned.is_empty() {
+            let names: Vec<&str> = pruned.iter().map(String::as_str).collect();
+            serve_err!(
+                "[  warn  ] Graph quarantine.  pruned {} redundant split-verify graph(s) \
+                 with unmapped reservation args: [{}]",
+                names.len(),
+                names.join(", "),
+            );
+        }
+        let unprunable: Vec<&str> = state
+            .quarantined_unmapped
+            .iter()
+            .filter(|name| !pruned.contains(name.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !unprunable.is_empty() {
+            serve_err!(
+                "[  ERR   ] Graph quarantine.  {} required graph(s) carry unmapped \
+                 reservation args and cannot be pruned safely: [{}]",
+                unprunable.len(),
+                unprunable.join(", "),
+            );
+            state.local = Some(
+                state
+                    .local
+                    .unwrap_or(SeedRefusal::Deferred)
+                    .worse(SeedRefusal::Build),
+            );
+        }
+        !pruned.is_empty()
     }
 
     /// Streaming Payload-2 catalogue seeder: overlaps a persistent bounded pool
@@ -956,19 +1051,27 @@ impl Serving {
                                 return false;
                             }
                             emit_rank_audit(&mut own_audits, &seed.name, ready.audit.as_ref());
-                            let seeded = self.seed_one_prebuilt_catalogue_graph(
-                                seed,
-                                ready.counts.0,
-                                ready.result,
-                                destroyer,
-                                state,
-                            );
-                            if !seeded {
-                                stopped_at = Some(run.start + 1);
+                            let unmapped = ready.audit.as_ref().map_or(0, |a| a.unmapped_count());
+                            if unmapped > 0 {
+                                state.note_unmapped_quarantine(&seed.name, unmapped);
+                                drop(ready.result);
+                                true
+                            } else {
+                                let seeded = self.seed_one_prebuilt_catalogue_graph(
+                                    seed,
+                                    ready.counts.0,
+                                    ready.result,
+                                    destroyer,
+                                    state,
+                                );
+                                if !seeded {
+                                    stopped_at = Some(run.start + 1);
+                                }
+                                seeded
                             }
-                            seeded
                         }
                         PrefetchedSeedGraph::PrebuiltBatch { audit, items } => {
+                            let unmapped = audit.as_ref().map_or(0, |a| a.unmapped_count());
                             let mut keep_going = true;
                             for (offset, (seed, ready)) in
                                 pending[run.start..run.end].iter().zip(items).enumerate()
@@ -978,6 +1081,11 @@ impl Serving {
                                     break;
                                 }
                                 emit_rank_audit(&mut own_audits, &seed.name, audit.as_ref());
+                                if unmapped > 0 {
+                                    state.note_unmapped_quarantine(&seed.name, unmapped);
+                                    drop(ready.result);
+                                    continue;
+                                }
                                 if !self.seed_one_prebuilt_catalogue_graph(
                                     seed,
                                     ready.counts.0,
@@ -993,6 +1101,7 @@ impl Serving {
                             keep_going
                         }
                         PrefetchedSeedGraph::Ready(loaded) => {
+                            let unmapped = loaded.audit.as_ref().map_or(0, |a| a.unmapped_count());
                             let mut keep_going = true;
                             for (offset, seed) in pending[run.start..run.end].iter().enumerate() {
                                 if crate::serve::shutdown::requested() {
@@ -1000,6 +1109,10 @@ impl Serving {
                                     break;
                                 }
                                 emit_rank_audit(&mut own_audits, &seed.name, loaded.audit.as_ref());
+                                if unmapped > 0 {
+                                    state.note_unmapped_quarantine(&seed.name, unmapped);
+                                    continue;
+                                }
                                 if !self.seed_one_catalogue_graph(seed, &loaded.graph, state) {
                                     stopped_at = Some(run.start + offset + 1);
                                     keep_going = false;
@@ -1035,6 +1148,7 @@ impl Serving {
                             let mut keep_going = true;
                             match &loaded {
                                 Ok((graph, audit)) => {
+                                    let unmapped = audit.as_ref().map_or(0, |a| a.unmapped_count());
                                     for (offset, seed) in
                                         pending[run.start..run.end].iter().enumerate()
                                     {
@@ -1047,6 +1161,10 @@ impl Serving {
                                             &seed.name,
                                             audit.as_ref(),
                                         );
+                                        if unmapped > 0 {
+                                            state.note_unmapped_quarantine(&seed.name, unmapped);
+                                            continue;
+                                        }
                                         if !self.seed_one_catalogue_graph(seed, graph, state) {
                                             stopped_at = Some(run.start + offset + 1);
                                             keep_going = false;
@@ -1139,6 +1257,14 @@ impl Serving {
                             &seed.name,
                             loaded_graph.audit.as_ref(),
                         );
+                        let unmapped = loaded_graph
+                            .audit
+                            .as_ref()
+                            .map_or(0, |a| a.unmapped_count());
+                        if unmapped > 0 {
+                            state.note_unmapped_quarantine(&seed.name, unmapped);
+                            continue;
+                        }
                         if !self.seed_one_catalogue_graph(seed, &loaded_graph.graph, state) {
                             state.note_exhausted_remaining(
                                 pending.len().saturating_sub(win.start + local_idx + 1),
@@ -2177,5 +2303,140 @@ mod tests {
                 "{narrow_name} must stay excluded when dual-mode is disabled"
             );
         }
+    }
+
+    #[test]
+    fn unmapped_graph_quarantine_prunes_redundant_split_verifiers_and_fails_closed_on_required() {
+        use crate::contract_stage::kind;
+        use crate::serve::tests::{replay_serving, transfer_graph};
+        use ember_core::ContractInput;
+
+        const RAW: &[u8] = include_bytes!("../../../../../fixtures/gb202-manifest.bin");
+        let meta = ember_core::Metadata::parse(RAW, u64::MAX).expect("gb202 manifest");
+        let mut model = meta.model_contract().expect("gb202 model contract");
+        let mut template = model
+            .graphs
+            .iter()
+            .find(|g| g.kind == kind::SPECULATIVE && !g.inputs.is_empty())
+            .expect("gb202 manifest must include a speculative graph")
+            .clone();
+        template
+            .inputs
+            .retain(|input| matches!(input.source, 15 | 2 | 3 | 4 | 6 | 29));
+        template.inputs.push(ContractInput {
+            name: "page_tables".to_string(),
+            source: 14,
+            indexing: 3,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+        template.inputs.push(ContractInput {
+            name: ember_core::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER.to_string(),
+            source: ember_core::contract::SPECULATIVE_PREFIX_LIMIT,
+            indexing: 2,
+            value_offset: 0,
+            padding: 0,
+            tensor: None,
+        });
+        template.state_rows_per_request = 16;
+
+        let spec_names = [
+            "speculative1x1",
+            "packed-proposal1x6-drafts5",
+            "packed-verify1x16-drafts5-tokens6",
+            "packed-proposal64x6-drafts5",
+            "packed-verify64x16-drafts5-tokens384",
+            "packed-proposal128x6-drafts5",
+            "packed-verify128x16-drafts5-tokens512",
+            "packed-verify128x16-drafts5-tokens768",
+            "packed-verify128x16-drafts5-tokens1536",
+            "packed-proposal256x6-drafts5",
+            "packed-verify256x16-drafts5-tokens768",
+            "packed-verify256x16-drafts5-tokens1024",
+            "packed-verify256x16-drafts5-tokens1536",
+        ];
+        model.graphs = vec![transfer_graph("prefill4096", kind::PREFILL)];
+        for name in spec_names {
+            let mut g = template.clone();
+            g.name = name.to_string();
+            model.graphs.push(g);
+        }
+        let catalog = match crate::mtp_serve::SpeculativeCatalog::classify(&model) {
+            crate::mtp_serve::PackageEligibility::Eligible(cat) => cat,
+            other => panic!("expected synthetic SA-16 split catalog to be Eligible, got {other:?}"),
+        };
+        assert_eq!(catalog.split_verifiers().len(), 8);
+        assert_eq!(catalog.sa_extension_depth(), 10);
+
+        let mut serving = replay_serving(false, &[], false);
+        serving.contracts.model = model;
+        serving.mtp = true;
+        serving.mtp_split_enabled = true;
+        serving.mtp_catalog = Some(catalog);
+
+        // 1. Quarantining redundant tokens1536 verifiers prunes ONLY those two
+        //    graphs, keeps tokens768/tokens1024, preserves SA depth, removes
+        //    them from catalogue_seed_plan, and leaves state.local == None.
+        let mut state = SeedPassState::new(4 << 30, 512 << 20);
+        state.note_unmapped_quarantine("packed-verify128x16-drafts5-tokens1536", 86);
+        state.note_unmapped_quarantine("packed-verify256x16-drafts5-tokens1536", 86);
+        assert!(serving.apply_unmapped_graph_quarantine(&mut state));
+        assert_eq!(state.local, None);
+
+        let cat = serving.mtp_catalog.as_ref().expect("catalog remains live");
+        assert_eq!(cat.split_verifiers().len(), 6);
+        assert_eq!(cat.sa_extension_depth(), 10);
+        assert!(cat
+            .graph_ref_by_name("packed-verify128x16-drafts5-tokens1536")
+            .is_none());
+        assert!(cat
+            .graph_ref_by_name("packed-verify256x16-drafts5-tokens1536")
+            .is_none());
+        assert!(cat
+            .graph_ref_by_name("packed-verify128x16-drafts5-tokens768")
+            .is_some());
+        assert!(cat
+            .graph_ref_by_name("packed-verify256x16-drafts5-tokens1024")
+            .is_some());
+        assert!(cat
+            .dp_ep_verifier_rows()
+            .iter()
+            .all(|v| !v.name.ends_with("tokens1536")));
+        let prop256 = cat
+            .split_proposal_for(256, 16, 5)
+            .expect("proposal256 remains paired");
+        let v256: Vec<&str> = cat
+            .split_verifiers_for(prop256, 0, 0)
+            .into_iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(
+            v256,
+            vec![
+                "packed-verify256x16-drafts5-tokens768",
+                "packed-verify256x16-drafts5-tokens1024",
+            ]
+        );
+        let (slice256, _) = cat
+            .split_verifiers_slice_for(prop256, 0, 0)
+            .expect("indexed slice rebuilt");
+        assert_eq!(slice256.len(), 2);
+        let pruned_plan = serving.catalogue_seed_plan();
+        assert!(pruned_plan.iter().all(|s| !s.name.ends_with("tokens1536")));
+
+        // 2. Quarantining the SOLE verifier for a proposal rung or a required
+        //    non-split graph must NOT drop it and must fail closed via Build.
+        let mut sole_state = SeedPassState::new(4 << 30, 512 << 20);
+        sole_state.note_unmapped_quarantine("packed-verify64x16-drafts5-tokens384", 4);
+        sole_state.note_unmapped_quarantine("prefill4096", 2);
+        assert!(!serving.apply_unmapped_graph_quarantine(&mut sole_state));
+        assert_eq!(sole_state.local, Some(SeedRefusal::Build));
+        assert!(serving
+            .mtp_catalog
+            .as_ref()
+            .unwrap()
+            .graph_ref_by_name("packed-verify64x16-drafts5-tokens384")
+            .is_some());
     }
 }

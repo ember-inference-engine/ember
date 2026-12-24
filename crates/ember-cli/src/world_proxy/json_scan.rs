@@ -18,8 +18,9 @@ pub(super) const AFFINITY_USER_BYTES: usize = 512;
 const MAX_JSON_DEPTH: usize = 128;
 
 /// Metadata extracted from a request JSON body in one pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RequestJsonSummary {
+    pub(super) continuation_id: Option<String>,
     /// True iff `body` is valid JSON whose top-level `"stream"` field is `true`.
     pub(super) stream: bool,
     /// Deterministic 64-bit FNV-1a prefix-affinity hash, matching the DOM
@@ -29,15 +30,19 @@ pub(super) struct RequestJsonSummary {
     /// DP-EP rank routing (`david/ember#2008`).
     pub(super) content_prefixes: crate::dp_ep_router::ContentPrefixes,
     /// True iff the request supplied a non-empty top-level `"prompt_cache_key"`
-    /// string (`affinity_hash` hashes that key rather than message content).
+    /// string (or standalone `"continuation_id"` fallback before continuation
+    /// routing enrichment).
     pub(super) has_prompt_cache_key: bool,
+    /// True iff the request explicitly supplied a non-empty top-level
+    /// `"prompt_cache_key"` string (never set from `"continuation_id"`).
+    pub(super) has_explicit_prompt_cache_key: bool,
     /// Effective combined (`X-Ember-Cache-Salt` header + JSON `"cache_salt"`)
     /// isolation salt extracted during the same pass.
     pub(super) cache_salt: Option<crate::prefix_cache::CacheSalt>,
 }
 
 /// 64-bit FNV-1a hasher used for session-header and prefix-affinity keys.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Fnv1a64(u64);
 
 impl Fnv1a64 {
@@ -102,17 +107,22 @@ pub(super) fn scan_request_json_with_header_and_body_salt(
     body: &[u8],
     header_salt: Option<crate::prefix_cache::CacheSalt>,
 ) -> (RequestJsonSummary, Option<crate::prefix_cache::CacheSalt>) {
+    scan_request_json_with_continuation_base_inner(body, header_salt, None)
+}
+
+/// Extend an incremental [`MessagePrefixCursor`] with the `"messages"` array
+/// inside a `/v1/continuations` create or `/append` JSON body.
+///
+/// Mirrors [`scan_request_json`]'s `read_messages_array` byte-for-byte so
+/// later delta `/v1/chat/completions` turns produce the exact same progressive
+/// `ContentPrefixes` and leading `system + first_user` affinity hash as an
+/// unstripped full-history request.
+pub(crate) fn extend_continuation_cursor(
+    base: Option<&MessagePrefixCursor>,
+    body: &[u8],
+) -> Option<MessagePrefixCursor> {
     if body.is_empty() {
-        return (
-            RequestJsonSummary {
-                stream: false,
-                affinity_hash: None,
-                content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
-                has_prompt_cache_key: false,
-                cache_salt: header_salt,
-            },
-            None,
-        );
+        return None;
     }
     let mut scanner = JsonScanner {
         bytes: body,
@@ -121,16 +131,54 @@ pub(super) fn scan_request_json_with_header_and_body_salt(
         #[cfg(target_arch = "x86_64")]
         has_avx2: std::arch::is_x86_feature_detected!("avx2"),
     };
-    scanner.scan_root(header_salt).unwrap_or((
-        RequestJsonSummary {
-            stream: false,
-            affinity_hash: None,
-            content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
-            has_prompt_cache_key: false,
-            cache_salt: header_salt,
-        },
-        None,
-    ))
+    scanner.scan_continuation_messages(base).ok()
+}
+
+/// Re-scan a delta `/v1/chat/completions` body seeded with a resolved
+/// continuation's [`MessagePrefixCursor`] and inherited body `cache_salt`,
+/// producing the exact `ContentPrefixes`, `affinity_hash`, and `cache_salt`
+/// of the expanded full conversation without treating the rotating
+/// `continuation_id` as an explicit `prompt_cache_key`.
+pub(super) fn scan_request_json_with_continuation_base(
+    body: &[u8],
+    header_salt: Option<crate::prefix_cache::CacheSalt>,
+    base: &MessagePrefixCursor,
+    inherited_body_salt: Option<crate::prefix_cache::CacheSalt>,
+) -> (RequestJsonSummary, Option<crate::prefix_cache::CacheSalt>) {
+    scan_request_json_with_continuation_base_inner(
+        body,
+        header_salt,
+        Some((base, inherited_body_salt)),
+    )
+}
+
+fn scan_request_json_with_continuation_base_inner(
+    body: &[u8],
+    header_salt: Option<crate::prefix_cache::CacheSalt>,
+    continuation_base: Option<(&MessagePrefixCursor, Option<crate::prefix_cache::CacheSalt>)>,
+) -> (RequestJsonSummary, Option<crate::prefix_cache::CacheSalt>) {
+    let empty_summary = |cache_salt| RequestJsonSummary {
+        stream: false,
+        affinity_hash: None,
+        content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
+        has_prompt_cache_key: false,
+        has_explicit_prompt_cache_key: false,
+        continuation_id: None,
+        cache_salt,
+    };
+    if body.is_empty() {
+        return (empty_summary(header_salt), None);
+    }
+    let mut scanner = JsonScanner {
+        bytes: body,
+        pos: 0,
+        saw_complex_number: false,
+        #[cfg(target_arch = "x86_64")]
+        has_avx2: std::arch::is_x86_feature_detected!("avx2"),
+    };
+    scanner
+        .scan_root(header_salt, continuation_base)
+        .unwrap_or((empty_summary(header_salt), None))
 }
 
 /// Outcome of the zero-DOM [`rewrite_force_buffered`] pass.
@@ -258,6 +306,7 @@ fn validate_utf8_char(bytes: &[u8], i: usize) -> Result<usize, ()> {
 }
 
 /// Bounded byte accumulator for streaming JSON prefix extraction.
+#[derive(Clone, Debug)]
 struct BoundedPrefix {
     bytes: Vec<u8>,
     limit: usize,
@@ -293,6 +342,41 @@ impl BoundedPrefix {
     }
 }
 
+/// Incremental prefix-routing state accumulated over a stored continuation's
+/// canonical message history.
+#[derive(Clone, Debug)]
+pub(crate) struct MessagePrefixCursor {
+    cum_hash: Fnv1a64,
+    cum_bytes: u32,
+    content_prefixes: crate::dp_ep_router::ContentPrefixes,
+    sys: BoundedPrefix,
+    first_user: Option<BoundedPrefix>,
+}
+
+impl Default for MessagePrefixCursor {
+    fn default() -> Self {
+        let mut cum_hash = Fnv1a64::new();
+        cum_hash.update(b"msgs:");
+        Self {
+            cum_hash,
+            cum_bytes: 0,
+            content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
+            sys: BoundedPrefix::new(AFFINITY_SYSTEM_BYTES),
+            first_user: None,
+        }
+    }
+}
+
+impl MessagePrefixCursor {
+    fn into_messages_prefix(self) -> MessagesPrefix {
+        MessagesPrefix {
+            sys: self.sys,
+            first_user: self.first_user,
+            content_prefixes: self.content_prefixes,
+        }
+    }
+}
+
 struct MessagesPrefix {
     sys: BoundedPrefix,
     first_user: Option<BoundedPrefix>,
@@ -308,6 +392,7 @@ enum InputField {
 enum TopKey {
     Stream,
     PromptCacheKey,
+    ContinuationId,
     CacheSalt,
     System,
     Instructions,
@@ -1363,32 +1448,27 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    /// Parse a JSON array of messages (opening `[` already consumed).
-    fn read_messages_array(&mut self, depth: usize) -> Result<MessagesPrefix, ()> {
+    /// Parse a JSON array of messages (opening `[` already consumed) into an
+    /// incremental [`MessagePrefixCursor`].
+    fn read_messages_array_into(
+        &mut self,
+        depth: usize,
+        cursor: &mut MessagePrefixCursor,
+    ) -> Result<(), ()> {
         self.skip_ws();
-        let mut sys = BoundedPrefix::new(AFFINITY_SYSTEM_BYTES);
-        let mut first_user = None;
-        let mut content_prefixes = crate::dp_ep_router::ContentPrefixes::EMPTY;
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(MessagesPrefix {
-                sys,
-                first_user,
-                content_prefixes,
-            });
+            return Ok(());
         }
-        let mut cum_hash = Fnv1a64::new();
-        cum_hash.update(b"msgs:");
-        let mut cum_bytes = 0u32;
         loop {
             self.skip_ws();
             let elem_start = self.pos;
-            if first_user.is_none() {
-                let (is_sys, prefix) = self.read_message_elem(sys.remaining(), depth + 1)?;
+            if cursor.first_user.is_none() {
+                let (is_sys, prefix) = self.read_message_elem(cursor.sys.remaining(), depth + 1)?;
                 if is_sys {
-                    sys.push_bytes(&prefix.bytes);
+                    cursor.sys.push_bytes(&prefix.bytes);
                 } else {
-                    first_user = Some(prefix);
+                    cursor.first_user = Some(prefix);
                 }
             } else {
                 self.skip_value(depth + 1)?;
@@ -1396,9 +1476,13 @@ impl<'a> JsonScanner<'a> {
             let elem_end = self.pos;
             if elem_end > elem_start {
                 let raw = &self.bytes[elem_start..elem_end];
-                hash_bounded_raw(&mut cum_hash, raw);
-                cum_bytes = cum_bytes.saturating_add(raw.len().min(u32::MAX as usize) as u32);
-                content_prefixes.push(cum_hash.finish(), cum_bytes);
+                hash_bounded_raw(&mut cursor.cum_hash, raw);
+                cursor.cum_bytes = cursor
+                    .cum_bytes
+                    .saturating_add(raw.len().min(u32::MAX as usize) as u32);
+                cursor
+                    .content_prefixes
+                    .push(cursor.cum_hash.finish(), cursor.cum_bytes);
             }
             self.skip_ws();
             match self.peek().ok_or(())? {
@@ -1408,15 +1492,74 @@ impl<'a> JsonScanner<'a> {
                 }
                 b']' => {
                     self.pos += 1;
-                    return Ok(MessagesPrefix {
-                        sys,
-                        first_user,
-                        content_prefixes,
-                    });
+                    return Ok(());
                 }
                 _ => return Err(()),
             }
         }
+    }
+
+    /// Parse a JSON array of messages (opening `[` already consumed).
+    fn read_messages_array(&mut self, depth: usize) -> Result<MessagesPrefix, ()> {
+        let mut cursor = MessagePrefixCursor::default();
+        self.read_messages_array_into(depth, &mut cursor)?;
+        Ok(cursor.into_messages_prefix())
+    }
+
+    fn scan_continuation_messages(
+        &mut self,
+        base: Option<&MessagePrefixCursor>,
+    ) -> Result<MessagePrefixCursor, ()> {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return Err(());
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut out: Option<MessagePrefixCursor> = None;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+        } else {
+            loop {
+                let key = self.read_key_with(Self::classify_top_key)?;
+                self.skip_ws();
+                self.expect_byte(b':')?;
+                match key {
+                    TopKey::Messages => {
+                        self.skip_ws();
+                        if self.peek() == Some(b'[') {
+                            self.pos += 1;
+                            let mut cur = base.cloned().unwrap_or_default();
+                            self.read_messages_array_into(1, &mut cur)?;
+                            out = Some(cur);
+                        } else {
+                            self.skip_value(1)?;
+                            out = None;
+                        }
+                    }
+                    _ => {
+                        self.skip_value(1)?;
+                    }
+                }
+                self.skip_ws();
+                match self.peek().ok_or(())? {
+                    b',' => {
+                        self.pos += 1;
+                        self.skip_ws();
+                    }
+                    b'}' => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err(()),
+                }
+            }
+        }
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(());
+        }
+        Ok(out.unwrap_or_else(|| base.cloned().unwrap_or_default()))
     }
 
     fn read_stream_bool(&mut self, depth: usize) -> Result<Option<bool>, ()> {
@@ -1441,6 +1584,7 @@ impl<'a> JsonScanner<'a> {
         match key {
             b"stream" => TopKey::Stream,
             b"prompt_cache_key" => TopKey::PromptCacheKey,
+            b"continuation_id" => TopKey::ContinuationId,
             b"cache_salt" => TopKey::CacheSalt,
             b"system" => TopKey::System,
             b"instructions" => TopKey::Instructions,
@@ -1454,6 +1598,7 @@ impl<'a> JsonScanner<'a> {
     fn scan_root(
         &mut self,
         header_salt: Option<crate::prefix_cache::CacheSalt>,
+        continuation_base: Option<(&MessagePrefixCursor, Option<crate::prefix_cache::CacheSalt>)>,
     ) -> Result<(RequestJsonSummary, Option<crate::prefix_cache::CacheSalt>), ()> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
@@ -1468,6 +1613,8 @@ impl<'a> JsonScanner<'a> {
                     affinity_hash: None,
                     content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
                     has_prompt_cache_key: false,
+                    has_explicit_prompt_cache_key: false,
+                    continuation_id: None,
                     cache_salt: header_salt,
                 },
                 None,
@@ -1477,6 +1624,7 @@ impl<'a> JsonScanner<'a> {
         self.skip_ws();
         let mut stream: Option<bool> = None;
         let mut prompt_cache_key: Option<String> = None;
+        let mut continuation_id: Option<String> = None;
         let mut body_cache_salt: Option<String> = None;
         let mut system: Option<BoundedPrefix> = None;
         let mut instructions: Option<BoundedPrefix> = None;
@@ -1508,6 +1656,17 @@ impl<'a> JsonScanner<'a> {
                         } else {
                             self.skip_value(1)?;
                             prompt_cache_key = None;
+                        }
+                    }
+                    TopKey::ContinuationId => {
+                        self.skip_ws();
+                        if self.peek() == Some(b'"') {
+                            self.pos += 1;
+                            let s = self.read_full_string()?;
+                            continuation_id = (!s.is_empty()).then_some(s);
+                        } else {
+                            self.skip_value(1)?;
+                            continuation_id = None;
                         }
                     }
                     TopKey::CacheSalt => {
@@ -1559,7 +1718,13 @@ impl<'a> JsonScanner<'a> {
                         self.skip_ws();
                         if self.peek() == Some(b'[') {
                             self.pos += 1;
-                            messages = Some(self.read_messages_array(1)?);
+                            if let Some((base_cursor, _)) = continuation_base {
+                                let mut cur = base_cursor.clone();
+                                self.read_messages_array_into(1, &mut cur)?;
+                                messages = Some(cur.into_messages_prefix());
+                            } else {
+                                messages = Some(self.read_messages_array(1)?);
+                            }
                         } else {
                             self.skip_value(1)?;
                             messages = None;
@@ -1637,7 +1802,22 @@ impl<'a> JsonScanner<'a> {
             return Err(());
         }
 
-        let has_prompt_cache_key = prompt_cache_key.is_some();
+        if messages.is_none() {
+            if let Some((base_cursor, _)) = continuation_base {
+                messages = Some(base_cursor.clone().into_messages_prefix());
+            }
+        }
+
+        let has_explicit_prompt_cache_key = prompt_cache_key.is_some();
+        // When the continuation prefix cursor is resolved, route on the true
+        // expanded conversation prefixes/affinity rather than treating the
+        // rotating child `continuation_id` as an explicit cache key.
+        let explicit_cache_key = if continuation_base.is_some() {
+            prompt_cache_key.as_deref()
+        } else {
+            prompt_cache_key.as_deref().or(continuation_id.as_deref())
+        };
+        let has_prompt_cache_key = explicit_cache_key.is_some();
         let is_responses_string =
             !has_prompt_cache_key && messages.is_none() && input_raw.is_some();
         let is_responses_array = !has_prompt_cache_key
@@ -1664,7 +1844,8 @@ impl<'a> JsonScanner<'a> {
         };
         let body_salt = body_cache_salt
             .as_deref()
-            .and_then(crate::prefix_cache::CacheSalt::from_raw);
+            .and_then(crate::prefix_cache::CacheSalt::from_raw)
+            .or_else(|| continuation_base.and_then(|(_, inherited)| inherited));
         let effective_salt = crate::prefix_cache::CacheSalt::combine(header_salt, body_salt);
 
         if !content_prefixes.is_empty() {
@@ -1678,7 +1859,7 @@ impl<'a> JsonScanner<'a> {
 
         let affinity_hash = finalize_affinity_hash(
             effective_salt,
-            prompt_cache_key,
+            explicit_cache_key,
             system,
             instructions,
             messages,
@@ -1718,6 +1899,8 @@ impl<'a> JsonScanner<'a> {
                 affinity_hash,
                 content_prefixes,
                 has_prompt_cache_key,
+                has_explicit_prompt_cache_key,
+                continuation_id,
                 cache_salt: effective_salt,
             },
             body_salt,
@@ -1839,7 +2022,7 @@ impl<'a> JsonScanner<'a> {
 
 fn finalize_affinity_hash(
     cache_salt: Option<crate::prefix_cache::CacheSalt>,
-    prompt_cache_key: Option<String>,
+    prompt_cache_key: Option<&str>,
     system: Option<BoundedPrefix>,
     instructions: Option<BoundedPrefix>,
     messages: Option<MessagesPrefix>,
@@ -2094,6 +2277,8 @@ mod tests {
                     affinity_hash: None,
                     content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
                     has_prompt_cache_key: false,
+                    has_explicit_prompt_cache_key: false,
+                    continuation_id: None,
                     cache_salt: None,
                 },
                 "expected invalid JSON to produce (false, None): {:?}",
@@ -2114,6 +2299,8 @@ mod tests {
                 affinity_hash: None,
                 content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
                 has_prompt_cache_key: false,
+                has_explicit_prompt_cache_key: false,
+                continuation_id: None,
                 cache_salt: None,
             }
         );
@@ -2474,5 +2661,31 @@ mod tests {
         assert_eq!(sp_a.affinity_hash, sp_a_hdr.affinity_hash);
         assert_ne!(sp_u.affinity_hash, sp_a.affinity_hash);
         assert_ne!(sp_a.affinity_hash, sp_b.affinity_hash);
+    }
+
+    #[test]
+    fn continuation_id_provides_explicit_dp_ep_affinity_when_prompt_cache_key_absent() {
+        let turn1 = serde_json::json!({
+            "continuation_id": "cont-abc123",
+            "messages": [{"role": "user", "content": "delta one"}]
+        })
+        .to_string();
+        let turn2 = serde_json::json!({
+            "continuation_id": "cont-abc123",
+            "messages": [{"role": "user", "content": "completely different delta two"}]
+        })
+        .to_string();
+        let other = serde_json::json!({
+            "continuation_id": "cont-xyz999",
+            "messages": [{"role": "user", "content": "delta one"}]
+        })
+        .to_string();
+        let s1 = scan_request_json(turn1.as_bytes());
+        let s2 = scan_request_json(turn2.as_bytes());
+        let s_other = scan_request_json(other.as_bytes());
+        assert!(s1.has_prompt_cache_key);
+        assert!(s1.affinity_hash.is_some());
+        assert_eq!(s1.affinity_hash, s2.affinity_hash);
+        assert_ne!(s1.affinity_hash, s_other.affinity_hash);
     }
 }

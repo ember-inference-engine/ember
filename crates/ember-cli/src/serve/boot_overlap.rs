@@ -483,12 +483,20 @@ fn grammar_prebuild_spec(
     plan: &ember_core::LoadPlan,
     contracts: &crate::contract_stage::PackageContracts,
 ) -> Option<(usize, Vec<u32>)> {
-    meta.facts().ok()?.grammar?;
+    let has_grammar_fact = meta.facts().ok().and_then(|facts| facts.grammar).is_some();
+    let has_packed_mask = plan
+        .buffers
+        .iter()
+        .any(|buffer| buffer.name == "packed_grammar_mask");
+    if !has_grammar_fact && !has_packed_mask {
+        return None;
+    }
     let words = plan
         .buffers
         .iter()
         .find(|buffer| buffer.name == ember_core::grammar_claim::SAMPLING_MASK)
-        .map(|buffer| buffer.shape[1] as usize)
+        .and_then(|buffer| buffer.shape.get(1).copied())
+        .map(|w| w as usize)
         .unwrap_or(0);
     if words == 0 {
         return None;

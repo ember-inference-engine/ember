@@ -46,6 +46,7 @@ pub(crate) mod peer_block_cache;
 pub(crate) mod prefill_burst;
 pub(crate) mod rebalance;
 pub(crate) mod runtime;
+pub(crate) mod shadow_csf;
 pub(crate) mod shadow_eplb;
 pub(crate) mod shadow_oracle;
 pub(crate) mod shadow_probe;

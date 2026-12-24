@@ -874,7 +874,7 @@ pub(crate) fn render_jinja_full_with_raw(
 /// absent: `{"n": "4"}` answering 200 with one completion looks like an honored
 /// control to a client that misconfigured it. `null` counts as absent everywhere.
 pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
-    const NAMES_EXPECTED: [(&str, &str); 42] = [
+    const NAMES_EXPECTED: [(&str, &str); 45] = [
         ("n", "an integer"),
         ("max_tokens", "an integer"),
         ("max_completion_tokens", "an integer"),
@@ -917,6 +917,9 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
         ("cache_salt", "a string"),
         ("timings", "a boolean"),
         ("include_timings", "a boolean"),
+        ("require_exact_prefix", "a boolean"),
+        ("min_cached_tokens", "a non-negative integer"),
+        ("continuation_id", "a string"),
     ];
     let Some(obj) = req.as_object() else {
         return Vec::new();
@@ -981,6 +984,9 @@ pub(crate) fn type_errors(req: &serde_json::Value) -> Vec<String> {
             "cache_salt" => Some((39, v.is_string())),
             "timings" => Some((40, v.is_boolean())),
             "include_timings" => Some((41, v.is_boolean())),
+            "require_exact_prefix" => Some((42, v.is_boolean())),
+            "min_cached_tokens" => Some((43, v.is_u64() || v.as_i64().is_some_and(|n| n >= 0))),
+            "continuation_id" => Some((44, v.is_string())),
             _ => None,
         };
         if let Some((slot, ok)) = check {

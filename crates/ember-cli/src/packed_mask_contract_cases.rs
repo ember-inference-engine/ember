@@ -3116,3 +3116,247 @@ fn chunked_compact_full_vocab_fails_closed_on_coverage_offset_tampering_and_regi
             .contains("too many _target_scores_compact_kernel launches")
     );
 }
+
+fn compact_reused_strip_pair(
+    geom: DenseVerifyGeometry,
+    row_offset: u64,
+    chunk_tokens: u64,
+    block_max: u64,
+    mode: CompactFinishScalarMode,
+) -> (Node, Node) {
+    let (mut score, finish) = compact_chunked_pair(geom, row_offset, chunk_tokens, block_max, mode);
+    // Reusable L2-hot 64-row workspace strip (`reuses_scores=False`): arg 7 stays fixed at
+    // `COMPACT_PROBS_BASE` while `_target_scores_compact_kernel` carries its 6 stride scalars
+    // (5 if `candidate_stride == 1` is elided for `depth == 1`) plus explicit `row_offset`.
+    score.args[7] = COMPACT_PROBS_BASE.to_le_bytes().to_vec();
+    let encode_scalar = |v: u64| -> Vec<u8> {
+        if mode.i32_scalars {
+            (v as i32).to_le_bytes().to_vec()
+        } else {
+            (v as i64).to_le_bytes().to_vec()
+        }
+    };
+    score.args.push(encode_scalar(geom.vocab)); // 13: hist_stride
+    score.args.push(encode_scalar(geom.words)); // 14: mask_row_stride
+    score.args.push(encode_scalar(0)); // 15: mask_col_stride
+    if !mode.elide_candidate_stride {
+        score.args.push(encode_scalar(geom.depth)); // 16: candidate_stride
+    }
+    score.args.push(encode_scalar(geom.width * geom.words)); // 17 (or 16): packed_row_stride
+    score.args.push(encode_scalar(geom.words)); // 18 (or 17): packed_col_stride
+    score.args.push(encode_scalar(row_offset)); // 19 (or 18): row_offset
+    for _ in 0..mode.trailing_scratch_ptrs {
+        score.args.push(0u64.to_le_bytes().to_vec());
+    }
+    (score, finish)
+}
+
+fn full_compact_reused_strip(
+    geom: DenseVerifyGeometry,
+    chunk_tokens_list: &[u64],
+    mode: CompactFinishScalarMode,
+) -> Vec<Node> {
+    let mut nodes = Vec::with_capacity(chunk_tokens_list.len() * 2);
+    let mut row_offset = 0u64;
+    for &chunk_tokens in chunk_tokens_list {
+        let (score, finish) =
+            compact_reused_strip_pair(geom, row_offset, chunk_tokens, BLOCK_MAX, mode);
+        nodes.push(score);
+        nodes.push(finish);
+        row_offset += chunk_tokens;
+    }
+    nodes
+}
+
+#[test]
+fn chunked_compact_reused_score_strip_attests_reusable_strip_and_fails_closed() {
+    // 1. Positive: exact reusable strip (`recipes 4add19a6`) 256x16 tokens1536 (24x64 strips)
+    //    and partial-tail 32x16 tokens78 ([64, 14]), including permuted protobuf node order
+    //    and `depth == 1` candidate_stride elision.
+    let strip_256x16_1536 = DenseVerifyGeometry {
+        batch: 256,
+        depth: 15,
+        width: 16,
+        packed: 1536,
+        words: 4040,
+        vocab: 129_280,
+    };
+    let mode = CompactFinishScalarMode::default();
+    let nodes_1536 = full_compact_reused_strip(strip_256x16_1536, &[64u64; 24], mode);
+    assert_eq!(
+        verify_with_geom(&nodes_1536, FULL, strip_256x16_1536).unwrap(),
+        (IDS_PTR, ENABLE)
+    );
+    let mut permuted = nodes_1536.clone();
+    permuted.reverse();
+    let catalog: Vec<_> = SYMBOLS
+        .iter()
+        .map(|&function| CatalogRow {
+            module: "capture".into(),
+            function: function.into(),
+            kinds: Vec::new(),
+            attrs: Vec::new(),
+        })
+        .collect();
+    let role_map = build_catalog_role_map(&catalog);
+    let graph = Graph {
+        records: permuted.into_iter().map(Record::Node).collect(),
+    };
+    let blob_roles = extract_roles_from_blob(&graph.encode(), &role_map).unwrap();
+    assert_eq!(
+        verify_bindings(
+            &blob_roles,
+            "packed-verify256x16-drafts5-tokens1536",
+            FULL,
+            SLOTS,
+            BASE,
+            MASK_PTR,
+            strip_256x16_1536,
+        )
+        .unwrap(),
+        (IDS_PTR, ENABLE)
+    );
+
+    let partial_78 = DenseVerifyGeometry {
+        batch: 32,
+        depth: 15,
+        width: 16,
+        packed: 78,
+        words: 4040,
+        vocab: 129_280,
+    };
+    let nodes_78 = full_compact_reused_strip(partial_78, &[64, 14], mode);
+    assert_eq!(
+        verify_with_geom(&nodes_78, FULL, partial_78).unwrap(),
+        (IDS_PTR, ENABLE)
+    );
+
+    let depth1 = DenseVerifyGeometry {
+        batch: 64,
+        depth: 1,
+        width: 2,
+        packed: 80,
+        words: 4040,
+        vocab: 129_280,
+    };
+    let depth1_mode = CompactFinishScalarMode {
+        elide_candidate_stride: true,
+        ..CompactFinishScalarMode::default()
+    };
+    let nodes_depth1 = full_compact_reused_strip(depth1, &[64, 16], depth1_mode);
+    assert_eq!(
+        verify_with_geom(&nodes_depth1, FULL, depth1).unwrap(),
+        (IDS_PTR, ENABLE)
+    );
+
+    // 2. Fail-closed negatives on reusable-strip score row_offset & strides.
+    let geom = DenseVerifyGeometry {
+        batch: 32,
+        depth: 15,
+        width: 16,
+        packed: 140,
+        words: 4040,
+        vocab: 129_280,
+    };
+    let baseline = full_compact_reused_strip(geom, &[64, 64, 12], mode);
+    assert_eq!(
+        verify_with_geom(&baseline, FULL, geom).unwrap(),
+        (IDS_PTR, ENABLE)
+    );
+
+    // Wrong / duplicate score row_offset (arg 19) must be refused.
+    let mut dup_row_offset = baseline.clone();
+    dup_row_offset[2].args[19] = 0i32.to_le_bytes().to_vec();
+    assert!(verify_with_geom(&dup_row_offset, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("non-contiguous or duplicate score row offset"));
+
+    let mut gap_row_offset = baseline.clone();
+    gap_row_offset[2].args[19] = 65i32.to_le_bytes().to_vec();
+    assert!(verify_with_geom(&gap_row_offset, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("non-contiguous or duplicate score row offset"));
+
+    let mut neg_row_offset = baseline.clone();
+    neg_row_offset[2].args[19] = (-1i32).to_le_bytes().to_vec();
+    assert!(verify_with_geom(&neg_row_offset, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("negative i32 scalar"));
+
+    // Score/finish candidate_stride mismatch, bad hist_stride, bad packed_col_stride,
+    // or missing score row_offset must all fail closed.
+    let mut bad_score_stride = baseline.clone();
+    for idx in [0usize, 2, 4] {
+        bad_score_stride[idx].args[16] = 16i32.to_le_bytes().to_vec();
+    }
+    assert!(verify_with_geom(&bad_score_stride, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("candidate_stride (16) disagrees with finish (15)"));
+
+    let mut bad_hist_stride = baseline.clone();
+    bad_hist_stride[2].args[13] = 100i32.to_le_bytes().to_vec();
+    assert!(verify_with_geom(&bad_hist_stride, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("hist_stride is invalid or inconsistent"));
+
+    let mut bad_packed_stride = baseline.clone();
+    bad_packed_stride[2].args[18] = 100i32.to_le_bytes().to_vec();
+    assert!(verify_with_geom(&bad_packed_stride, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("packed_col_stride is invalid or inconsistent"));
+
+    let mut truncated_score_args = baseline.clone();
+    for idx in [0usize, 2, 4] {
+        truncated_score_args[idx].args.truncate(19);
+    }
+    assert!(verify_with_geom(&truncated_score_args, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("missing row_offset"));
+
+    // Missing mask binding on chunk 1 of reusable strip must fail closed.
+    let mut bad_mask = baseline.clone();
+    bad_mask[2].args[9] = 0xdead_beefu64.to_le_bytes().to_vec();
+    assert!(verify_with_geom(&bad_mask, FULL, geom)
+        .unwrap_err()
+        .to_string()
+        .contains("full-vocabulary target mask is not bound"));
+}
+
+#[test]
+fn proposals_bind_slot_mask_attestation_fails_closed_across_wide_narrow_and_cp() {
+    let mut acc = AttestationAccum::default();
+    assert!(!acc.all_proposals_bind_slot_mask(false));
+    acc.wide_proposals.insert(256);
+    assert!(acc.all_proposals_bind_slot_mask(false));
+    assert!(acc.all_proposals_bind_slot_mask(true));
+
+    // Missing narrow slot mask binding fails closed in dual-mode, stays true in wide-only.
+    let mut no_narrow = AttestationAccum::default();
+    no_narrow.wide_proposals.insert(256);
+    no_narrow.narrow_proposals.insert(8);
+    no_narrow.narrow_proposals_bind_slot_mask = false;
+    assert!(no_narrow.all_proposals_bind_slot_mask(false));
+    assert!(!no_narrow.all_proposals_bind_slot_mask(true));
+
+    // Missing CP-decode slot mask binding fails closed in dual-mode once CP proposals exist.
+    let mut no_cp = AttestationAccum::default();
+    no_cp.wide_proposals.insert(256);
+    no_cp.narrow_proposals.insert(8);
+    no_cp.cp_decode_proposals.insert(4);
+    no_cp.cp_decode_proposals_bind_slot_mask = false;
+    assert!(!no_cp.all_proposals_bind_slot_mask(true));
+
+    // Missing wide slot mask binding always fails closed.
+    let mut no_wide = AttestationAccum::default();
+    no_wide.wide_proposals.insert(256);
+    no_wide.wide_proposals_bind_slot_mask = false;
+    assert!(!no_wide.all_proposals_bind_slot_mask(false));
+    assert!(!no_wide.all_proposals_bind_slot_mask(true));
+}

@@ -2,10 +2,11 @@
 
 Ember natively exposes 290+ Prometheus metrics on `GET /metrics` (plus `/health`) without needing any extra flags or restarting `ember serve`.
 
-This directory gives you two ways to watch a live Ember deployment in your browser:
+This directory gives you three ways to watch and archive telemetry from a live Ember deployment:
 
 1. **Zero-dependency Live Mission Control WebUI (`ember_live.py`)** — 1-second live sparklines and Ember-specific telemetry in a single stdlib Python script (no Docker, no npm, no `--cors-origin` required).
-2. **Prometheus + Grafana Docker Stack (`docker-compose.yml`)** — multi-day zoomable time-series history across restarts and binary swaps, pre-provisioned with the **Ember Swarm Command Center** dashboard and optional GPU hardware exporter scraping.
+2. **High-Resolution Trace Recorder & Post-Run Receipt Analyzer (`ember_trace_record.py`)** — records 2-second `/metrics`, `/health`, optional `nvidia-smi`, and `/proc/meminfo` snapshots to gzipped NDJSON (`trace.jsonl.gz`), and summarizes either its own traces or any directory of raw `/metrics` scrape files into a reproducible Markdown + JSON + CSV receipt (`record`, `summarize`, `compare`).
+3. **Prometheus + Grafana Docker Stack (`docker-compose.yml`)** — multi-day zoomable time-series history across restarts and binary swaps, pre-provisioned with the **Ember Swarm Command Center** dashboard and optional GPU hardware exporter scraping.
 
 ---
 

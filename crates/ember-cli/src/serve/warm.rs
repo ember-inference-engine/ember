@@ -516,7 +516,7 @@ impl Serving {
                     })
                     .collect();
                 let spec = crate::warm_restart::SessionSpec {
-                    tokens: entry.key.prefix.tokens.clone(),
+                    tokens: entry.key.prefix.tokens.to_vec(),
                     page_tokens,
                     render_style: entry.key.prefix.render.style,
                     thinking: entry.key.prefix.render.thinking,

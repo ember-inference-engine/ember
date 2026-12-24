@@ -3,7 +3,11 @@
 
 use super::*;
 #[cfg(test)]
-pub(super) fn handle(mut client: TcpStream, ports: &[u16], world: &RankWorld) -> anyhow::Result<()> {
+pub(super) fn handle(
+    mut client: TcpStream,
+    ports: &[u16],
+    world: &RankWorld,
+) -> anyhow::Result<()> {
     let _ = client.set_read_timeout(Some(Duration::from_secs(60)));
     let request = match read_request(&mut client) {
         Ok(request) => request,
@@ -18,12 +22,121 @@ pub(super) fn handle(mut client: TcpStream, ports: &[u16], world: &RankWorld) ->
 /// Answer one already-parsed request. Non-generation routes and a direct
 /// client keep the original one-request path; a world-front wave is dispatched
 /// by [`dispatch_wave`] instead.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) fn handle_parsed(
     client: &mut TcpStream,
     request: Request,
     ports: &[u16],
     world: &RankWorld,
 ) -> anyhow::Result<()> {
+    let _ = handle_parsed_with_keep_alive(client, request, ports, world, false)?;
+    Ok(())
+}
+
+fn write_client_reply(
+    client: &mut TcpStream,
+    raw: &[u8],
+    is_head: bool,
+    keep_alive: bool,
+) -> anyhow::Result<bool> {
+    if keep_alive {
+        if let Some(rewritten) = super::keep_alive::rewrite_buffered_response(raw, is_head) {
+            client.write_all(&rewritten)?;
+            client.flush()?;
+            return Ok(true);
+        }
+    }
+    client.write_all(raw)?;
+    client.flush()?;
+    Ok(false)
+}
+
+/// Answer one already-parsed request, optionally preserving an HTTP/1.1
+/// persistent connection when `keep_alive` is true and a clean, exact-length
+/// reply was written. Returns `Ok(true)` iff the socket may be recycled.
+pub(super) fn handle_parsed_with_keep_alive(
+    client: &mut TcpStream,
+    request: Request,
+    ports: &[u16],
+    world: &RankWorld,
+    keep_alive: bool,
+) -> anyhow::Result<bool> {
+    handle_parsed_with_control_timeout(
+        client,
+        request,
+        ports,
+        world,
+        keep_alive,
+        CONTROL_REQUEST_TIMEOUT,
+    )
+}
+
+/// Whether an unknown public route must answer `401 Unauthorized` before `404`
+/// so unauthenticated probes cannot enumerate routes when `--api-key` is set
+/// (matching `serve/handle.rs`).
+fn front_auth_required_and_missing(world: &RankWorld, request: &Request) -> bool {
+    let Some(Some(keys)) = world.request_auth() else {
+        return false;
+    };
+    if crate::serve::self_test::internal_request_pairs(
+        world.self_test().map(AsRef::as_ref),
+        &request.headers,
+    ) {
+        return false;
+    }
+    let presented = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, v)| v.strip_prefix("Bearer ").map(str::trim));
+    presented.and_then(|token| keys.check(token)).is_none()
+}
+
+fn write_control_forward_error(
+    client: &mut TcpStream,
+    is_head: bool,
+    failed_code: &str,
+    context: &str,
+    err: ControlForwardError,
+) {
+    match err {
+        ControlForwardError::ClientDisconnected => {}
+        ControlForwardError::Timeout { rank, detail } => {
+            serve_err!(
+                "[  warn  ] Non-generation control request {context} timed out on rank {rank}: \
+                 {detail}; failing only this request (world stays up)"
+            );
+            let msg = format!("rank {rank} timed out answering {context}: {detail}");
+            let body = rank_world_error_body("control_request_timeout", &msg);
+            if is_head {
+                write_json_head(client, 504, &body);
+            } else {
+                write_json_body(client, 504, &body);
+            }
+        }
+        ControlForwardError::Failed { rank, detail } => {
+            serve_err!(
+                "[  warn  ] Non-generation control request {context} failed on rank {rank}: \
+                 {detail}; failing only this request (world stays up)"
+            );
+            let body = rank_world_error_body(failed_code, &detail);
+            if is_head {
+                write_json_head(client, 502, &body);
+            } else {
+                write_json_body(client, 502, &body);
+            }
+        }
+    }
+}
+
+pub(super) fn handle_parsed_with_control_timeout(
+    client: &mut TcpStream,
+    request: Request,
+    ports: &[u16],
+    world: &RankWorld,
+    keep_alive: bool,
+    control_timeout: Duration,
+) -> anyhow::Result<bool> {
     if crate::serve::shutdown::requested() {
         write_json_error(
             client,
@@ -31,7 +144,7 @@ pub(super) fn handle_parsed(
             crate::serve::shutdown::CODE,
             crate::serve::shutdown::MESSAGE,
         );
-        return Ok(());
+        return Ok(false);
     }
     if let Some(reason) = world.abort_reason() {
         // The world is gone. A probe gets the failed-health document for the
@@ -53,17 +166,68 @@ pub(super) fn handle_parsed(
         {
             client.write_all(&raw)?;
             client.flush()?;
-            return Ok(());
+            return Ok(false);
         }
         write_abort_json_error(client, "rank_world_aborted", &reason);
-        return Ok(());
+        return Ok(false);
     }
-    if request.path.starts_with("/internal/") {
+    let route_base = request.path.split('?').next().unwrap_or(&request.path);
+    let is_head = request.method == "HEAD";
+    if route_base == crate::serve::drain::ADMIN_PATH {
+        // Normally intercepted in `finish_accepted_request`; keep the exact
+        // same front-door answer if `handle_parsed` is called directly.
+        let authorization = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str());
+        let answer = world.drain().admin(&request.method, authorization);
+        let mut raw = crate::serve::drain::http_response(&answer, "").into_bytes();
+        if is_head {
+            raw.truncate(super::find_header_end(&raw).map_or(raw.len(), |end| end + 4));
+        }
+        return write_client_reply(client, &raw, is_head, keep_alive);
+    }
+    if route_base.starts_with("/internal/") {
         // Rank diagnostics are not a public surface: they differ by rank by
         // construction, and a client must not be able to make the world abort by
         // requesting one.
-        write_json_error(client, 404, "not_found", "no such route");
-        return Ok(());
+        let body =
+            crate::serve::openai_error("no such route", "invalid_request_error", "not_found");
+        let raw = format_json_response(404, &body, None, is_head);
+        return write_client_reply(client, raw.as_bytes(), is_head, keep_alive);
+    }
+    // Validate the canonical public route and HTTP method at the world front
+    // before touching any rank. Unknown routes answer 404 (or 401 when API keys
+    // are configured and missing) and disallowed methods answer 405 + `Allow`
+    // immediately with zero rank traffic.
+    let canonical = crate::serve::canonical_route_cow(route_base);
+    let Some(allow) = crate::serve::allowed_methods(canonical.as_ref()) else {
+        if front_auth_required_and_missing(world, &request) {
+            let body = crate::serve::openai_error(
+                "missing or wrong bearer token",
+                "invalid_request_error",
+                "unauthorized",
+            );
+            let raw = format_json_response(401, &body, None, is_head);
+            return write_client_reply(client, raw.as_bytes(), is_head, keep_alive);
+        }
+        let body =
+            crate::serve::openai_error("no such route", "invalid_request_error", "not_found");
+        let raw = format_json_response(404, &body, None, is_head);
+        return write_client_reply(client, raw.as_bytes(), is_head, keep_alive);
+    };
+    let has_origin = request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("origin"));
+    let cors_preflight = request.method == "OPTIONS" && has_origin;
+    if !cors_preflight && !crate::serve::method_allowed(allow, &request.method) {
+        let raw = format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: {allow}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        return write_client_reply(client, raw.as_bytes(), false, keep_alive);
     }
     // During the boot self-test the four rank fronts can straddle the
     // Running/Ok transition at one poll (one answers `200`, another the
@@ -72,32 +236,73 @@ pub(super) fn handle_parsed(
     // process state until the test is ok. After `Ok`, every rank front reads
     // the same shared phase before answering, and the merged body is
     // forwarded as usual.
-    if matches!(request.method.as_str(), "GET" | "HEAD")
-        && request.path.split('?').next() == Some("/health")
-    {
+    if matches!(request.method.as_str(), "GET" | "HEAD") && canonical == "/health" {
         if let Some(answer) =
             crate::serve::self_test::health_answer(world.self_test().map(AsRef::as_ref))
         {
             let mut raw = crate::serve::drain::http_response(&answer, "").into_bytes();
-            if request.method == "HEAD" {
+            if is_head {
                 raw.truncate(super::find_header_end(&raw).map_or(raw.len(), |end| end + 4));
             }
-            client.write_all(&raw)?;
-            client.flush()?;
-            return Ok(());
+            return write_client_reply(client, &raw, is_head, keep_alive);
         }
     }
-    let metrics = request.path == "/metrics" || request.path.starts_with("/metrics?");
-    let route_base = request.path.split('?').next().unwrap_or(&request.path);
-    let tokenize_route = matches!(
-        crate::serve::canonical_route(route_base),
-        "/tokenize" | "/detokenize"
-    );
-    if metrics
-        || tokenize_route
-        || request.path == "/v1/ember/digest"
-        || request.path.starts_with("/v1/ember/digest?")
-    {
+    // CORS preflight (`OPTIONS` + `Origin` on a known public route) is pure
+    // read-only metadata governed by `--cors-origin` on rank 0; forward only to
+    // rank 0 with bounded timeout and never abort the world on failure.
+    if cors_preflight {
+        let Some(&port0) = ports.first() else {
+            let raw = format!(
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: {allow}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            return write_client_reply(client, raw.as_bytes(), false, keep_alive);
+        };
+        match inner_request_control(port0, &request, control_timeout, Some(client)) {
+            Ok(response) => return write_client_reply(client, &response.raw, false, keep_alive),
+            Err(err) => {
+                write_control_forward_error(
+                    client,
+                    false,
+                    "rank_request_failed",
+                    &format!("OPTIONS {route_base}"),
+                    err,
+                );
+                return Ok(false);
+            }
+        }
+    }
+    let metrics = canonical == "/metrics";
+    let session_delete_route = route_base.starts_with("/v1/sessions/");
+    if session_delete_route {
+        // Explicit dead-session KV reclamation (`DELETE /v1/sessions/{id}`) fans
+        // out to every rank: under DP-EP only the owning rank returns 204 while
+        // peers return 404 (and under TP every rank frees it and returns 204).
+        // Aggregate cleanly without treating 204 vs 404 as rank divergence.
+        let mut request = request;
+        if let Err(e) = prepare_rank_request(&mut request, world, None) {
+            write_json_error(client, 400, "bad_request", &e);
+            return Ok(false);
+        }
+        match forward_all_control(ports, &request, control_timeout, Some(client)) {
+            Ok(responses) => {
+                let chosen = aggregate_session_delete_responses(&responses);
+                return write_client_reply(client, &chosen.raw, is_head, keep_alive);
+            }
+            Err(err) => {
+                write_control_forward_error(
+                    client,
+                    is_head,
+                    "rank_request_failed",
+                    "session delete",
+                    err,
+                );
+                return Ok(false);
+            }
+        }
+    }
+    let tokenize_route = matches!(canonical.as_ref(), "/tokenize" | "/detokenize");
+    if metrics || tokenize_route || canonical == "/v1/ember/digest" {
         // TP ranks see every lane, so their existing rank-0 document is the
         // world document. DP-EP ranks own disjoint conversations: their
         // cached snapshots must be merged, while the digest and pure-CPU
@@ -109,27 +314,52 @@ pub(super) fn handle_parsed(
             && matches!(request.method.as_str(), "GET" | "HEAD")
             && !super::metrics::has_unsupported_explicit_format(&request)
         {
-            super::metrics::forward(&request, ports)
+            super::metrics::forward(&request, ports, control_timeout, Some(client))
+        } else if let Some(&port0) = ports.first() {
+            inner_request_control(port0, &request, control_timeout, Some(client))
+                .map(|response| response.raw)
         } else {
-            inner_request(ports[0], &request).map(|response| response.raw)
+            Err(ControlForwardError::Failed {
+                rank: 0,
+                detail: "no rank ports configured".to_string(),
+            })
         };
         match response {
-            Ok(raw) => {
-                client.write_all(&raw)?;
-                client.flush()?;
+            Ok(raw) => return write_client_reply(client, &raw, is_head, keep_alive),
+            Err(err) => {
+                let failed_code = if metrics {
+                    "rank_world_aborted"
+                } else {
+                    "rank_request_failed"
+                };
+                write_control_forward_error(
+                    client,
+                    is_head,
+                    failed_code,
+                    &format!("{} {route_base}", request.method),
+                    err,
+                );
+                return Ok(false);
             }
-            Err(e) if metrics && request.method == "HEAD" => {
-                let body = rank_world_error_body("rank_world_aborted", &e);
-                write_json_head(client, 502, &body);
-            }
-            Err(e) => write_json_error(client, 502, "rank_world_aborted", &e),
         }
-        return Ok(());
     }
+    let continuation_crud = crate::serve::continuations::is_continuation_crud_route(route_base);
+    let mutating_continuation_crud =
+        continuation_crud && matches!(request.method.as_str(), "POST" | "DELETE");
+    if mutating_continuation_crud && super::wave::peer_closed(client) {
+        return Ok(false);
+    }
+    // Serialize `/v1/continuations*` fan-out across all ranks and stamp one
+    // authoritative monotonic clock reading so concurrent alias updates,
+    // deletes, and TTL boundaries commit in identical order on every rank.
+    let _continuation_guard = continuation_crud.then(|| world.continuation_clock.lock_crud());
     let mut request = request;
     if let Err(e) = prepare_rank_request(&mut request, world, None) {
         write_json_error(client, 400, "bad_request", &e);
-        return Ok(());
+        return Ok(false);
+    }
+    if continuation_crud {
+        stamp_continuation_clock(&mut request, world);
     }
     // A direct generation still reaches every rank, so its single lane gets
     // the same front identity a wave lane does; otherwise rank-local ids would
@@ -152,7 +382,8 @@ pub(super) fn handle_parsed(
             request: &request,
             capture: None,
         }];
-        return stream_wave(&mut lanes, ports, world);
+        stream_wave(&mut lanes, ports, world)?;
+        return Ok(false);
     }
     // A direct buffered generation is its own one-lane wave. Tagging it is
     // what lets a rank treat it as an admitted cohort (`handle_batch`) instead
@@ -174,20 +405,39 @@ pub(super) fn handle_parsed(
         }
         None => request,
     };
-    let responses = match forward_all(ports, &request) {
-        Ok(responses) => responses,
-        Err((rank, e)) => {
-            world.abort(rank, format!("rank request failed: {e}"));
-            answer_abort(
-                client,
-                &request,
-                world,
-                "rank_world_aborted",
-                &format!("rank {rank} did not answer: {e}; no text was published"),
-            );
-            return Ok(());
+    let route_base = request.path.split('?').next().unwrap_or(&request.path);
+    let responses = if wave.is_some() {
+        match forward_all(ports, &request) {
+            Ok(responses) => responses,
+            Err((rank, e)) => {
+                world.abort(rank, format!("rank request failed: {e}"));
+                answer_abort(
+                    client,
+                    &request,
+                    world,
+                    "rank_world_aborted",
+                    &format!("rank {rank} did not answer: {e}; no text was published"),
+                );
+                return Ok(false);
+            }
+        }
+    } else {
+        // Non-generation control/metadata fan-out: bound wait to
+        // `control_timeout`, cancel immediately on client disconnect (except
+        // after writing a serialized mutating continuation CRUD, where keeping
+        // `_continuation_guard` until ranks settle preserves cross-rank order),
+        // and NEVER abort the world on failure or timeout.
+        let watch = (!mutating_continuation_crud).then_some(&*client);
+        match forward_all_control(ports, &request, control_timeout, watch) {
+            Ok(responses) => responses,
+            Err(err) => {
+                let context = format!("{} {route_base}", request.method);
+                write_control_forward_error(client, is_head, "rank_request_failed", &context, err);
+                return Ok(false);
+            }
         }
     };
+    drop(_continuation_guard);
     let first = &responses[0];
     let all_ok = request.is_generation() && responses.iter().all(|response| response.status == 200);
     let mut unverified: Option<(usize, String)> = None;
@@ -199,6 +449,22 @@ pub(super) fn handle_parsed(
             let path = path.clone();
             let response = &responses[rank];
             let message = format!("rank {rank} disagreed with rank 0; no text was published");
+            if wave.is_none() {
+                serve_err!(
+                    "[  warn  ] Non-generation control request {} {route_base} disagreed on rank \
+                     {rank} at {path} (status {} vs {}); failing only this request (world stays up)",
+                    request.method,
+                    response.status,
+                    first.status
+                );
+                let body = rank_world_error_body("rank_world_disagrees", &message);
+                if is_head {
+                    write_json_head(client, 502, &body);
+                } else {
+                    write_json_body(client, 502, &body);
+                }
+                return Ok(false);
+            }
             if let Some(wave_id) = wave {
                 let any_200 = responses.iter().any(|response| response.status == 200);
                 if let Some(reason) = recorded_wave_failure(world, wave_id, any_200) {
@@ -210,7 +476,7 @@ pub(super) fn handle_parsed(
                         first.status
                     );
                     write_wave_failed_error(client, &reason);
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             match classify_disagreement(ports, world, all_ok, false) {
@@ -253,7 +519,7 @@ pub(super) fn handle_parsed(
                     answer_abort(client, &request, world, "rank_world_disagrees", &message);
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         LaneComparison::Undecodable { rank, site } => {
             serve_err!(
@@ -290,11 +556,11 @@ pub(super) fn handle_parsed(
                     failure.message()
                 );
                 write_wave_failed_error(client, failure.message());
-                return Ok(());
+                return Ok(false);
             }
             Err(failure) => {
                 write_abort_json_error(client, failure.kind(), failure.message());
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -305,7 +571,7 @@ pub(super) fn handle_parsed(
             "rank_world_unverified",
             &format!("rank {rank} body could not be compared with rank 0; no text was published"),
         );
-        return Ok(());
+        return Ok(false);
     }
     // A `GET /health` publishes one world-agreed seed answer, not rank 0's
     // local race ([`health::world_reply`]), and a draining world answers its
@@ -317,14 +583,16 @@ pub(super) fn handle_parsed(
     let health = (request.path.split('?').next() == Some("/health"))
         .then(|| {
             let bodies: Vec<&[u8]> = responses.iter().map(Response::body).collect();
+            let is_dp_ep = world.parallelism().is_dp_ep();
             let raw = health::world_reply(
                 &request.method,
                 first,
                 &bodies,
                 world.drain(),
                 world.self_test().map(|state| state.as_ref()),
+                is_dp_ep,
             )?;
-            if request.method == "GET" && world.parallelism().is_dp_ep() {
+            if request.method == "GET" && is_dp_ep {
                 if let Some(enriched) = super::dp_ep::enrich_health_reply(&raw, world) {
                     return Some(enriched);
                 }
@@ -332,9 +600,13 @@ pub(super) fn handle_parsed(
             Some(raw)
         })
         .flatten();
-    client.write_all(health.as_deref().unwrap_or(&first.raw))?;
-    client.flush()?;
-    Ok(())
+    let is_head = request.method == "HEAD";
+    write_client_reply(
+        client,
+        health.as_deref().unwrap_or(&first.raw),
+        is_head,
+        keep_alive,
+    )
 }
 
 /// Answer a request whose world just aborted.
@@ -375,11 +647,87 @@ fn answer_abort(
 /// Carrying `body_cache_salt` alongside `content_prefixes` eliminates repeated
 /// full-body JSON scans in `explicit_session_header_hash` while staying exact
 /// if `X-Ember-Cache-Salt` or `X-Session-Id` headers are added/inspected later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) struct CachedBodyPrefixes {
+    pub(super) continuation: Option<crate::serve::continuations::dispatch::Dispatch>,
     pub(super) content_prefixes: crate::dp_ep_router::ContentPrefixes,
     pub(super) has_prompt_cache_key: bool,
+    pub(super) has_explicit_prompt_cache_key: bool,
     pub(super) body_cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    pub(super) continuation_prefix_tokens: usize,
+    pub(super) continuation_routing_id: u64,
+}
+
+pub(super) fn apply_request_json_scan(
+    request: &mut Request,
+    summary: super::json_scan::RequestJsonSummary,
+    body_cache_salt: Option<crate::prefix_cache::CacheSalt>,
+) {
+    request.stream = summary.stream;
+    request.body_affinity_hash = Some(summary.affinity_hash);
+    request.body_content_prefixes = Some(CachedBodyPrefixes {
+        content_prefixes: summary.content_prefixes,
+        has_prompt_cache_key: summary.has_prompt_cache_key,
+        has_explicit_prompt_cache_key: summary.has_explicit_prompt_cache_key,
+        continuation: summary
+            .continuation_id
+            .map(crate::serve::continuations::dispatch::Dispatch::Pending),
+        body_cache_salt,
+        continuation_prefix_tokens: 0,
+        continuation_routing_id: 0,
+    });
+}
+
+/// Resolve a delta `/v1/chat/completions` request's `continuation_id` against
+/// rank 0's read-only continuation store (or its frozen [`Dispatch::Held`]
+/// snapshot) and re-scan the small delta body seeded with the continuation's
+/// incremental [`MessagePrefixCursor`] and inherited body `cache_salt`.
+///
+/// Ensures DP-EP admission queues (`WarmSessionTracker`) and `DpRankAssigner`
+/// route on the full expanded conversation's progressive `ContentPrefixes`,
+/// inherited `body_cache_salt`, and `continuation_prefix_tokens` instead of
+/// only the sliced delta message or rotating child `continuation_id`.
+pub(super) fn enrich_continuation_routing(request: &mut Request, world: &RankWorld) {
+    let route_base = request.path.split('?').next().unwrap_or(&request.path);
+    if !request.is_generation()
+        || crate::serve::canonical_route(route_base) != "/v1/chat/completions"
+    {
+        return;
+    }
+    let Some(meta) = request.body_content_prefixes.as_ref() else {
+        return;
+    };
+    let Some(dispatch) = meta.continuation.as_ref() else {
+        return;
+    };
+    if !super::client_capture::authenticated(world, request) {
+        return;
+    }
+    let now_ms = world.continuation_clock.now_ms();
+    let (_, routing) =
+        dispatch.routing_or_lookup(&world.continuation_clock, &request.headers, now_ms);
+    let Some(routing) = routing else {
+        return;
+    };
+    if meta.continuation_routing_id == routing.routing_id {
+        return;
+    }
+    let header_salt = super::dp_ep::request_header_cache_salt(request);
+    let (summary, body_cache_salt) = super::json_scan::scan_request_json_with_continuation_base(
+        &request.body,
+        header_salt,
+        &routing.cursor,
+        routing.body_salt,
+    );
+    request.body_affinity_hash = Some(summary.affinity_hash);
+    if let Some(meta) = request.body_content_prefixes.as_mut() {
+        meta.content_prefixes = summary.content_prefixes;
+        meta.has_prompt_cache_key = summary.has_prompt_cache_key;
+        meta.has_explicit_prompt_cache_key = summary.has_explicit_prompt_cache_key;
+        meta.body_cache_salt = body_cache_salt;
+        meta.continuation_prefix_tokens = routing.token_count;
+        meta.continuation_routing_id = routing.routing_id;
+    }
 }
 
 pub(super) struct Request {
@@ -535,6 +883,10 @@ pub(super) struct ClientHead {
     /// The declared `content-length`.
     pub(super) length: usize,
     pub(super) head_at: Instant,
+    /// True when the request negotiated HTTP/1.1 or HTTP/1.0 keep-alive.
+    pub(super) keep_alive: bool,
+    /// Any pipelined bytes already read past this request's body.
+    pub(super) extra: Vec<u8>,
 }
 
 /// Parse the request line and headers of one client request.
@@ -593,6 +945,7 @@ pub(super) fn parse_client_head(buf: &[u8], header_end: usize) -> anyhow::Result
         .next()
         .ok_or_else(|| anyhow::anyhow!("no path"))?
         .to_string();
+    let http_version = parts.next().unwrap_or("").to_string();
     let mut headers = Vec::with_capacity(16);
     for line in lines {
         if line.is_empty() {
@@ -603,6 +956,7 @@ pub(super) fn parse_client_head(buf: &[u8], header_end: usize) -> anyhow::Result
         };
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
+    let keep_alive = super::keep_alive::request_wants_keep_alive(&http_version, &headers);
     let header = |name: &str| {
         headers
             .iter()
@@ -631,6 +985,11 @@ pub(super) fn parse_client_head(buf: &[u8], header_end: usize) -> anyhow::Result
         body.reserve_exact(length.min(received + BODY_READ_STEP));
         body.extend_from_slice(&prefix[..received]);
     }
+    let extra = if prefix.len() > length && length <= MAX_BODY {
+        prefix[length..].to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(ClientHead {
         request: Request {
             method,
@@ -644,6 +1003,8 @@ pub(super) fn parse_client_head(buf: &[u8], header_end: usize) -> anyhow::Result
         body,
         length,
         head_at,
+        keep_alive,
+        extra,
     })
 }
 
@@ -689,6 +1050,7 @@ pub(super) fn read_client_body(
         mut body,
         length,
         head_at,
+        ..
     } = head;
     if length > MAX_BODY {
         return Err(anyhow::Error::new(RequestTooLarge { length }));
@@ -712,13 +1074,7 @@ pub(super) fn read_client_body(
     let header_salt = super::dp_ep::request_header_cache_salt(&request);
     let (summary, body_cache_salt) =
         super::json_scan::scan_request_json_with_header_and_body_salt(&body, header_salt);
-    request.stream = summary.stream;
-    request.body_affinity_hash = Some(summary.affinity_hash);
-    request.body_content_prefixes = Some(CachedBodyPrefixes {
-        content_prefixes: summary.content_prefixes,
-        has_prompt_cache_key: summary.has_prompt_cache_key,
-        body_cache_salt,
-    });
+    apply_request_json_scan(&mut request, summary, body_cache_salt);
     request.body = body;
     Ok((request, head_at))
 }
@@ -773,7 +1129,7 @@ pub(super) fn clone_request(request: &Request) -> Request {
         body: request.body.clone(),
         stream: request.stream,
         body_affinity_hash: request.body_affinity_hash,
-        body_content_prefixes: request.body_content_prefixes,
+        body_content_prefixes: request.body_content_prefixes.clone(),
     }
 }
 
@@ -818,7 +1174,7 @@ pub(super) fn force_buffered(request: &Request) -> Result<Request, String> {
         body,
         stream: false,
         body_affinity_hash: request.body_affinity_hash,
-        body_content_prefixes: request.body_content_prefixes,
+        body_content_prefixes: request.body_content_prefixes.clone(),
     })
 }
 
@@ -853,13 +1209,7 @@ pub(super) fn prepare_rank_request(
         let header_salt = super::dp_ep::request_header_cache_salt(request);
         let (summary, body_cache_salt) =
             super::json_scan::scan_request_json_with_header_and_body_salt(&body, header_salt);
-        request.stream = summary.stream;
-        request.body_affinity_hash = Some(summary.affinity_hash);
-        request.body_content_prefixes = Some(CachedBodyPrefixes {
-            content_prefixes: summary.content_prefixes,
-            has_prompt_cache_key: summary.has_prompt_cache_key,
-            body_cache_salt,
-        });
+        apply_request_json_scan(request, summary, body_cache_salt);
         let wire = std::mem::replace(&mut request.body, body);
         if let Some(capture) = &mut capture {
             capture.rewritten = Some(super::client_capture::PublicBody {
@@ -881,7 +1231,50 @@ pub(super) fn prepare_rank_request(
             *request = replacement;
         }
     }
+    let route_base = request.path.split('?').next().unwrap_or(&request.path);
+    if request.is_generation()
+        && crate::serve::canonical_route(route_base) == "/v1/chat/completions"
+    {
+        let needs_read = request
+            .body_content_prefixes
+            .as_ref()
+            .is_some_and(|meta| meta.continuation.is_some())
+            && super::client_capture::authenticated(world, request);
+        // Serialize only the stamp and snapshot with CRUD. Drop the guard
+        // before sending anything to a rank, never after generation.
+        let _guard = needs_read.then(|| world.continuation_clock.lock_crud());
+        let now_ms = stamp_continuation_clock(request, world);
+        if needs_read {
+            let read = request
+                .body_content_prefixes
+                .as_mut()
+                .and_then(|meta| meta.continuation.as_mut())
+                .expect("scanned continuation");
+            let ticket = read.freeze(&world.continuation_clock, &request.headers, now_ms);
+            request.headers.push((
+                crate::serve::continuations::dispatch::READ_HEADER.into(),
+                ticket.to_string(),
+            ));
+        }
+        drop(_guard);
+        if needs_read {
+            enrich_continuation_routing(request, world);
+        }
+    }
     Ok(())
+}
+
+/// Replace any prior internal continuation clock header with one authoritative
+/// world reading so every rank evaluates TTL boundaries identically.
+fn stamp_continuation_clock(request: &mut Request, world: &RankWorld) -> u64 {
+    let now_ms = world.continuation_clock.now_ms();
+    let header = crate::rank_group::continuation_clock::CONTINUATION_CLOCK_HEADER;
+    request.headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(header)
+            && !name.eq_ignore_ascii_case(crate::serve::continuations::dispatch::READ_HEADER)
+    });
+    request.headers.push((header.into(), now_ms.to_string()));
+    now_ms
 }
 
 /// Buffer a `stream: true` generation the front does not relay as SSE (the
@@ -917,7 +1310,10 @@ impl Response {
     }
 }
 
-pub(super) fn forward_all(ports: &[u16], request: &Request) -> Result<Vec<Response>, (usize, String)> {
+pub(super) fn forward_all(
+    ports: &[u16],
+    request: &Request,
+) -> Result<Vec<Response>, (usize, String)> {
     // All ranks must receive the request before any of them launches: the
     // first rank's `graph_launch` waits at the world gate for its peers, so a
     // sequential forward deadlocks until the 600 s gate timeout. Send every
@@ -933,6 +1329,91 @@ pub(super) fn forward_all(ports: &[u16], request: &Request) -> Result<Vec<Respon
     Ok(responses)
 }
 
+/// Select the client-visible response for a multi-rank `/v1/sessions/{id}`
+/// fan-out:
+/// - Auth/CORS/method/poison refusals (`400`, `401`, `403`, `405`, `503`) take
+///   precedence over `204`/`404` so a refused call never appears as a 404.
+/// - Any `204 No Content` wins over peer `404 Not Found` (DP-EP single-rank
+///   ownership, or TP all-204).
+/// - Otherwise returns rank 0's `404 Not Found`.
+pub(super) fn aggregate_session_delete_responses(responses: &[Response]) -> &Response {
+    if let Some(err) = responses
+        .iter()
+        .find(|r| r.status != 204 && r.status != 404)
+    {
+        return err;
+    }
+    responses
+        .iter()
+        .find(|r| r.status == 204)
+        .unwrap_or(&responses[0])
+}
+
+/// Outcome of forwarding a non-generation control/metadata request to ranks.
+pub(super) enum ControlForwardError {
+    /// Client disconnected while waiting for ranks to respond.
+    ClientDisconnected,
+    /// Rank `rank` exceeded the control request timeout.
+    Timeout { rank: usize, detail: String },
+    /// Rank `rank` failed to connect, write, or return a valid HTTP response.
+    Failed { rank: usize, detail: String },
+}
+
+enum SlotError {
+    Timeout(String),
+    Failed(String),
+}
+
+impl SlotError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Timeout(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+/// Forward one non-generation control request to every rank concurrently with
+/// a bounded response timeout and optional client-disconnect cancellation.
+pub(super) fn forward_all_control(
+    ports: &[u16],
+    request: &Request,
+    read_timeout: Duration,
+    client_watch: Option<&TcpStream>,
+) -> Result<Vec<Response>, ControlForwardError> {
+    if ports.is_empty() {
+        return Err(ControlForwardError::Failed {
+            rank: 0,
+            detail: "no rank ports configured".to_string(),
+        });
+    }
+    let results = fanout_requests_inner(ports, request, read_timeout, client_watch)?;
+    let mut responses = Vec::with_capacity(results.len());
+    for (rank, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(response) => responses.push(response),
+            Err(SlotError::Timeout(detail)) => {
+                return Err(ControlForwardError::Timeout { rank, detail });
+            }
+            Err(SlotError::Failed(detail)) => {
+                return Err(ControlForwardError::Failed { rank, detail });
+            }
+        }
+    }
+    Ok(responses)
+}
+
+/// Forward one read-only control request to a single rank port with bounded
+/// timeout and optional client-disconnect cancellation.
+pub(super) fn inner_request_control(
+    port: u16,
+    request: &Request,
+    read_timeout: Duration,
+    client_watch: Option<&TcpStream>,
+) -> Result<Response, ControlForwardError> {
+    let mut responses = forward_all_control(&[port], request, read_timeout, client_watch)?;
+    Ok(responses.pop().expect("single-port control response"))
+}
+
 /// Issue one HTTP request to every rank concurrently and return the per-rank
 /// responses in strict `0..ports.len()` order.
 ///
@@ -940,16 +1421,40 @@ pub(super) fn forward_all(ports: &[u16], request: &Request) -> Result<Vec<Respon
 /// non-blocking I/O and a single `libc::poll(2)` loop instead of spawning one
 /// OS thread per rank (`clone` + stack allocation + futex join on every
 /// `/internal/lane`, `/internal/record`, and buffered fanout).
-#[cfg(unix)]
 pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Response, String>> {
+    match fanout_requests_inner(ports, request, REQUEST_TIMEOUT, None) {
+        Ok(results) => results
+            .into_iter()
+            .map(|res| res.map_err(SlotError::into_string))
+            .collect(),
+        Err(ControlForwardError::ClientDisconnected) => {
+            unreachable!("fanout_requests does not pass a client_watch socket")
+        }
+        Err(ControlForwardError::Timeout { detail, .. } | ControlForwardError::Failed { detail, .. }) => {
+            (0..ports.len()).map(|_| Err(detail.clone())).collect()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fanout_requests_inner(
+    ports: &[u16],
+    request: &Request,
+    read_timeout: Duration,
+    client_watch: Option<&TcpStream>,
+) -> Result<Vec<Result<Response, SlotError>>, ControlForwardError> {
     use std::io::IoSlice;
     use std::os::fd::AsRawFd;
 
-    if ports.len() <= 1 {
-        return ports
+    if client_watch.is_some_and(super::wave::peer_closed) {
+        return Err(ControlForwardError::ClientDisconnected);
+    }
+
+    if ports.len() <= 1 && client_watch.is_none() && read_timeout == REQUEST_TIMEOUT {
+        return Ok(ports
             .iter()
-            .map(|&port| inner_request(port, request))
-            .collect();
+            .map(|&port| inner_request(port, request).map_err(SlotError::Failed))
+            .collect());
     }
 
     enum Phase {
@@ -980,7 +1485,8 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
             } else if b.is_empty() {
                 slot.stream.write(a)
             } else {
-                slot.stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+                slot.stream
+                    .write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
             };
             match res {
                 Ok(0) => {
@@ -1011,18 +1517,29 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
         }
     }
 
-    let mut out: Vec<Option<Result<Response, String>>> = (0..ports.len()).map(|_| None).collect();
+    #[cfg(target_os = "linux")]
+    const CLIENT_EVENTS: libc::c_short = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    const CLIENT_EVENTS: libc::c_short = libc::POLLIN;
+    #[cfg(target_os = "linux")]
+    const CLIENT_GONE_REVENTS: libc::c_short =
+        libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    #[cfg(not(target_os = "linux"))]
+    const CLIENT_GONE_REVENTS: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+
+    let write_timeout = LANE_WRITE_TIMEOUT.min(read_timeout);
+    let mut out: Vec<Option<Result<Response, SlotError>>> = (0..ports.len()).map(|_| None).collect();
     let mut active: Vec<Slot> = Vec::with_capacity(ports.len());
     for (rank, &port) in ports.iter().enumerate() {
         let stream = match connect_rank_lane(port) {
             Ok(stream) => stream,
             Err(e) => {
-                out[rank] = Some(Err(e));
+                out[rank] = Some(Err(SlotError::Failed(e)));
                 continue;
             }
         };
         if let Err(e) = stream.set_nonblocking(true) {
-            out[rank] = Some(Err(e.to_string()));
+            out[rank] = Some(Err(SlotError::Failed(e.to_string())));
             continue;
         }
         let mut head = Vec::new();
@@ -1035,7 +1552,7 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
             sent: 0,
             raw: Vec::with_capacity(4096),
             phase: Phase::Writing {
-                deadline: Instant::now() + LANE_WRITE_TIMEOUT,
+                deadline: Instant::now() + write_timeout,
             },
         };
         // Attempt the initial non-blocking write right away so every rank
@@ -1043,16 +1560,17 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
         match drive_write(&mut slot, &request.body) {
             Ok(true) => {
                 slot.phase = Phase::Reading {
-                    deadline: Instant::now() + REQUEST_TIMEOUT,
+                    deadline: Instant::now() + read_timeout,
                 };
                 active.push(slot);
             }
             Ok(false) => active.push(slot),
-            Err(e) => out[rank] = Some(Err(e)),
+            Err(e) => out[rank] = Some(Err(SlotError::Failed(e))),
         }
     }
 
-    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(active.len());
+    let mut watch_client_poll = client_watch.is_some();
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(active.len() + 1);
     while !active.is_empty() {
         let now = Instant::now();
         let mut min_remaining: Option<Duration> = None;
@@ -1064,11 +1582,11 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
             };
             if now >= deadline {
                 let slot = active.swap_remove(idx);
-                out[slot.rank] = Some(Err(format!(
+                out[slot.rank] = Some(Err(SlotError::Timeout(format!(
                     "{expired_msg} {} rank port {}: timed out",
                     if expired_msg == "write" { "to" } else { "from" },
                     slot.port
-                )));
+                ))));
                 continue;
             }
             let rem = deadline.saturating_duration_since(now);
@@ -1090,13 +1608,29 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
                 revents: 0,
             });
         }
+        let client_poll_idx = if watch_client_poll {
+            if let Some(client) = client_watch {
+                let pos = pollfds.len();
+                pollfds.push(libc::pollfd {
+                    fd: client.as_raw_fd(),
+                    events: CLIENT_EVENTS,
+                    revents: 0,
+                });
+                Some(pos)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let timeout_ms: libc::c_int = match min_remaining {
             None => 0,
             Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
         };
         // SAFETY: `pollfds` is a live contiguous `Vec<libc::pollfd>` of length
         // `pollfds.len()`; `libc::poll` reads and writes only those entries for
-        // the duration of this call.
+        // the duration of this call, and both rank streams and `client_watch`
+        // remain open throughout.
         let ready = unsafe {
             libc::poll(
                 pollfds.as_mut_ptr(),
@@ -1114,12 +1648,24 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
                     Phase::Writing { .. } => format!("write to rank port {}: {err}", slot.port),
                     Phase::Reading { .. } => format!("read from rank port {}: {err}", slot.port),
                 };
-                out[slot.rank] = Some(Err(msg));
+                out[slot.rank] = Some(Err(SlotError::Failed(msg)));
             }
             break;
         }
         if ready == 0 {
             continue;
+        }
+        if let Some(cidx) = client_poll_idx {
+            let revents = pollfds[cidx].revents;
+            if revents != 0 {
+                let client = client_watch.expect("client_watch present when polled");
+                if (revents & CLIENT_GONE_REVENTS) != 0 || super::wave::peer_closed(client) {
+                    return Err(ControlForwardError::ClientDisconnected);
+                }
+                // Pipelined bytes on non-Linux POLLIN: stop polling client fd
+                // to avoid busy spinning on unread bytes.
+                watch_client_poll = false;
+            }
         }
         // Walk from back to front so `swap_remove` never invalidates earlier
         // `pollfds` indices.
@@ -1130,10 +1676,10 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
             }
             if (revents & libc::POLLNVAL) != 0 {
                 let slot = active.swap_remove(idx);
-                out[slot.rank] = Some(Err(format!(
+                out[slot.rank] = Some(Err(SlotError::Failed(format!(
                     "read from rank port {}: invalid socket descriptor",
                     slot.port
-                )));
+                ))));
                 continue;
             }
             match active[idx].phase {
@@ -1142,13 +1688,13 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
                         match drive_write(&mut active[idx], &request.body) {
                             Ok(true) => {
                                 active[idx].phase = Phase::Reading {
-                                    deadline: Instant::now() + REQUEST_TIMEOUT,
+                                    deadline: Instant::now() + read_timeout,
                                 };
                             }
                             Ok(false) => {}
                             Err(e) => {
                                 let slot = active.swap_remove(idx);
-                                out[slot.rank] = Some(Err(e));
+                                out[slot.rank] = Some(Err(SlotError::Failed(e)));
                             }
                         }
                     }
@@ -1159,13 +1705,13 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
                             Ok(true) => {
                                 let slot = active.swap_remove(idx);
                                 let parsed = parse_response(slot.raw)
-                                    .map_err(|e| format!("rank port {}: {e}", slot.port));
+                                    .map_err(|e| SlotError::Failed(format!("rank port {}: {e}", slot.port)));
                                 out[slot.rank] = Some(parsed);
                             }
                             Ok(false) => {}
                             Err(e) => {
                                 let slot = active.swap_remove(idx);
-                                out[slot.rank] = Some(Err(e));
+                                out[slot.rank] = Some(Err(SlotError::Failed(e)));
                             }
                         }
                     }
@@ -1174,33 +1720,80 @@ pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Re
         }
     }
 
-    out.into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Err("rank fanout produced no response".to_string())))
-        .collect()
+    Ok(out
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or_else(|| Err(SlotError::Failed("rank fanout produced no response".to_string())))
+        })
+        .collect())
 }
 
 #[cfg(not(unix))]
-pub(super) fn fanout_requests(ports: &[u16], request: &Request) -> Vec<Result<Response, String>> {
+fn fanout_requests_inner(
+    ports: &[u16],
+    request: &Request,
+    read_timeout: Duration,
+    _client_watch: Option<&TcpStream>,
+) -> Result<Vec<Result<Response, SlotError>>, ControlForwardError> {
     if ports.len() <= 1 {
-        return ports
+        return Ok(ports
             .iter()
-            .map(|&port| inner_request(port, request))
-            .collect();
+            .map(|&port| inner_request_with_timeout(port, request, read_timeout))
+            .collect());
     }
-    std::thread::scope(|scope| {
+    Ok(std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ports.len());
         for &port in ports {
-            handles.push(scope.spawn(move || inner_request(port, request)));
+            handles.push(scope.spawn(move || inner_request_with_timeout(port, request, read_timeout)));
         }
         handles
             .into_iter()
             .map(|handle| {
                 handle
                     .join()
-                    .unwrap_or_else(|_| Err("rank witness thread panicked".to_string()))
+                    .unwrap_or_else(|_| Err(SlotError::Failed("rank witness thread panicked".to_string())))
             })
             .collect()
-    })
+    }))
+}
+
+#[cfg(not(unix))]
+fn inner_request_with_timeout(
+    port: u16,
+    request: &Request,
+    read_timeout: Duration,
+) -> Result<Response, SlotError> {
+    let mut stream = connect_rank_lane(port).map_err(SlotError::Failed)?;
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| SlotError::Failed(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(LANE_WRITE_TIMEOUT.min(read_timeout)))
+        .map_err(|e| SlotError::Failed(e.to_string()))?;
+    write_rank_request(&mut stream, port, request, None, &mut Vec::new()).map_err(|e| {
+        let msg = format!("write to rank port {port}: {e}");
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            SlotError::Timeout(msg)
+        } else {
+            SlotError::Failed(msg)
+        }
+    })?;
+    let mut raw = Vec::with_capacity(4096);
+    stream.read_to_end(&mut raw).map_err(|e| {
+        let msg = format!("read from rank port {port}: {e}");
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            SlotError::Timeout(msg)
+        } else {
+            SlotError::Failed(msg)
+        }
+    })?;
+    parse_response(raw).map_err(|e| SlotError::Failed(format!("rank port {port}: {e}")))
 }
 
 pub(super) fn inner_request(port: u16, request: &Request) -> Result<Response, String> {
@@ -1499,19 +2092,21 @@ fn write_json_head<W: Write + ?Sized>(stream: &mut W, code: u16, body: &str) {
     write_json_response(stream, code, body, None, true);
 }
 
-fn write_json_response<W: Write + ?Sized>(
-    stream: &mut W,
+fn format_json_response(
     code: u16,
     body: &str,
     retry_after: Option<u64>,
     head_only: bool,
-) {
+) -> String {
     let status = match code {
         400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        404 => "404 Not Found",
         413 => "413 Payload Too Large",
         429 => "429 Too Many Requests",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
         _ => "500 Internal Server Error",
     };
     // The rank front's `429` carries `Retry-After: 1`; the world front's
@@ -1521,12 +2116,22 @@ fn write_json_response<W: Write + ?Sized>(
         .map(|secs| format!("Retry-After: {secs}\r\n"))
         .or_else(|| (code == 429).then(|| "Retry-After: 1\r\n".to_string()))
         .unwrap_or_default();
-    let response = format!(
+    format!(
         "HTTP/1.1 {status}\r\n{retry_after}Content-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         if head_only { "" } else { body }
-    );
+    )
+}
+
+fn write_json_response<W: Write + ?Sized>(
+    stream: &mut W,
+    code: u16,
+    body: &str,
+    retry_after: Option<u64>,
+    head_only: bool,
+) {
+    let response = format_json_response(code, body, retry_after, head_only);
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
@@ -1549,7 +2154,8 @@ impl ClosedPortGuard {
 
         // SAFETY: creating an IPv4 TCP socket with `SOCK_CLOEXEC` has no
         // preconditions and returns either a valid owned fd or `-1`.
-        let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let raw_fd =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         assert!(
             raw_fd >= 0,
             "ClosedPortGuard socket failed: {}",
@@ -1599,7 +2205,10 @@ impl ClosedPortGuard {
             std::io::Error::last_os_error()
         );
         let port = u16::from_be(bound.sin_port);
-        assert_ne!(port, 0, "ClosedPortGuard must receive a non-zero ephemeral port");
+        assert_ne!(
+            port, 0,
+            "ClosedPortGuard must receive a non-zero ephemeral port"
+        );
         Self { _fd: fd, port }
     }
 
@@ -1611,6 +2220,48 @@ impl ClosedPortGuard {
 #[cfg(test)]
 mod tests {
     use super::{build_request_head_into, json_body_requests_stream, Request, WaveHeaders};
+
+    #[test]
+    fn continuation_dispatch_uses_decoded_last_key_and_keeps_affinity() {
+        use crate::serve::continuations::dispatch::READ_HEADER;
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        use std::time::Duration;
+        let world =
+            super::RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+        world.install_request_auth(None);
+        for (id, present) in [("\"root\"", true), ("null", false)] {
+            let plain = format!(
+                r#"{{"continuation_id":"ignored","prompt_cache_key":"aff","continuation_\u0069d":{id}}}"#
+            );
+            let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+            gz.write_all(plain.as_bytes()).unwrap();
+            let mut request = Request {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                headers: vec![
+                    ("Content-Encoding".into(), "gzip".into()),
+                    (READ_HEADER.into(), "forged".into()),
+                ],
+                body: gz.finish().unwrap(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            super::prepare_rank_request(&mut request, &world, None).unwrap();
+            assert_eq!(request.body, plain.as_bytes());
+            let expected =
+                super::super::json_scan::scan_request_json(br#"{"prompt_cache_key":"aff"}"#);
+            assert_eq!(request.body_affinity_hash, Some(expected.affinity_hash));
+            let tickets: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(READ_HEADER))
+                .collect();
+            assert_eq!(tickets.len(), usize::from(present));
+            assert!(tickets.iter().all(|(_, v)| v.parse::<u64>().is_ok()));
+        }
+    }
 
     fn value_requests_stream(body: &[u8]) -> bool {
         serde_json::from_slice::<serde_json::Value>(body)
@@ -2100,5 +2751,1026 @@ mod tests {
             0,
             "peer ranks must never be contacted for /tokenize or /detokenize"
         );
+    }
+
+    #[test]
+    fn session_delete_fans_out_and_aggregates_204_over_peer_404_without_aborting_world() {
+        use super::{handle_parsed, RankWorld};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let spawn_mock_rank = |statuses: Vec<&'static str>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                for status in statuses {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            (port, handle)
+        };
+
+        // Case 1 (DP-EP): rank 0 returns 404, rank 1 returns 204 -> proxy returns 204, world stays healthy.
+        // Case 2 (unknown): both return 404 -> proxy returns 404.
+        // Case 3 (auth error): rank 0 returns 401, rank 1 returns 401 -> proxy returns 401.
+        let (p0, h0) = spawn_mock_rank(vec!["404 Not Found", "404 Not Found", "401 Unauthorized"]);
+        let (p1, h1) = spawn_mock_rank(vec!["204 No Content", "404 Not Found", "401 Unauthorized"]);
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+
+        let expected = [
+            "HTTP/1.1 204 No Content",
+            "HTTP/1.1 404 Not Found",
+            "HTTP/1.1 401 Unauthorized",
+        ];
+        for expect in expected {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: "DELETE".into(),
+                path: "/v1/sessions/cell%2Fworker-105%2Frun-0".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed(&mut server_end, req, &[p0, p1], &world).unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with(expect), "expected {expect}, got: {out}");
+            assert!(
+                world.abort_reason().is_none(),
+                "204/404 across DP-EP ranks must never abort the world"
+            );
+        }
+        h0.join().unwrap();
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn continuation_crud_stamps_world_clock_replaces_forged_header_and_agrees_across_expiry() {
+        use super::{find_header_end, handle_parsed, prepare_rank_request, RankWorld};
+        use crate::rank_group::continuation_clock::{
+            effective_continuation_now_ms, parse_continuation_clock_header,
+            CONTINUATION_CLOCK_HEADER,
+        };
+        use crate::serve::continuations::{ContinuationStore, PinBasis};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let spawn_store_rank = |local_now_ms: u64, count: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen_clocks = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+            let seen_clocks_bg = Arc::clone(&seen_clocks);
+            let handle = std::thread::spawn(move || {
+                let store = ContinuationStore::default();
+                for _ in 0..count {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = s.read(&mut tmp).unwrap();
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(end) = find_header_end(&buf) {
+                            break end;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len: usize = head_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.trim_end_matches('\r').split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let n = s.read(&mut tmp).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_line = head_str.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let body_slice = &buf[header_end + 4..header_end + 4 + content_len];
+                    seen_clocks_bg
+                        .lock()
+                        .unwrap()
+                        .push(parse_continuation_clock_header(&head_str));
+                    let now_ms = effective_continuation_now_ms(true, &head_str, local_now_ms);
+                    let basis = |_: &[serde_json::Value],
+                                 _: Option<&[serde_json::Value]>,
+                                 _: Option<crate::prefix_cache::CacheSalt>,
+                                 _: bool,
+                                 _: Option<&[u32]>| PinBasis {
+                        token_count: 64,
+                        pin_keys: Vec::new(),
+                    };
+                    let err_status = |code: u16| match code {
+                        404 => "404 Not Found",
+                        400 => "400 Bad Request",
+                        _ => "500 Internal Server Error",
+                    };
+                    let (status, resp_body) = match (method, path) {
+                        ("POST", "/v1/continuations") => {
+                            let val: serde_json::Value =
+                                serde_json::from_slice(body_slice).unwrap();
+                            match store.create_or_append(&val, None, "s", &head_str, now_ms, basis)
+                            {
+                                Ok(meta) => ("201 Created", meta.to_string()),
+                                Err(e) => (
+                                    err_status(e.status),
+                                    format!("{{\"error\":\"{}\"}}", e.message),
+                                ),
+                            }
+                        }
+                        ("GET", "/v1/continuations") => {
+                            ("200 OK", store.list("s", now_ms).to_string())
+                        }
+                        ("GET", p) if p.starts_with("/v1/continuations/") => {
+                            let id = &p["/v1/continuations/".len()..];
+                            match store.get(id, "s", now_ms) {
+                                Ok(meta) => ("200 OK", meta.to_string()),
+                                Err(e) => (
+                                    err_status(e.status),
+                                    format!("{{\"error\":\"{}\"}}", e.message),
+                                ),
+                            }
+                        }
+                        _ => ("404 Not Found", "{}".to_string()),
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            (port, seen_clocks, handle)
+        };
+
+        let (p0, c0, h0) = spawn_store_rank(1_000, 4);
+        let (p1, c1, h1) = spawn_store_rank(50_000, 4);
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+
+        let send = |req: Request| -> String {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            handle_parsed(&mut server_end, req, &[p0, p1], &world).unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // 1. Create at controlled world clock t = 1_000 with forged client clock 99_999_999.
+        world.continuation_clock.set_clock_ms(1_000);
+        let create_body =
+            br#"{"name":"repo-root","ttl_secs":5,"messages":[{"role":"system","content":"sys"}]}"#
+                .to_vec();
+        let create_resp = send(Request {
+            method: "POST".into(),
+            path: "/v1/continuations".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                (CONTINUATION_CLOCK_HEADER.into(), "99999999".into()),
+            ],
+            body: create_body,
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        });
+        assert!(
+            create_resp.starts_with("HTTP/1.1 201 Created"),
+            "{create_resp}"
+        );
+
+        // 2. Just before expiry (t = 5_999): both skewed ranks return 200 OK.
+        world.continuation_clock.set_clock_ms(5_999);
+        let get_live = send(Request {
+            method: "GET".into(),
+            path: "/v1/continuations/repo-root".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        });
+        assert!(get_live.starts_with("HTTP/1.1 200 OK"), "{get_live}");
+
+        // 3. At exact expiry (t = 6_000): both skewed ranks unanimously return 404 & empty list.
+        world.continuation_clock.set_clock_ms(6_000);
+        let get_exp = send(Request {
+            method: "GET".into(),
+            path: "/v1/continuations/repo-root".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        });
+        assert!(get_exp.starts_with("HTTP/1.1 404 Not Found"), "{get_exp}");
+
+        let list_exp = send(Request {
+            method: "GET".into(),
+            path: "/v1/continuations".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        });
+        assert!(list_exp.starts_with("HTTP/1.1 200 OK"), "{list_exp}");
+        let list_json: serde_json::Value =
+            serde_json::from_str(list_exp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(list_json["data"].as_array().unwrap().len(), 0);
+        assert!(
+            world.abort_reason().is_none(),
+            "synchronized world clock must prevent expiry abort: {:?}",
+            world.abort_reason()
+        );
+
+        h0.join().unwrap();
+        h1.join().unwrap();
+        assert_eq!(
+            *c0.lock().unwrap(),
+            vec![Some(1_000), Some(5_999), Some(6_000), Some(6_000)]
+        );
+        assert_eq!(*c0.lock().unwrap(), *c1.lock().unwrap());
+
+        // 4. Chat generation requests also receive the world clock (replacing forged copies),
+        //    while non-chat /v1/models does not.
+        let mut chat_req = Request {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: vec![(CONTINUATION_CLOCK_HEADER.into(), "1".into())],
+            body: br#"{"continuation_id":"repo-root","messages":[]}"#.to_vec(),
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        };
+        prepare_rank_request(&mut chat_req, &world, None).unwrap();
+        let stamped: Vec<&str> = chat_req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(CONTINUATION_CLOCK_HEADER))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(stamped, vec!["6000"]);
+
+        let mut models_req = Request {
+            method: "GET".into(),
+            path: "/v1/models".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            stream: false,
+            body_affinity_hash: None,
+            body_content_prefixes: None,
+        };
+        prepare_rank_request(&mut models_req, &world, None).unwrap();
+        assert!(!models_req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(CONTINUATION_CLOCK_HEADER)));
+    }
+
+    #[test]
+    fn concurrent_continuation_crud_serializes_fanout_in_identical_order_on_all_ranks() {
+        use super::{find_header_end, handle_parsed, RankWorld};
+        use crate::rank_group::continuation_clock::parse_continuation_clock_header;
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::Duration;
+
+        let spawn_log_rank = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+            let log_bg = Arc::clone(&log);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let end = loop {
+                        let n = s.read(&mut tmp).unwrap();
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(end) = find_header_end(&buf) {
+                            break end;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let first_line = head.lines().next().unwrap_or("").to_string();
+                    let clk = parse_continuation_clock_header(&head).expect("world clock stamped");
+                    log_bg.lock().unwrap().push((first_line, clk));
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            (port, log, handle)
+        };
+
+        let (p0, log0, h0) = spawn_log_rank();
+        let (p1, log1, h1) = spawn_log_rank();
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+        let start = Arc::new(Barrier::new(2));
+
+        let run_one = |method: &'static str, path: &'static str| {
+            let w = Arc::clone(&world);
+            let b = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let pair_addr = pair_l.local_addr().unwrap();
+                let mut client_end = TcpStream::connect(pair_addr).unwrap();
+                let (mut server_end, _) = pair_l.accept().unwrap();
+                let req = Request {
+                    method: method.into(),
+                    path: path.into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    stream: false,
+                    body_affinity_hash: None,
+                    body_content_prefixes: None,
+                };
+                b.wait();
+                handle_parsed(&mut server_end, req, &[p0, p1], &w).unwrap();
+                drop(server_end);
+                let mut out = String::new();
+                client_end.read_to_string(&mut out).unwrap();
+                assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+            })
+        };
+
+        let t_post = run_one("POST", "/v1/continuations");
+        let t_del = run_one("DELETE", "/v1/continuations/alias-x");
+        t_post.join().unwrap();
+        t_del.join().unwrap();
+        h0.join().unwrap();
+        h1.join().unwrap();
+
+        let entries0 = log0.lock().unwrap().clone();
+        let entries1 = log1.lock().unwrap().clone();
+        assert_eq!(entries0.len(), 2);
+        assert_eq!(
+            entries0, entries1,
+            "every rank must observe identical continuation CRUD order and world timestamps"
+        );
+        assert!(
+            entries0[0].1 <= entries0[1].1,
+            "serialized CRUD timestamps must be non-decreasing: {entries0:?}"
+        );
+        assert!(world.abort_reason().is_none(), "{:?}", world.abort_reason());
+    }
+
+    #[test]
+    fn front_door_route_table_accepts_every_known_route_and_rejects_unknown_or_wrong_method_without_touching_ranks(
+    ) {
+        use super::{handle_parsed, RankWorld};
+        use crate::serve::api_keys::ApiKeys;
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // 1. Verify every generation route is accepted by canonical_route_cow +
+        //    allowed_methods + generation_route.
+        for path in [
+            "/v1/chat/completions",
+            "/chat/completions",
+            "/v1/completions",
+            "/v1/messages",
+            "/anthropic/v1/messages",
+            "/v1/responses",
+            "/api/chat",
+            "/api/generate",
+        ] {
+            let canon = crate::serve::canonical_route_cow(path);
+            let allow = crate::serve::allowed_methods(canon.as_ref())
+                .unwrap_or_else(|| panic!("generation route {path} missing from allowed_methods"));
+            assert!(
+                crate::serve::method_allowed(allow, "POST"),
+                "POST must be allowed on {path} (Allow: {allow})"
+            );
+            assert!(
+                crate::serve::generation_route("POST", path),
+                "POST {path} must be classified as generation"
+            );
+        }
+
+        // 2. Unknown routes and wrong methods must NEVER connect to any rank.
+        let r0 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p0 = r0.local_addr().unwrap().port();
+        r0.set_nonblocking(true).unwrap();
+        let r1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = r1.local_addr().unwrap().port();
+        r1.set_nonblocking(true).unwrap();
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+
+        let send = |w: &RankWorld,
+                    ports: &[u16],
+                    method: &str,
+                    path: &str,
+                    headers: Vec<(String, String)>|
+         -> String {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: method.into(),
+                path: path.into(),
+                headers,
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed(&mut server_end, req, ports, w).unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        for (method, path, headers) in [
+            ("GET", "/v1/sessions", vec![]),
+            ("HEAD", "/v1/sessions", vec![]),
+            ("POST", "/v1/sessions", vec![]),
+            ("DELETE", "/v1/sessions", vec![]),
+            (
+                "OPTIONS",
+                "/v1/sessions",
+                vec![("Origin".into(), "http://ui.example".into())],
+            ),
+            ("GET", "/", vec![]),
+            ("GET", "/index.html", vec![]),
+            ("GET", "/no-such-route", vec![]),
+            ("GET", "/internal/record", vec![]),
+            ("GET", "/internal/lane?stamp=abc", vec![]),
+            ("POST", "/internal/dp-ep-barrier", vec![]),
+            ("POST", "/anthropic/v1/filesxyz", vec![]),
+        ] {
+            let resp = send(&world, &[p0, p1], method, path, headers);
+            assert!(
+                resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "{method} {path}: expected 404, got {resp}"
+            );
+            let (_, body) = resp.split_once("\r\n\r\n").expect("HTTP framing");
+            if method == "HEAD" {
+                assert!(body.is_empty(), "HEAD {path} must have empty body: {resp}");
+            } else {
+                assert!(
+                    body.contains("\"code\":\"not_found\""),
+                    "{method} {path}: {resp}"
+                );
+            }
+            assert!(world.abort_reason().is_none(), "{method} {path}");
+        }
+
+        // Wrong methods on every known public route -> 405 + exact Allow header, 0 rank traffic.
+        for (method, path, expected_allow) in [
+            ("GET", "/v1/sessions/cell-1", "DELETE"),
+            ("POST", "/v1/sessions/cell-1", "DELETE"),
+            ("GET", "/v1/chat/completions", "POST"),
+            ("GET", "/chat/completions", "POST"),
+            ("GET", "/v1/completions", "POST"),
+            ("GET", "/v1/messages", "POST"),
+            ("GET", "/anthropic/v1/messages", "POST"),
+            ("GET", "/v1/messages/count_tokens", "POST"),
+            ("GET", "/anthropic/v1/messages/count_tokens", "POST"),
+            ("GET", "/tokenize", "POST"),
+            ("GET", "/v1/tokenize", "POST"),
+            ("GET", "/detokenize", "POST"),
+            ("GET", "/v1/detokenize", "POST"),
+            ("POST", "/health", "GET, HEAD"),
+            ("POST", "/metrics", "GET, HEAD"),
+            ("POST", "/v1/models", "GET, HEAD"),
+            ("POST", "/models", "GET, HEAD"),
+            ("DELETE", "/v1/models/deepseek-v4", "GET, HEAD"),
+            ("POST", "/v1/ember/digest", "GET, HEAD"),
+            ("POST", "/api/tags", "GET, HEAD"),
+            ("GET", "/api/show", "POST"),
+            ("GET", "/v1/files", "POST"),
+            ("GET", "/anthropic/v1/files", "POST"),
+            ("GET", "/v1/files/f-1", "DELETE"),
+            ("POST", "/anthropic/v1/files/f-1", "DELETE"),
+            ("PUT", "/v1/continuations", "GET, HEAD, POST"),
+            ("POST", "/v1/continuations/root", "GET, HEAD, DELETE"),
+            ("GET", "/v1/continuations/root/append", "POST"),
+            ("DELETE", "/v1/responses", "GET, HEAD, POST"),
+            ("OPTIONS", "/v1/chat/completions", "POST"),
+        ] {
+            let resp = send(&world, &[p0, p1], method, path, vec![]);
+            assert!(
+                resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "{method} {path}: expected 405, got {resp}"
+            );
+            assert!(
+                resp.contains(&format!("Allow: {expected_allow}\r\n")),
+                "{method} {path}: missing Allow: {expected_allow}: {resp}"
+            );
+            assert!(
+                resp.ends_with("\r\n\r\n"),
+                "{method} {path}: 405 must carry empty body: {resp}"
+            );
+            assert!(world.abort_reason().is_none(), "{method} {path}");
+        }
+
+        // Auth-before-404 parity on unknown routes when --api-key is configured.
+        let authed_world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+        authed_world.install_request_auth(Some(Arc::new(ApiKeys::from_plain("soak-secret"))));
+        let unauth_401 = send(&authed_world, &[p0, p1], "GET", "/v1/sessions", vec![]);
+        assert!(
+            unauth_401.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{unauth_401}"
+        );
+        let authed_404 = send(
+            &authed_world,
+            &[p0, p1],
+            "GET",
+            "/v1/sessions",
+            vec![("Authorization".into(), "Bearer soak-secret".into())],
+        );
+        assert!(
+            authed_404.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{authed_404}"
+        );
+        let internal_404 = send(&authed_world, &[p0, p1], "GET", "/internal/record", vec![]);
+        assert!(
+            internal_404.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{internal_404}"
+        );
+
+        assert!(
+            r0.accept().is_err() && r1.accept().is_err(),
+            "no unknown route or wrong method may ever open a rank connection"
+        );
+
+        // 3. Verify every known non-generation public route with a valid method
+        //    reaches the mock ranks and succeeds (never falsely 404/405).
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawn_echo_rank = |stop_flag: Arc<AtomicBool>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let head = String::from_utf8_lossy(&buf[..n]);
+                            let first = head.lines().next().unwrap_or("");
+                            let method = first.split_whitespace().next().unwrap_or("");
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let reply = if method == "OPTIONS" {
+                                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://ui.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            } else if method == "HEAD" {
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string()
+                            } else if first.starts_with("DELETE /v1/sessions/") {
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            } else {
+                                let body = r#"{"ok":true}"#;
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            };
+                            let _ = s.write_all(reply.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, hits, handle)
+        };
+
+        let (ep0, hits0, eh0) = spawn_echo_rank(Arc::clone(&stop));
+        let (ep1, hits1, eh1) = spawn_echo_rank(Arc::clone(&stop));
+        let known_non_gen = [
+            ("GET", "/health", vec![]),
+            ("HEAD", "/health", vec![]),
+            ("GET", "/metrics", vec![]),
+            ("HEAD", "/metrics", vec![]),
+            ("GET", "/v1/ember/digest", vec![]),
+            ("HEAD", "/v1/ember/digest", vec![]),
+            ("GET", "/v1/models", vec![]),
+            ("HEAD", "/v1/models", vec![]),
+            ("GET", "/models", vec![]),
+            ("GET", "/anthropic/v1/models", vec![]),
+            ("GET", "/v1/models/deepseek-v4", vec![]),
+            ("HEAD", "/v1/models/deepseek-v4", vec![]),
+            ("GET", "/api/tags", vec![]),
+            ("HEAD", "/api/tags", vec![]),
+            ("POST", "/api/show", vec![]),
+            ("POST", "/tokenize", vec![]),
+            ("POST", "/v1/tokenize", vec![]),
+            ("POST", "/detokenize", vec![]),
+            ("POST", "/v1/detokenize", vec![]),
+            ("DELETE", "/v1/sessions/cell-1", vec![]),
+            ("POST", "/v1/continuations", vec![]),
+            ("GET", "/v1/continuations", vec![]),
+            ("HEAD", "/v1/continuations", vec![]),
+            ("GET", "/v1/continuations/root", vec![]),
+            ("HEAD", "/v1/continuations/root", vec![]),
+            ("DELETE", "/v1/continuations/root", vec![]),
+            ("POST", "/v1/continuations/root/append", vec![]),
+            ("POST", "/v1/messages/count_tokens", vec![]),
+            ("POST", "/anthropic/v1/messages/count_tokens", vec![]),
+            ("POST", "/v1/files", vec![]),
+            ("POST", "/anthropic/v1/files", vec![]),
+            ("DELETE", "/v1/files/f-1", vec![]),
+            ("DELETE", "/anthropic/v1/files/f-1", vec![]),
+            ("GET", "/v1/responses", vec![]),
+            ("HEAD", "/v1/responses", vec![]),
+        ];
+        for (method, path, headers) in known_non_gen {
+            let resp = send(&world, &[ep0, ep1], method, path, headers);
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n")
+                    || resp.starts_with("HTTP/1.1 204 No Content\r\n"),
+                "valid known route {method} {path} must be forwarded, got: {resp}"
+            );
+            assert!(world.abort_reason().is_none(), "{method} {path}");
+        }
+
+        // CORS preflight (`OPTIONS` + `Origin`) forwards ONLY to rank 0.
+        let r0_before = hits0.load(Ordering::SeqCst);
+        let r1_before = hits1.load(Ordering::SeqCst);
+        let preflight = send(
+            &world,
+            &[ep0, ep1],
+            "OPTIONS",
+            "/v1/messages",
+            vec![("Origin".into(), "http://ui.example".into())],
+        );
+        assert!(
+            preflight.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{preflight}"
+        );
+        assert_eq!(hits0.load(Ordering::SeqCst), r0_before + 1);
+        assert_eq!(
+            hits1.load(Ordering::SeqCst),
+            r1_before,
+            "OPTIONS CORS preflight must forward only to rank 0"
+        );
+
+        // `/admin/drain` via direct `handle_parsed` returns drain answer without rank traffic.
+        let admin_resp = send(&world, &[p0, p1], "GET", "/admin/drain", vec![]);
+        assert!(
+            admin_resp.starts_with("HTTP/1.1 405 "),
+            "GET /admin/drain: {admin_resp}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        eh0.join().unwrap();
+        eh1.join().unwrap();
+    }
+
+    #[test]
+    fn non_generation_control_timeout_failure_and_disagreement_never_abort_the_world() {
+        use super::{handle_parsed_with_control_timeout, RankWorld};
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let held_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawn_silent_rank = |stop_flag: Arc<AtomicBool>, hold: Arc<Mutex<Vec<TcpStream>>>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            hold.lock().unwrap().push(s);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, handle)
+        };
+
+        let (sp0, sh0) = spawn_silent_rank(Arc::clone(&stop), Arc::clone(&held_sockets));
+        let (sp1, sh1) = spawn_silent_rank(Arc::clone(&stop), Arc::clone(&held_sockets));
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+
+        // 1. Timeout on every non-generation control path returns 504 and never aborts the world.
+        let short_timeout = Duration::from_millis(100);
+        for (method, path) in [
+            ("GET", "/v1/models"),
+            ("POST", "/v1/files"),
+            ("DELETE", "/v1/sessions/cell-hung"),
+            ("POST", "/v1/continuations"),
+            ("GET", "/v1/ember/digest"),
+            ("GET", "/metrics"),
+            ("HEAD", "/metrics"),
+        ] {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: method.into(),
+                path: path.into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            let started = Instant::now();
+            handle_parsed_with_control_timeout(
+                &mut server_end,
+                req,
+                &[sp0, sp1],
+                &world,
+                false,
+                short_timeout,
+            )
+            .unwrap();
+            drop(server_end);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{method} {path} must fail within bounded control timeout"
+            );
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(
+                out.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+                "{method} {path}: expected 504, got {out}"
+            );
+            if method == "HEAD" {
+                assert!(out.ends_with("\r\n\r\n"), "HEAD must keep empty body: {out}");
+            } else {
+                assert!(
+                    out.contains("\"code\":\"control_request_timeout\""),
+                    "{method} {path}: {out}"
+                );
+            }
+            assert!(
+                world.abort_reason().is_none(),
+                "{method} {path} timeout must never abort the world: {:?}",
+                world.abort_reason()
+            );
+        }
+
+        // 2. Connection refusal on a non-generation route returns 502 and leaves the world healthy.
+        let closed = super::ClosedPortGuard::bind();
+        for (method, path) in [("GET", "/v1/models"), ("DELETE", "/v1/sessions/cell-dead")] {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: method.into(),
+                path: path.into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed_with_control_timeout(
+                &mut server_end,
+                req,
+                &[closed.port(), closed.port()],
+                &world,
+                false,
+                short_timeout,
+            )
+            .unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(
+                out.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+                "{method} {path}: {out}"
+            );
+            assert!(
+                world.abort_reason().is_none(),
+                "{method} {path} connect failure must never abort the world"
+            );
+        }
+
+        // 3. Disagreement on a non-generation route returns 502 and leaves the world healthy.
+        let spawn_once = |status: &'static str, body: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            });
+            (port, h)
+        };
+        let (dp0, dh0) = spawn_once("200 OK", r#"{"object":"list","data":[]}"#);
+        let (dp1, dh1) = spawn_once("500 Internal Server Error", r#"{"error":"transient"}"#);
+        {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: "GET".into(),
+                path: "/v1/models".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed_with_control_timeout(
+                &mut server_end,
+                req,
+                &[dp0, dp1],
+                &world,
+                false,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{out}");
+            assert!(out.contains("\"code\":\"rank_world_disagrees\""), "{out}");
+            assert!(
+                world.abort_reason().is_none(),
+                "non-generation disagreement must never abort the world"
+            );
+        }
+        dh0.join().unwrap();
+        dh1.join().unwrap();
+
+        // 4. Subsequent healthy request on the exact same world succeeds cleanly.
+        let (hp0, hh0) = spawn_once("200 OK", r#"{"object":"list","data":[]}"#);
+        let (hp1, hh1) = spawn_once("200 OK", r#"{"object":"list","data":[]}"#);
+        {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let mut client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: "GET".into(),
+                path: "/v1/models".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            handle_parsed_with_control_timeout(
+                &mut server_end,
+                req,
+                &[hp0, hp1],
+                &world,
+                false,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            drop(server_end);
+            let mut out = String::new();
+            client_end.read_to_string(&mut out).unwrap();
+            assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+            assert!(world.abort_reason().is_none());
+        }
+        hh0.join().unwrap();
+        hh1.join().unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        held_sockets.lock().unwrap().clear();
+        sh0.join().unwrap();
+        sh1.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_generation_client_disconnect_cancels_wait_immediately_without_aborting_world() {
+        use super::{handle_parsed_with_control_timeout, RankWorld};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let held_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawn_silent_rank = |stop_flag: Arc<AtomicBool>, hold: Arc<Mutex<Vec<TcpStream>>>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            hold.lock().unwrap().push(s);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, handle)
+        };
+
+        let (sp0, sh0) = spawn_silent_rank(Arc::clone(&stop), Arc::clone(&held_sockets));
+        let (sp1, sh1) = spawn_silent_rank(Arc::clone(&stop), Arc::clone(&held_sockets));
+        let world = RankWorld::with_gate_timeout(vec![0, 1], Duration::from_secs(5)).unwrap();
+
+        // Use a 60 s control timeout so ONLY client-disconnect detection can
+        // finish the call quickly.
+        let long_timeout = Duration::from_secs(60);
+        for (method, path) in [
+            ("GET", "/v1/models"),
+            ("DELETE", "/v1/sessions/cell-disconnect"),
+            ("GET", "/v1/ember/digest"),
+        ] {
+            let pair_l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let pair_addr = pair_l.local_addr().unwrap();
+            let client_end = TcpStream::connect(pair_addr).unwrap();
+            let (mut server_end, _) = pair_l.accept().unwrap();
+            let req = Request {
+                method: method.into(),
+                path: path.into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                body_affinity_hash: None,
+                body_content_prefixes: None,
+            };
+            let w = Arc::clone(&world);
+            let started = Instant::now();
+            let worker = std::thread::spawn(move || {
+                handle_parsed_with_control_timeout(
+                    &mut server_end,
+                    req,
+                    &[sp0, sp1],
+                    &w,
+                    false,
+                    long_timeout,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            drop(client_end);
+            let reuse = worker.join().unwrap().unwrap();
+            assert!(!reuse, "disconnected client must not recycle keep-alive");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{method} {path} must cancel promptly on client disconnect, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                world.abort_reason().is_none(),
+                "{method} {path} disconnect must never abort the world: {:?}",
+                world.abort_reason()
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        held_sockets.lock().unwrap().clear();
+        sh0.join().unwrap();
+        sh1.join().unwrap();
     }
 }

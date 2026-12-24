@@ -184,12 +184,17 @@ pub(crate) struct ToolDecl {
 /// Which declared tool a tool request may call. `None` (on [`ToolPlan`]) is
 /// `tool_choice: "none"`: the tools are declared but not called, so no grammar
 /// is enforced and no prompt preamble is added.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolChoicePlan {
-    /// `auto` or `required`: exactly one of the declared tools.
+    /// `auto` or `required`: any of the declared tools.
     Any,
     /// A `{"type":"function","function":{"name":X}}` object: only that one.
     Only(usize),
+    /// A `{"type":"allowed_tools", ...}` filter: keeps the full declared tool
+    /// menu byte-identical in the rendered prompt (preserving KV prefix cache)
+    /// while constraining grammar / DSML sampling-mask invocation strictly to
+    /// these declared indices.
+    Allowed(Vec<usize>),
 }
 
 /// A parsed and validated chat `tools`/`tool_choice` request.
@@ -240,18 +245,25 @@ impl ToolPlan {
 
     /// The one function a named `tool_choice` selects.
     pub fn selected_name(&self) -> Option<&str> {
-        match self.choice {
+        match &self.choice {
             Some(ToolChoicePlan::Only(index)) => {
-                self.tools.get(index).map(|decl| decl.name.as_str())
+                self.tools.get(*index).map(|decl| decl.name.as_str())
             }
             _ => None,
         }
     }
 
+    /// Whether `tool_choice` is an explicit `allowed_tools` subset filter that
+    /// constrains callable tools at the grammar / sampling-mask layer while
+    /// preserving the full declared menu in the prompt.
+    pub fn enforces_allowed_subset(&self) -> bool {
+        matches!(self.choice, Some(ToolChoicePlan::Allowed(_)))
+    }
+
     fn rendered_tools<'a, T>(&self, dsml: bool, tools: &'a [T]) -> &'a [T] {
-        match (dsml, self.choice) {
+        match (dsml, &self.choice) {
             (true, Some(ToolChoicePlan::Only(i))) => {
-                tools.get(i).map_or(tools, std::slice::from_ref)
+                tools.get(*i).map_or(tools, std::slice::from_ref)
             }
             _ => tools,
         }
@@ -363,14 +375,15 @@ impl ToolPlan {
     /// The tools this request may actually call, in the order the grammar's
     /// alternatives use.
     pub fn callable(&self) -> impl Iterator<Item = &ToolDecl> {
-        let only = match self.choice {
-            Some(ToolChoicePlan::Only(index)) => Some(index),
-            _ => None,
-        };
+        let choice = self.choice.as_ref();
         self.tools
             .iter()
             .enumerate()
-            .filter(move |(index, _)| only.is_none_or(|only| only == *index))
+            .filter(move |(index, _)| match choice {
+                Some(ToolChoicePlan::Only(only)) => *only == *index,
+                Some(ToolChoicePlan::Allowed(allowed)) => allowed.contains(index),
+                _ => true,
+            })
             .map(|(_, decl)| decl)
     }
 }
@@ -620,51 +633,204 @@ fn parse_cached_tool_entry(
     })
 }
 
-/// The name a named `tool_choice` selects, or a refusal for any other object.
-fn parse_tool_choice_object(choice: &Value) -> Result<String, GrammarRefusal> {
-    let Some(object) = choice.as_object() else {
-        return Err(GrammarRefusal::invalid(
-            "tool_choice must be \"auto\", \"required\", \"none\" or {\"type\":\"function\",\
-             \"function\":{\"name\":...}}",
-        ));
+enum ParsedToolChoiceObject {
+    Only(String),
+    Allowed { required: bool, names: Vec<String> },
+}
+
+fn parse_allowed_tool_entry(index: usize, entry: &Value) -> Result<String, GrammarRefusal> {
+    let Some(object) = entry.as_object() else {
+        return Err(GrammarRefusal::invalid(format!(
+            "tool_choice allowed_tools.tools[{index}] must be an object"
+        )));
     };
     let mut kind: Option<&Value> = None;
     let mut function_val: Option<&Value> = None;
+    let mut flat_name: Option<&Value> = None;
     for (key, value) in object {
         match key.as_str() {
             "type" => kind = Some(value),
             "function" => function_val = Some(value),
+            "name" => flat_name = Some(value),
             other => {
                 return Err(GrammarRefusal::invalid(format!(
-                    "tool_choice has unknown key {other:?}"
+                    "tool_choice allowed_tools.tools[{index}] has unknown key {other:?}"
                 )));
             }
         }
     }
     if kind.and_then(Value::as_str) != Some("function") {
-        return Err(GrammarRefusal::invalid(
-            "tool_choice object must have type: \"function\"",
-        ));
+        return Err(GrammarRefusal::invalid(format!(
+            "tool_choice allowed_tools.tools[{index}] must have type: \"function\""
+        )));
     }
-    let Some(function) = function_val.and_then(Value::as_object) else {
-        return Err(GrammarRefusal::invalid(
-            "tool_choice requires a function object",
-        ));
-    };
-    let mut name_val: Option<&Value> = None;
-    for (key, value) in function {
-        if key.as_str() == "name" {
-            name_val = Some(value);
-        } else {
+    if function_val.is_some() && flat_name.is_some() {
+        return Err(GrammarRefusal::invalid(format!(
+            "tool_choice allowed_tools.tools[{index}] cannot specify both function and name"
+        )));
+    }
+    if let Some(function_val) = function_val {
+        let Some(function) = function_val.as_object() else {
+            return Err(GrammarRefusal::invalid(format!(
+                "tool_choice allowed_tools.tools[{index}].function must be an object"
+            )));
+        };
+        let mut name_val: Option<&Value> = None;
+        for (key, value) in function {
+            if key.as_str() == "name" {
+                name_val = Some(value);
+            } else {
+                return Err(GrammarRefusal::invalid(format!(
+                    "tool_choice allowed_tools.tools[{index}].function accepts only name"
+                )));
+            }
+        }
+        return name_val
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                GrammarRefusal::invalid(format!(
+                    "tool_choice allowed_tools.tools[{index}].function.name must be a non-empty \
+                     string"
+                ))
+            });
+    }
+    flat_name
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            GrammarRefusal::invalid(format!(
+                "tool_choice allowed_tools.tools[{index}] requires a non-empty function name"
+            ))
+        })
+}
+
+fn parse_allowed_tools_body(
+    mode_val: Option<&Value>,
+    tools_val: Option<&Value>,
+) -> Result<ParsedToolChoiceObject, GrammarRefusal> {
+    let required = match mode_val.and_then(Value::as_str) {
+        Some("auto") => false,
+        Some("required") => true,
+        _ => {
             return Err(GrammarRefusal::invalid(
-                "tool_choice.function accepts only name",
+                "tool_choice allowed_tools.mode must be \"auto\" or \"required\"",
             ));
         }
+    };
+    let Some(items) = tools_val.and_then(Value::as_array) else {
+        return Err(GrammarRefusal::invalid(
+            "tool_choice allowed_tools.tools must be an array",
+        ));
+    };
+    if items.is_empty() {
+        return Err(GrammarRefusal::invalid(
+            "tool_choice allowed_tools.tools must be a non-empty array",
+        ));
     }
-    name_val
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| GrammarRefusal::invalid("tool_choice.function.name must be a string"))
+    let mut names = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        names.push(parse_allowed_tool_entry(index, item)?);
+    }
+    Ok(ParsedToolChoiceObject::Allowed { required, names })
+}
+
+/// Parse an object `tool_choice`: either a named function object
+/// (`{"type":"function","function":{"name":...}}`) or a cache-preserving
+/// `allowed_tools` subset filter (OpenAI Chat Completions nested form or
+/// Responses flat form).
+fn parse_tool_choice_object(choice: &Value) -> Result<ParsedToolChoiceObject, GrammarRefusal> {
+    let Some(object) = choice.as_object() else {
+        return Err(GrammarRefusal::invalid(
+            "tool_choice must be \"auto\", \"required\", \"none\", {\"type\":\"function\",\
+             \"function\":{\"name\":...}} or {\"type\":\"allowed_tools\",...}",
+        ));
+    };
+    let kind = object.get("type").and_then(Value::as_str);
+    match kind {
+        Some("function") => {
+            let mut function_val: Option<&Value> = None;
+            for (key, value) in object {
+                match key.as_str() {
+                    "type" => {}
+                    "function" => function_val = Some(value),
+                    other => {
+                        return Err(GrammarRefusal::invalid(format!(
+                            "tool_choice has unknown key {other:?}"
+                        )));
+                    }
+                }
+            }
+            let Some(function) = function_val.and_then(Value::as_object) else {
+                return Err(GrammarRefusal::invalid(
+                    "tool_choice requires a function object",
+                ));
+            };
+            let mut name_val: Option<&Value> = None;
+            for (key, value) in function {
+                if key.as_str() == "name" {
+                    name_val = Some(value);
+                } else {
+                    return Err(GrammarRefusal::invalid(
+                        "tool_choice.function accepts only name",
+                    ));
+                }
+            }
+            name_val
+                .and_then(Value::as_str)
+                .map(|name| ParsedToolChoiceObject::Only(name.to_string()))
+                .ok_or_else(|| {
+                    GrammarRefusal::invalid("tool_choice.function.name must be a string")
+                })
+        }
+        Some("allowed_tools") => {
+            let mut nested: Option<&Value> = None;
+            let mut mode_val: Option<&Value> = None;
+            let mut tools_val: Option<&Value> = None;
+            for (key, value) in object {
+                match key.as_str() {
+                    "type" => {}
+                    "allowed_tools" => nested = Some(value),
+                    "mode" => mode_val = Some(value),
+                    "tools" => tools_val = Some(value),
+                    other => {
+                        return Err(GrammarRefusal::invalid(format!(
+                            "tool_choice has unknown key {other:?}"
+                        )));
+                    }
+                }
+            }
+            if let Some(nested_val) = nested {
+                if mode_val.is_some() || tools_val.is_some() {
+                    return Err(GrammarRefusal::invalid(
+                        "tool_choice cannot mix allowed_tools with top-level mode or tools",
+                    ));
+                }
+                let Some(inner) = nested_val.as_object() else {
+                    return Err(GrammarRefusal::invalid(
+                        "tool_choice.allowed_tools must be an object",
+                    ));
+                };
+                for (key, value) in inner {
+                    match key.as_str() {
+                        "mode" => mode_val = Some(value),
+                        "tools" => tools_val = Some(value),
+                        other => {
+                            return Err(GrammarRefusal::invalid(format!(
+                                "tool_choice.allowed_tools has unknown key {other:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+            parse_allowed_tools_body(mode_val, tools_val)
+        }
+        _ => Err(GrammarRefusal::invalid(
+            "tool_choice object must have type: \"function\" or \"allowed_tools\"",
+        )),
+    }
 }
 
 /// Whether a `stop` control would cut an enforced tool-call document.
@@ -686,7 +852,31 @@ pub(crate) fn non_empty_stop(req: &Value) -> bool {
 /// no stop string cutting the enforced JSON, no logprobs over a grammar lane,
 /// and one call only (`parallel_tool_calls: true`).
 pub(crate) fn tool_plan(req: &Value) -> Result<Option<ToolPlan>, GrammarRefusal> {
-    tool_plan_inner(req, true, true, true)
+    tool_plan_inner(req, true, true, true, false)
+}
+
+/// Compile and validate a JSON schema into a speculative [`GrammarRequest`],
+/// returning the same typed 400 [`GrammarRefusal`] as [`GrammarLane::new`] when
+/// the schema is invalid or unsatisfiable.
+pub(crate) fn compile_speculative_grammar(
+    engine: &GrammarEngine,
+    schema: Value,
+) -> Result<GrammarRequest, GrammarRefusal> {
+    let mut request = engine
+        .request(schema)
+        .map_err(|e| GrammarRefusal::invalid(format!("invalid JSON schema grammar: {e}")))?;
+    let mut mask = vec![0u32; request.pad_words()];
+    match request.write_mask_into(&mut mask) {
+        Ok(ember_core::grammar::GrammarMaskWrite::Tokens) if mask.iter().any(|&w| w != 0) => {
+            Ok(request)
+        }
+        Ok(_) => Err(GrammarRefusal::invalid(
+            "the grammar admits no token at admission; the request is unsatisfiable",
+        )),
+        Err(e) => Err(GrammarRefusal::invalid(format!(
+            "grammar mask computation failed: {e}"
+        ))),
+    }
 }
 
 /// Bounded LRU of validated native tool menus, storing only parameter schema
@@ -1220,7 +1410,16 @@ fn schema_charge(
 }
 
 impl NativeSchemaCache {
+    #[cfg(test)]
     pub(crate) fn plan(&self, req: &Value) -> Result<Option<ToolPlan>, GrammarRefusal> {
+        self.plan_for(req, false)
+    }
+
+    pub(crate) fn plan_for(
+        &self,
+        req: &Value,
+        allow_response_format: bool,
+    ) -> Result<Option<ToolPlan>, GrammarRefusal> {
         let Some(req_obj) = req.as_object() else {
             return Ok(None);
         };
@@ -1230,10 +1429,10 @@ impl NativeSchemaCache {
             .and_then(Value::as_array)
             .filter(|entries| !entries.is_empty() && entries.len() <= MAX_TOOLS)
         else {
-            return tool_plan_with_controls(&controls, true, true, true);
+            return tool_plan_with_controls(&controls, true, true, true, allow_response_format);
         };
         let Some(names_hash) = entries_names_hash(entries) else {
-            return tool_plan_with_controls(&controls, true, true, true);
+            return tool_plan_with_controls(&controls, true, true, true, allow_response_format);
         };
 
         // Snapshot matching candidate Arcs under a brief `try_lock` via the
@@ -1280,15 +1479,15 @@ impl NativeSchemaCache {
                         cache.promote_if_live(slot_idx, generation);
                     }
                 }
-                return tool_plan_from_cached_hit(&controls, entries, &menu);
+                return tool_plan_from_cached_hit(&controls, entries, &menu, allow_response_format);
             }
         }
 
         if !locked {
-            return tool_plan_with_controls(&controls, true, true, true);
+            return tool_plan_with_controls(&controls, true, true, true, allow_response_format);
         }
 
-        let mut plan = tool_plan_with_controls(&controls, true, true, true)?;
+        let mut plan = tool_plan_with_controls(&controls, true, true, true, allow_response_format)?;
         if let Some(plan) = plan.as_mut().filter(|plan| plan.constraining()) {
             let schemas = plan.take_parser_schemas();
             let descriptions: Box<[Option<Arc<str>>]> = plan
@@ -1368,6 +1567,7 @@ fn finish_tool_plan_controls(
     controls: &RequestToolControls<'_>,
     declared: Vec<ToolDecl>,
     shared_schemas: Option<Arc<serde_json::Map<String, Value>>>,
+    allow_response_format: bool,
 ) -> Result<Option<ToolPlan>, GrammarRefusal> {
     let mut required = false;
     let selected = match controls.choice {
@@ -1386,18 +1586,41 @@ fn finish_tool_plan_controls(
                 )))
             }
         },
-        Some(object @ Value::Object(_)) => {
-            let name = parse_tool_choice_object(object)?;
-            let index = declared
-                .iter()
-                .position(|decl| decl.name == name)
-                .ok_or_else(|| {
-                    GrammarRefusal::invalid(format!(
-                        "tool_choice names {name:?}, which is not a declared function"
-                    ))
-                })?;
-            Some(ToolChoicePlan::Only(index))
-        }
+        Some(object @ Value::Object(_)) => match parse_tool_choice_object(object)? {
+            ParsedToolChoiceObject::Only(name) => {
+                let index = declared
+                    .iter()
+                    .position(|decl| decl.name == name)
+                    .ok_or_else(|| {
+                        GrammarRefusal::invalid(format!(
+                            "tool_choice names {name:?}, which is not a declared function"
+                        ))
+                    })?;
+                Some(ToolChoicePlan::Only(index))
+            }
+            ParsedToolChoiceObject::Allowed {
+                required: allowed_required,
+                names,
+            } => {
+                required = allowed_required;
+                let mut indices = Vec::with_capacity(names.len());
+                for name in names {
+                    let index = declared
+                        .iter()
+                        .position(|decl| decl.name == name)
+                        .ok_or_else(|| {
+                            GrammarRefusal::invalid(format!(
+                                "tool_choice names {name:?}, which is not a declared function"
+                            ))
+                        })?;
+                    if !indices.contains(&index) {
+                        indices.push(index);
+                    }
+                }
+                indices.sort_unstable();
+                Some(ToolChoicePlan::Allowed(indices))
+            }
+        },
         Some(_) => {
             return Err(GrammarRefusal::invalid(
                 "tool_choice must be a string or a function object",
@@ -1413,7 +1636,7 @@ fn finish_tool_plan_controls(
             ))
         }
     };
-    if controls.response_format.is_some() {
+    if controls.response_format.is_some() && !allow_response_format {
         return Err(GrammarRefusal::invalid(
             "response_format and tools cannot be combined: a request has one output grammar",
         ));
@@ -1619,9 +1842,18 @@ impl CachedToolsSpec {
             .as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn plan_from_controls(
         &self,
         req: &Value,
+    ) -> Result<Option<ToolPlan>, GrammarRefusal> {
+        self.plan_from_controls_for(req, false)
+    }
+
+    pub(crate) fn plan_from_controls_for(
+        &self,
+        req: &Value,
+        allow_response_format: bool,
     ) -> Result<Option<ToolPlan>, GrammarRefusal> {
         let Some(req_obj) = req.as_object() else {
             return Ok(None);
@@ -1638,6 +1870,7 @@ impl CachedToolsSpec {
             &controls,
             self.declared.as_ref().to_vec(),
             Some(Arc::clone(&self.schemas)),
+            allow_response_format,
         )
     }
 }
@@ -1646,6 +1879,7 @@ fn tool_plan_from_cached_hit(
     controls: &RequestToolControls<'_>,
     entries: &[Value],
     menu: &CachedNativeMenu,
+    allow_response_format: bool,
 ) -> Result<Option<ToolPlan>, GrammarRefusal> {
     if let Some(value) = controls.parallel_tool_calls {
         if !value.is_boolean() {
@@ -1664,7 +1898,12 @@ fn tool_plan_from_cached_hit(
         let decl = parse_cached_tool_entry(index, entry, cached_name, cached_desc.as_ref())?;
         declared.push(decl);
     }
-    finish_tool_plan_controls(controls, declared, Some(Arc::clone(&menu.schemas)))
+    finish_tool_plan_controls(
+        controls,
+        declared,
+        Some(Arc::clone(&menu.schemas)),
+        allow_response_format,
+    )
 }
 
 /// Post-admission variant of [`tool_plan`] for reply construction: `chat_input`
@@ -1676,7 +1915,7 @@ pub(crate) fn tool_plan_admitted(
     req: &Value,
     include_parameters: bool,
 ) -> Result<Option<ToolPlan>, GrammarRefusal> {
-    tool_plan_inner(req, false, false, include_parameters)
+    tool_plan_inner(req, false, false, include_parameters, true)
 }
 
 fn tool_plan_inner(
@@ -1684,6 +1923,7 @@ fn tool_plan_inner(
     validate_schema: bool,
     include_description: bool,
     include_parameters: bool,
+    allow_response_format: bool,
 ) -> Result<Option<ToolPlan>, GrammarRefusal> {
     let Some(req_obj) = req.as_object() else {
         return Ok(None);
@@ -1694,6 +1934,7 @@ fn tool_plan_inner(
         validate_schema,
         include_description,
         include_parameters,
+        allow_response_format,
     )
 }
 
@@ -1702,6 +1943,7 @@ fn tool_plan_with_controls(
     validate_schema: bool,
     include_description: bool,
     include_parameters: bool,
+    allow_response_format: bool,
 ) -> Result<Option<ToolPlan>, GrammarRefusal> {
     if controls.tools.is_none() && controls.choice.is_none() {
         return Ok(None);
@@ -1816,7 +2058,7 @@ fn tool_plan_with_controls(
         }
         declared.push(decl);
     }
-    finish_tool_plan_controls(controls, declared, None)
+    finish_tool_plan_controls(controls, declared, None, allow_response_format)
 }
 
 /// Validate the assistant/tool history that a tool request carries.
@@ -2747,7 +2989,7 @@ fn is_sampling_graph(
         }
     } else if ember_core::is_served_graph_name(&graph.name) {
         match graph.kind {
-            4 | 14 => crate::contract_stage::is_ladder_prefill(graphs, graph),
+            4 | 14 => crate::contract_stage::is_sampling_prefill(graphs, graph),
             5 | 8 | 12 => true,
             _ => false,
         }
@@ -2772,7 +3014,7 @@ pub(crate) fn detect(
     session: &mut Session,
     contracts: &PackageContracts,
     namespace: &str,
-    mut prebuilt_engine: Option<crate::serve::boot_overlap::PrebuiltGrammarEngine>,
+    prebuilt_engine: &mut Option<crate::serve::boot_overlap::PrebuiltGrammarEngine>,
 ) -> Result<Option<GrammarBoot>> {
     let meta = session.pkg.metadata_of(&session.man_raw)?;
     let facts = meta.facts()?;
@@ -2783,7 +3025,7 @@ pub(crate) fn detect(
 
     // A terminal export's encoder-only prefill samples nothing: it only runs
     // before a terminal chunk, so it is not a sampling graph and is not
-    // required to bind the grammar mask (`is_ladder_prefill`).
+    // required to bind the grammar mask. A CP4 terminal does sample.
     let samples = |graph: &&ember_core::GraphContract| {
         is_sampling_graph(&contracts.model.graphs, graph, dual_mode)
     };

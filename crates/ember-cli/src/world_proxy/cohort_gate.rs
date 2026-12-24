@@ -77,7 +77,7 @@ impl CohortGate {
             if hangups.is_empty() {
                 break;
             }
-            let ClientStream::Tcp(socket, _) = &lane.stream else {
+            let ClientStream::Tcp(socket, ..) = &lane.stream else {
                 continue;
             };
             let Ok(address) = socket.peer_addr() else {

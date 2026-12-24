@@ -287,7 +287,12 @@ impl Serving {
                 fingerprint,
                 ..
             } => {
-                self.wave_resident.invalidate();
+                // `run_narrow_decode_step` uploads through `enqueue_prefill_writes`,
+                // which invalidates the exact copied row/page-table/mask spans
+                // (`wave_resident.invalidate_spans`) after every batch.  Do not
+                // blanket-invalidate here: that wiped `AdmissionResident` (533 KiB),
+                // every idle slot's `sampling_grammar_mask[slot]`/page table, and
+                // forced full H2D re-uploads on the next prefill/local-state turn.
                 self.run_narrow_decode_step(
                     epoch,
                     lives,

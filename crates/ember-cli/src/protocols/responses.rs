@@ -54,6 +54,7 @@ pub enum ResponsesToolChoice {
     Required,
     Function(String),
     Custom(String),
+    AllowedTools { required: bool, tools: Vec<String> },
 }
 
 /// Parsed/validated state of one stateless Responses request.
@@ -454,9 +455,12 @@ fn parse_responses_tool_choice(
     };
     let kind = value.as_str().or_else(|| value.get("type")?.as_str());
     // Refuse unsupported kinds by name, not by an incidental member (e.g.
-    // `name` on a custom tool, or `tools` on an allowed-tools filter).
+    // `name` on a custom tool).
     if let Some(kind) = kind {
-        if !matches!(kind, "auto" | "none" | "required" | "function" | "custom") {
+        if !matches!(
+            kind,
+            "auto" | "none" | "required" | "function" | "custom" | "allowed_tools"
+        ) {
             return Err(ProtocolError::bad_request(format!(
                 "unsupported tool_choice type {kind:?}; only function tools are served"
             )));
@@ -467,6 +471,8 @@ fn parse_responses_tool_choice(
             key.as_str() != "type"
                 && key.as_str() != "disable_parallel_tool_use"
                 && !(matches!(kind, Some("function" | "custom")) && key.as_str() == "name")
+                && !(matches!(kind, Some("allowed_tools"))
+                    && matches!(key.as_str(), "mode" | "tools"))
         }) {
             return Err(ProtocolError::bad_request(format!(
                 "unsupported tool_choice field {key:?}"
@@ -483,10 +489,59 @@ fn parse_responses_tool_choice(
         Some("custom") if value.is_object() => Ok(ResponsesToolChoice::Custom(
             nonempty_item_string(value, "name")?,
         )),
+        Some("allowed_tools") if value.is_object() => parse_responses_allowed_tools(value),
         _ => Err(ProtocolError::bad_request(
-            "tool_choice supports auto, none, required, or a named function",
+            "tool_choice supports auto, none, required, allowed_tools, or a named function",
         )),
     }
+}
+
+fn parse_responses_allowed_tools(value: &Value) -> Result<ResponsesToolChoice, ProtocolError> {
+    let required = match value.get("mode").and_then(Value::as_str) {
+        Some("auto") => false,
+        Some("required") => true,
+        _ => {
+            return Err(ProtocolError::bad_request(
+                "tool_choice allowed_tools.mode must be \"auto\" or \"required\"",
+            ));
+        }
+    };
+    let Some(items) = value.get("tools").and_then(Value::as_array) else {
+        return Err(ProtocolError::bad_request(
+            "tool_choice allowed_tools.tools must be a non-empty array",
+        ));
+    };
+    if items.is_empty() {
+        return Err(ProtocolError::bad_request(
+            "tool_choice allowed_tools.tools must be a non-empty array",
+        ));
+    }
+    let mut tools = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(ProtocolError::bad_request(
+                "tool_choice allowed_tools.tools entries must be objects",
+            ));
+        };
+        if let Some(key) = obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "type" | "name"))
+        {
+            return Err(ProtocolError::bad_request(format!(
+                "unsupported tool_choice allowed_tools entry field {key:?}"
+            )));
+        }
+        if obj.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(ProtocolError::bad_request(
+                "only function tools are supported in tool_choice allowed_tools",
+            ));
+        }
+        let name = nonempty_item_string(item, "name")?;
+        if !tools.contains(&name) {
+            tools.push(name);
+        }
+    }
+    Ok(ResponsesToolChoice::AllowedTools { required, tools })
 }
 
 /// The reference folds `tool_choice.disable_parallel_tool_use` into
@@ -651,26 +706,40 @@ fn validate_responses_tool_choice(
             "required tool choice needs at least one tool",
         ));
     }
-    let name = match choice {
+    match choice {
         ResponsesToolChoice::Function(name) | ResponsesToolChoice::Custom(name) => {
-            Some(name.as_str())
+            let selected = declared
+                .iter()
+                .find(|tool| tool.name == name.as_str())
+                .ok_or_else(|| {
+                    ProtocolError::bad_request(format!(
+                        "selected tool {name:?} is not declared in tools"
+                    ))
+                })?;
+            if selected.custom != matches!(choice, ResponsesToolChoice::Custom(_)) {
+                return Err(ProtocolError::bad_request(
+                    "tool_choice type must match the selected tool definition",
+                ));
+            }
         }
-        _ => None,
-    };
-    if let Some(name) = name {
-        let selected = declared
-            .iter()
-            .find(|tool| tool.name == name)
-            .ok_or_else(|| {
-                ProtocolError::bad_request(format!(
-                    "selected tool {name:?} is not declared in tools"
-                ))
-            })?;
-        if selected.custom != matches!(choice, ResponsesToolChoice::Custom(_)) {
-            return Err(ProtocolError::bad_request(
-                "tool_choice type must match the selected tool definition",
-            ));
+        ResponsesToolChoice::AllowedTools { tools, .. } => {
+            for name in tools {
+                let selected = declared
+                    .iter()
+                    .find(|tool| tool.name == name.as_str())
+                    .ok_or_else(|| {
+                        ProtocolError::bad_request(format!(
+                            "selected tool {name:?} is not declared in tools"
+                        ))
+                    })?;
+                if selected.custom {
+                    return Err(ProtocolError::bad_request(
+                        "only function tools are supported in tool_choice allowed_tools",
+                    ));
+                }
+            }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -1153,26 +1222,40 @@ pub(crate) fn validate_cached_tool_choice(
             "required tool choice needs at least one tool",
         ));
     }
-    let name = match choice {
+    match choice {
         ResponsesToolChoice::Function(name) | ResponsesToolChoice::Custom(name) => {
-            Some(name.as_str())
+            let (_, is_custom) = declared
+                .iter()
+                .find(|(declared_name, _)| declared_name.as_ref() == name.as_str())
+                .ok_or_else(|| {
+                    ProtocolError::bad_request(format!(
+                        "selected tool {name:?} is not declared in tools"
+                    ))
+                })?;
+            if *is_custom != matches!(choice, ResponsesToolChoice::Custom(_)) {
+                return Err(ProtocolError::bad_request(
+                    "tool_choice type must match the selected tool definition",
+                ));
+            }
         }
-        _ => None,
-    };
-    if let Some(name) = name {
-        let (_, is_custom) = declared
-            .iter()
-            .find(|(declared_name, _)| declared_name.as_ref() == name)
-            .ok_or_else(|| {
-                ProtocolError::bad_request(format!(
-                    "selected tool {name:?} is not declared in tools"
-                ))
-            })?;
-        if *is_custom != matches!(choice, ResponsesToolChoice::Custom(_)) {
-            return Err(ProtocolError::bad_request(
-                "tool_choice type must match the selected tool definition",
-            ));
+        ResponsesToolChoice::AllowedTools { tools, .. } => {
+            for name in tools {
+                let (_, is_custom) = declared
+                    .iter()
+                    .find(|(declared_name, _)| declared_name.as_ref() == name.as_str())
+                    .ok_or_else(|| {
+                        ProtocolError::bad_request(format!(
+                            "selected tool {name:?} is not declared in tools"
+                        ))
+                    })?;
+                if *is_custom {
+                    return Err(ProtocolError::bad_request(
+                        "only function tools are supported in tool_choice allowed_tools",
+                    ));
+                }
+            }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -1606,6 +1689,20 @@ fn write_response_tail_before_tools_into(
             super::write_json_str(out, name);
             out.push(b'}');
         }
+        ResponsesToolChoice::AllowedTools { required, tools } => {
+            out.extend_from_slice(b"{\"type\":\"allowed_tools\",\"mode\":\"");
+            out.extend_from_slice(if *required { b"required" } else { b"auto" });
+            out.extend_from_slice(b"\",\"tools\":[");
+            for (idx, name) in tools.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(b"{\"type\":\"function\",\"name\":");
+                super::write_json_str(out, name);
+                out.push(b'}');
+            }
+            out.extend_from_slice(b"]}");
+        }
     }
     out.extend_from_slice(b",\"tools\":");
 }
@@ -1703,6 +1800,14 @@ pub fn responses_response(
             json!({"type": "function", "name": name})
         }
         ResponsesToolChoice::Custom(name) => json!({"type": "custom", "name": name}),
+        ResponsesToolChoice::AllowedTools { required, tools } => json!({
+            "type": "allowed_tools",
+            "mode": if *required { "required" } else { "auto" },
+            "tools": tools
+                .iter()
+                .map(|name| json!({"type": "function", "name": name}))
+                .collect::<Vec<_>>(),
+        }),
     };
     json!({
         "id": id,

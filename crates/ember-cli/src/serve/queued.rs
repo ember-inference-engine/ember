@@ -664,6 +664,8 @@ impl Serving {
                         && inflight.plan.named.device_prefix
                         && self.mtp_confidence,
                     survival: want_feedback && inflight.plan.named.graph.width > 1,
+                    confidence_rows: 1,
+                    survival_rows: crate::session::feedback_row_bound_for_slot(lane.slot),
                 };
                 let _ = self
                     .wave_ahead
@@ -854,6 +856,8 @@ impl Serving {
                             && inflight.plan.named.device_prefix
                             && self.mtp_confidence,
                         survival: want_feedback && inflight.plan.named.graph.width > 1,
+                        confidence_rows: 1,
+                        survival_rows: crate::session::feedback_row_bound_for_slot(slot),
                     };
                     let _ = self.wave_ahead.enqueue(&self.s, self.stream, reads);
                 }
@@ -967,11 +971,12 @@ impl Serving {
         {
             self.spec_boundary_waits.readbacks =
                 self.spec_boundary_waits.readbacks.saturating_add(1);
-            match self.wave_ahead.read_confidence_on_into_buf(
+            match self.wave_ahead.read_confidence_on_into_buf_rows(
                 &self.s,
                 side,
                 inflight.frame,
                 inflight.plan.named.graph.drafts,
+                1,
             ) {
                 Ok(true) => Some(self.wave_ahead.take_confidence_matrix()),
                 Ok(false) | Err(_) => None,
@@ -982,10 +987,12 @@ impl Serving {
         read.survival = if want_feedback && inflight.plan.named.graph.width > 1 {
             self.spec_boundary_waits.readbacks =
                 self.spec_boundary_waits.readbacks.saturating_add(1);
-            match self
-                .wave_ahead
-                .read_survival_on_into_buf(&self.s, side, inflight.frame)
-            {
+            match self.wave_ahead.read_survival_on_into_buf_rows(
+                &self.s,
+                side,
+                inflight.frame,
+                crate::session::feedback_row_bound_for_slot(slot),
+            ) {
                 Ok(true) => Some(self.wave_ahead.take_survival_matrix()),
                 Ok(false) | Err(_) => None,
             }

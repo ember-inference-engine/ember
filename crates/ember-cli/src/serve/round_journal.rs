@@ -52,6 +52,9 @@ use crate::serve::journal::{Journal, JournalWriter, Row, SCHEMA};
 
 /// Buffered lane-round rows before a batch is moved to the writer thread.
 const FLUSH_ROWS: usize = 1024;
+/// Upper bound on recycled batch vector capacities so a single large flush
+/// never pins oversized scratch allocations indefinitely.
+const MAX_RECYCLED_BATCH_CAP: usize = FLUSH_ROWS * 4;
 /// Longest a closed round's rows wait for company before a batch is submitted.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum physical slot index cached in the direct per-batch intern hint table
@@ -336,14 +339,20 @@ impl Row for RoundBatchRow {
         requests.clear();
         launches.clear();
         rows.clear();
-        if let Ok(mut slot) = self.recycle.try_lock() {
-            if slot.is_none() {
-                *slot = Some(RoundBatchBuffers {
-                    rounds,
-                    requests,
-                    launches,
-                    rows,
-                });
+        if rounds.capacity() <= MAX_RECYCLED_BATCH_CAP
+            && requests.capacity() <= MAX_RECYCLED_BATCH_CAP
+            && launches.capacity() <= MAX_RECYCLED_BATCH_CAP
+            && rows.capacity() <= MAX_RECYCLED_BATCH_CAP
+        {
+            if let Ok(mut slot) = self.recycle.try_lock() {
+                if slot.is_none() {
+                    *slot = Some(RoundBatchBuffers {
+                        rounds,
+                        requests,
+                        launches,
+                        rows,
+                    });
+                }
             }
         }
         res
@@ -709,7 +718,11 @@ impl RoundJournal {
     }
 
     fn maybe_flush(&mut self, now: Instant) {
-        if self.rows.len() >= FLUSH_ROWS || now.duration_since(self.last_flush) >= FLUSH_INTERVAL {
+        if self.rows.len() >= FLUSH_ROWS
+            || self.launches.len() >= FLUSH_ROWS
+            || self.rounds.len() >= FLUSH_ROWS
+            || now.saturating_duration_since(self.last_flush) >= FLUSH_INTERVAL
+        {
             self.flush_at(now);
         }
     }
@@ -1462,5 +1475,146 @@ mod tests {
         );
         assert_eq!(ROUNDS as usize * LANES, 16_384);
         assert!(bytes > 0);
+    }
+
+    #[test]
+    fn dp_ep_decode_rounds_open_seal_and_flush_boundedly() {
+        let temp = Temp::new();
+        let journal = Arc::new(Journal::open_in(&temp.0).unwrap());
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.round_journal = RoundJournal::new(Some(Arc::clone(&journal)), 0);
+
+        // 40 rounds × 32 lanes = 1,280 rows (> FLUSH_ROWS = 1,024): must flush
+        // automatically mid-epoch without ever calling `flush_round_journal()`.
+        for r in 0..40usize {
+            serving.begin_dp_ep_decode_round(32, true);
+            serving.round_journal.note_launch(RoundArm::Spec);
+            for lane in 0..32usize {
+                let id = format!("chatcmpl-dp-ep-{lane}");
+                serving.round_journal.note_row(
+                    RoundArm::Spec,
+                    &id,
+                    (r as i64) + 1,
+                    lane as i64,
+                    32,
+                    32,
+                    4,
+                    2,
+                    3,
+                );
+            }
+            serving
+                .round_journal
+                .note_perf(Shape::spec(32, 4, 128), 32, 100, 10, 150);
+            serving.finish_dp_ep_decode_round(true);
+            assert!(
+                serving.round_journal.rows.len() < FLUSH_ROWS,
+                "round {r}: buffered rows must stay strictly below FLUSH_ROWS ({FLUSH_ROWS}), got {}",
+                serving.round_journal.rows.len()
+            );
+        }
+        // Only the post-flush remainder (40 - 32 = 8 rounds × 32 = 256 rows)
+        // remains buffered in RAM before final flush.
+        assert_eq!(serving.round_journal.rows.len(), 8 * 32);
+        assert_eq!(serving.round_journal.rounds.len(), 8);
+        assert_eq!(serving.round_journal.launches.len(), 8);
+        assert!(serving.round_journal.open_round.is_none());
+
+        serving.flush_round_journal();
+        drop(serving);
+        drop(journal);
+
+        let events = temp.records();
+        assert_eq!(
+            events.len(),
+            2,
+            "expected 1 automatic mid-epoch flush + 1 final flush"
+        );
+        let first_rows = events[0]["data"]["rows"].as_array().unwrap().len();
+        let second_rows = events[1]["data"]["rows"].as_array().unwrap().len();
+        assert_eq!(first_rows, 32 * 32);
+        assert_eq!(second_rows, 8 * 32);
+        let mut steps = Vec::new();
+        for ev in &events {
+            for round in ev["data"]["rounds"].as_array().unwrap() {
+                steps.push(round["step"].as_i64().unwrap());
+            }
+        }
+        assert_eq!(steps.len(), 40);
+        for pair in steps.windows(2) {
+            assert!(pair[1] > pair[0], "round steps must strictly advance");
+        }
+    }
+
+    #[test]
+    fn zero_live_dp_ep_round_skips_empty_meta_but_flushes_overdue_batch() {
+        let temp = Temp::new();
+        let journal = Arc::new(Journal::open_in(&temp.0).unwrap());
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.round_journal = RoundJournal::new(Some(Arc::clone(&journal)), 0);
+
+        // Idle barrier round on an empty journal appends zero metadata.
+        serving.begin_dp_ep_decode_round(0, true);
+        serving.finish_dp_ep_decode_round(true);
+        assert!(serving.round_journal.rounds.is_empty());
+        assert!(serving.round_journal.rows.is_empty());
+
+        // One active round followed by an overdue zero-live barrier round must
+        // flush the active round without inventing an extra zero-lane RoundMeta.
+        serving.begin_dp_ep_decode_round(2, false);
+        serving.round_journal.note_launch(RoundArm::Dense);
+        serving.round_journal.note_perf(Shape::Dense, 2, 50, 5, 70);
+        row(
+            &mut serving.round_journal,
+            RoundArm::Dense,
+            "req-1",
+            1,
+            0,
+            0,
+            0,
+            1,
+        );
+        serving.finish_dp_ep_decode_round(true);
+        assert_eq!(serving.round_journal.rounds.len(), 1);
+
+        serving.round_journal.last_flush =
+            Instant::now() - FLUSH_INTERVAL - Duration::from_millis(10);
+        serving.begin_dp_ep_decode_round(0, false);
+        serving.finish_dp_ep_decode_round(true);
+        assert!(serving.round_journal.rounds.is_empty());
+        assert!(serving.round_journal.rows.is_empty());
+
+        drop(serving);
+        drop(journal);
+
+        let events = temp.records();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["data"]["rounds"].as_array().unwrap().len(), 1);
+        assert_eq!(events[0]["data"]["rows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn perf_only_rounds_flush_at_launch_ceiling() {
+        let temp = Temp::new();
+        let journal = Arc::new(Journal::open_in(&temp.0).unwrap());
+        let mut acc = RoundJournal::new(Some(Arc::clone(&journal)), 0);
+        let now = Instant::now();
+        for _ in 0..(FLUSH_ROWS + 5) {
+            acc.note_perf(Shape::spec(4, 8, 32), 4, 80, 5, 110);
+            acc.end_round(now);
+        }
+        assert_eq!(acc.launches.len(), 5);
+        assert_eq!(acc.rounds.len(), 5);
+        acc.flush();
+        drop(acc);
+        drop(journal);
+
+        let events = temp.records();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0]["data"]["launches"].as_array().unwrap().len(),
+            FLUSH_ROWS
+        );
+        assert_eq!(events[1]["data"]["launches"].as_array().unwrap().len(), 5);
     }
 }

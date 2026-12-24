@@ -3204,3 +3204,35 @@ fn bench_direct_prefill_table_skip_ab() {
         }
     }
 }
+
+#[test]
+fn narrow_decode_span_invalidation_only_drops_copied_spans() {
+    // NarrowDecode no longer calls `WaveResident::invalidate()`; it relies on
+    // `enqueue_prefill_writes` invalidating only the exact VA spans it copied.
+    // Pin that boundary here: an idle slot's resident span must survive a
+    // disjoint decode-round copy while the copied span is evicted and the
+    // invalidation epoch advances.
+    let mut resident = WaveResident::new(true);
+    resident
+        .committed
+        .insert(0x1000, ResidentValue::Bytes(vec![0x11; 32]));
+    resident
+        .committed
+        .insert(0x2000, ResidentValue::Bytes(vec![0x22; 32]));
+    let before = resident.epoch();
+
+    resident.invalidate_spans(&[(0x2000, 0, 32)]);
+
+    assert!(
+        resident.committed.contains_key(&0x1000),
+        "untouched idle-slot resident span must remain cached across decode"
+    );
+    assert!(
+        !resident.committed.contains_key(&0x2000),
+        "copied decode-round span must be invalidated before the next diff"
+    );
+    assert!(
+        resident.epoch() > before,
+        "span invalidation must bump epoch"
+    );
+}

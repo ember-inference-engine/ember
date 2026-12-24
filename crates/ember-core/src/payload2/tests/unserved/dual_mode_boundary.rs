@@ -258,7 +258,10 @@ fn buffer_msg(
 fn build_dual_mode_signed_payload2(
     narrow_lanes: Option<u64>,
     inject_unknown_serving_contract_field: Option<(u32, &[u8])>,
+    extra_graphs: &[GraphSpec],
+    cp_group_and_max_tokens: Option<(u64, u64)>,
 ) -> Vec<u8> {
+    let graphs = || PR25_SUBSET_GRAPHS.iter().chain(extra_graphs);
     const WORLD: usize = 4;
     let weights = vec![0xAAu8; 64];
     let weights_id = sha256(&weights);
@@ -398,7 +401,7 @@ fn build_dual_mode_signed_payload2(
                 None,
             ),
         );
-        for spec in PR25_SUBSET_GRAPHS {
+        for spec in graphs() {
             let mut row = Vec::new();
             put_str(&mut row, 1, spec.name);
             put_str(&mut row, 2, spec.kind);
@@ -443,7 +446,7 @@ fn build_dual_mode_signed_payload2(
         put_msg(&mut rank, 8, &graph_res);
         put_msg(&mut rank, 9, &module);
         put_msg(&mut rank, 10, &function);
-        for spec in PR25_SUBSET_GRAPHS {
+        for spec in graphs() {
             let mut g = Vec::new();
             put_str(&mut g, 1, spec.name);
             put_u64(&mut g, 2, 1);
@@ -463,15 +466,17 @@ fn build_dual_mode_signed_payload2(
     let mut cache = Vec::new();
     put_u64(&mut cache, 1, 128);
     put_msg(&mut model_contract, 5, &cache);
-    for spec in PR25_SUBSET_GRAPHS {
+    for spec in graphs() {
         let mut cg = Vec::new();
         put_str(&mut cg, 1, spec.name);
         let mut inp = Vec::new();
         put_str(&mut inp, 1, "frame_index");
+        put_u64(&mut inp, 2, 2);
         put_msg(&mut cg, 2, &inp);
         if spec.device_prefix {
             let mut pl = Vec::new();
             put_str(&mut pl, 1, crate::contract::SPECULATIVE_PREFIX_LIMIT_BUFFER);
+            put_u64(&mut pl, 2, crate::contract::SPECULATIVE_PREFIX_LIMIT);
             put_msg(&mut cg, 2, &pl);
         }
         if spec.op == 8 {
@@ -526,6 +531,26 @@ fn build_dual_mode_signed_payload2(
             prep_param_u64("ep_ping_pong", 1, 1),
             prep_param_u64("ep_hetero_recv_tokens", 3, 128),
             prep_param_u64("dp_ep_narrow_lanes", 3, lanes),
+        ] {
+            put_msg(&mut preparation, 8, &param);
+        }
+    }
+
+    if let Some((group, max_tokens)) = cp_group_and_max_tokens {
+        let mut elem = Vec::new();
+        put_u64(&mut elem, 3, group);
+        let mut list = Vec::new();
+        put_msg(&mut list, 1, &elem);
+        let mut value = Vec::new();
+        put_msg(&mut value, 6, &list);
+        let mut groups = Vec::new();
+        put_str(&mut groups, 1, "dp_ep_cp_group_sizes");
+        put_u64(&mut groups, 2, 1);
+        put_msg(&mut groups, 3, &value);
+        for param in [
+            prep_param_u64("dp_ep_cp_prefill", 1, 1),
+            prep_param_u64("ep_cp_prefill_max_tokens", 3, max_tokens),
+            groups,
         ] {
             put_msg(&mut preparation, 8, &param);
         }
@@ -633,7 +658,7 @@ fn build_dual_mode_signed_payload2(
 
 #[test]
 fn dual_mode_signed_payload2_round_trips_preparation_manifest_without_server_config_parallelism() {
-    let bytes = build_dual_mode_signed_payload2(Some(24), None);
+    let bytes = build_dual_mode_signed_payload2(Some(24), None, &[], None);
     let (dir, path) = write(&bytes);
     let mut file = File::open(&path).unwrap();
     let layout = container::read_header(&mut file).unwrap();
@@ -686,6 +711,49 @@ fn dual_mode_signed_payload2_round_trips_preparation_manifest_without_server_con
 }
 
 #[test]
+fn signed_cp4_terminal_prefill_requires_four_ranks_and_global_capacity() {
+    let terminal = [GraphSpec {
+        name: "cp4_terminal_prefill4096",
+        kind: "terminal_prefill",
+        op: crate::contract::TERMINAL_PREFILL,
+        batch: 1,
+        tokens: 4096,
+        packed: 0,
+        drafts: None,
+        confidence: 0,
+        device_prefix: false,
+    }];
+    for cp in [None, Some((2, 4096)), Some((4, 2048)), Some((4, 4096))] {
+        let bytes = build_dual_mode_signed_payload2(Some(24), None, &terminal, cp);
+        let (dir, path) = write(&bytes);
+        let mut file = File::open(&path).unwrap();
+        let layout = container::read_header(&mut file).unwrap();
+        let p2 = Payload2::open(&path, &layout, &mut file).unwrap();
+        let result = p2.authenticate(&builder_publisher_key());
+        if cp == Some((4, 4096)) {
+            result.unwrap();
+            for rank in 0..4 {
+                p2.preflight_for_rank(rank).unwrap();
+            }
+            let model = p2.model_contract().unwrap();
+            let graph = model
+                .graphs
+                .iter()
+                .find(|g| g.name == terminal[0].name)
+                .unwrap();
+            assert_eq!(graph.kind, crate::contract::TERMINAL_PREFILL);
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("requires signed CP4"),
+                "{cp:?}: {err}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn serving_contract_has_no_parallelism_field_and_preparation_manifest_is_sole_wire_authority() {
     assert!(
         !schema::S_SERVING_CONTRACT
@@ -703,6 +771,8 @@ fn serving_contract_has_no_parallelism_field_and_preparation_manifest_is_sole_wi
     let bytes = build_dual_mode_signed_payload2(
         None,
         Some((99, br#"{"dp_ep":true,"dp_ep_narrow_lanes":24}"#)),
+        &[],
+        None,
     );
     let (dir, path) = write(&bytes);
     let mut file = File::open(&path).unwrap();

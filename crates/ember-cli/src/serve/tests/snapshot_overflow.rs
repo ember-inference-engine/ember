@@ -1373,3 +1373,198 @@ fn a_deferred_pin_is_refused_when_the_warm_left_no_room() {
     .is_err());
     assert!(host_pin_room(GIB, host(None, CgroupHeadroom::Unlimited)).is_err());
 }
+
+/// On host-backed boots where `device_rows` shrinks to `2` beside pinned
+/// boot-seed host rows, hot-ring demotion pressure (both the unsynced full-scan
+/// path and the synced fast path) must measure against total live overflow
+/// capacity (`device_rows + boot_seed_host_rows`), not `device_rows` alone.
+#[test]
+fn boot_seed_demotion_pressure_tracks_live_overflow_capacity_across_both_paths() {
+    use crate::serve::snapshot_overflow::record_host_pin_pressures;
+
+    let _lock = pending_pin_lock();
+    let mut serving = reply_continue_serving();
+    serving.slot_lo = 1;
+    serving.slot_hi = 16 + TRANSFER_ROWS;
+    serving.next_slot = 1;
+    serving.reserved_snapshots.clear();
+    let base = install_overflow(&mut serving, 2, 18);
+    let deferred = DeferredHostRows::register(serving.overflow.as_ref().expect("the tier"), 4)
+        .expect("rows in range");
+    // SAFETY: CPU replay has no CUDA context; `guard` drops before `serving`.
+    let (guard, job) = unsafe { serving.defer_host_pin(deferred) }.expect("the tier exists");
+
+    // Pending deferred pin activates the serving pause guard.
+    assert!(
+        serving.enter_host_pin_serve_pause_if_pending().is_some(),
+        "pending deferred pin must return a serve-pause guard"
+    );
+
+    // Grab a valid template `CachedPrefix` key once, then clear.
+    let (_slot0, _) = store_chain_entry(&mut serving, &prompt(PAGE), None, 16);
+    let template_key = serving.cached.front().unwrap().key.clone();
+    serving.cached.clear();
+
+    let push_hot = |serving: &mut Serving, slot: i64, seq: u64| {
+        serving.cached.push_back(CachedPrefix {
+            key: template_key.clone(),
+            slot,
+            page_base: 0,
+            pages: Vec::new(),
+            lease: None,
+            stored_pages: 0,
+            page_count: 1,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            writer: None,
+            seq,
+            last_used: seq,
+            last_active_ms: 0,
+            arm: crate::prefix_cache::StateArm::Speculative,
+            chain: None,
+            link: Some(ChainLink {
+                parent: None,
+                reply: false,
+                stored_alloc: 0,
+                stored_turns: 0,
+                had_child: false,
+                shared_or_forked: false,
+                reused: true,
+            }),
+        });
+    };
+
+    // Seed 15 hot entries (`1..=15`) first. Demotion #1 exercises the unsynced
+    // full-scan path (`1/20`); pushing slot 16 invalidates `sync_cache` so
+    // demotion #2 exercises the unsynced full-scan path right at the old
+    // `device_rows == 2` boundary (`2/20`); demotions #3..=#15 exercise the
+    // synced fast path consecutively without invalidating `sync_cache`.
+    for i in 1..=15i64 {
+        push_hot(&mut serving, i, i as u64);
+    }
+    let ((), pressures) = record_host_pin_pressures(|| {
+        assert_eq!(serving.demote_for_room_in(1, 16, |_| true), Some(1));
+        push_hot(&mut serving, 16, 16);
+        for expected in 2..=15i64 {
+            assert_eq!(
+                serving.demote_for_room_in(1, 16, |_| true),
+                Some(expected),
+                "demotion #{expected} must free hot slot {expected}"
+            );
+        }
+    });
+    assert_eq!(pressures.len(), 15);
+    assert!(
+        pressures[..9].iter().all(|&p| p == 0),
+        "demotions 1..=9 of 20 live overflow rows (past device_rows=2) must stay Idle (0), got {pressures:?}"
+    );
+    assert!(
+        pressures[9..14].iter().all(|&p| p == 1),
+        "demotions 10..=14 of 20 live overflow rows (50%..70%) must be Paced (1), got {pressures:?}"
+    );
+    assert_eq!(
+        pressures[14], 2,
+        "demotion 15 of 20 live overflow rows (75%) must escalate to Critical (2), got {pressures:?}"
+    );
+    assert_eq!(serving.cached.iter().filter(|e| e.slot > base).count(), 15);
+
+    // Once the deferred slabs adopt, serving pause drops to a no-op and
+    // subsequent demotions emit no host-pin pressure escalations.
+    job.run(|| true, roomy_host);
+    serving.adopt_deferred_host_rows();
+    assert!(serving.enter_host_pin_serve_pause_if_pending().is_none());
+    let ((), after_adopt) = record_host_pin_pressures(|| {
+        assert_eq!(serving.demote_for_room_in(1, 16, |_| true), Some(16));
+    });
+    assert!(
+        after_adopt.is_empty(),
+        "no host-pin pressure calls should fire after deferred rows adopt, got {after_adopt:?}"
+    );
+    drop(guard);
+}
+
+/// Exact DP-EP host-backed geometry (`device_rows = 2`, `boot_seed_host_rows = 594`,
+/// `ovf_rows = 596`): verifies `demotion_host_pin_pressure` tracks live occupancy
+/// across both device and boot-seed host rows, counts reserved host rows without
+/// double-counting, and preserves exact legacy no-boot-seed thresholds.
+#[test]
+fn demotion_host_pin_pressure_uses_total_live_overflow_capacity_with_boot_seed_host_rows() {
+    use crate::serve::snapshot_overflow::demotion_host_pin_pressure_for_test;
+
+    const OVF_FIRST: i64 = 1_000;
+    const OVF_ROWS: usize = 596;
+    let mut occupied = vec![0u64; OVF_ROWS.div_ceil(64)];
+    let mut reserved = std::collections::BTreeSet::new();
+    let set_bit = |words: &mut [u64], idx: usize| {
+        words[idx >> 6] |= 1u64 << (idx & 63);
+    };
+
+    // Demotion #1 (0 -> 1 / 596) and #3 (both device rows 0..2 full -> 3 / 596)
+    // must stay Idle (0) rather than tripping Paced/Critical against `device_rows = 2`.
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        0
+    );
+    set_bit(&mut occupied, 0);
+    set_bit(&mut occupied, 1);
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        0,
+        "filling both GPU device overflow rows must stay Idle while 594 boot-seed host rows are free"
+    );
+
+    // Fill up to 296 live rows (296 + 1 = 297 < 298 = 50% of 596): still Idle (0).
+    for i in 2..296 {
+        set_bit(&mut occupied, i);
+    }
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        0
+    );
+
+    // A reserved boot-seed host slot (not yet in `occupied`) pushes count to 297 ->
+    // next demotion hits 298 / 596 (50%): Paced (1). Duplicate reserved slot on
+    // already-occupied row 1 must not double-count.
+    reserved.insert(OVF_FIRST + 400);
+    reserved.insert(OVF_FIRST + 1);
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        1
+    );
+
+    // Fill to 445 live rows (445 + 1 = 446 < 447 = 75% of 596): still Paced (1).
+    reserved.clear();
+    for i in 296..445 {
+        set_bit(&mut occupied, i);
+    }
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        1
+    );
+
+    // 446 + 1 = 447 / 596 (75%): Critical (2).
+    set_bit(&mut occupied, 445);
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&occupied, OVF_ROWS, OVF_FIRST, &reserved),
+        2
+    );
+
+    // Legacy no-boot-seed tier (`ovf_rows == device_rows == 128`) keeps exact
+    // 50% / 75% thresholds and fails closed on zero capacity.
+    let mut legacy = vec![0u64; 2];
+    for i in 0..63 {
+        set_bit(&mut legacy, i);
+    }
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&legacy, 128, OVF_FIRST, &reserved),
+        1
+    );
+    assert_eq!(
+        demotion_host_pin_pressure_for_test(&legacy, 0, OVF_FIRST, &reserved),
+        2
+    );
+}

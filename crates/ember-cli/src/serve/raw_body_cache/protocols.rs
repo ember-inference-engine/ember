@@ -48,6 +48,7 @@ use crate::serve::{
     chat_input_with_raw, parse_batch_json, requests_stream_resume, ChatInput, MessagesPlan,
     RequestStamp, ResponsesPlan, TestControls,
 };
+mod bytes;
 
 fn empty_tool_call_ids() -> Arc<HashSet<Box<str>>> {
     static EMPTY: OnceLock<Arc<HashSet<Box<str>>>> = OnceLock::new();
@@ -295,6 +296,13 @@ pub(super) struct ProtocolCacheState {
 }
 
 impl ProtocolCacheState {
+    pub(super) fn total_bytes(&self) -> usize {
+        bytes::total_bytes(self)
+    }
+    pub(super) fn limit_bytes(&self) -> usize {
+        bytes::limit_bytes(self)
+    }
+
     #[inline]
     fn find_responses_tool(&self, raw_tools: &[u8], head_fp: u64, tail_fp: u64) -> Option<usize> {
         self.responses_tools_meta
@@ -3102,7 +3110,9 @@ pub(crate) fn admit_messages_raw_bytes<C: ChatInputContext>(
         }
     };
 
-    if crate::serve::parse_cache_salt_json(&shell_req).is_err() {
+    if crate::serve::parse_cache_salt_json(&shell_req).is_err()
+        || crate::serve::parse_prefix_requirement_json(&shell_req).is_err()
+    {
         return RawMessagesAdmit::Fallback;
     }
     let Some((mut canonical, stop_sequences)) = build_messages_chat_body(controls, Vec::new())
@@ -3111,6 +3121,7 @@ pub(crate) fn admit_messages_raw_bytes<C: ChatInputContext>(
     };
     TestControls::carry(&shell_req, &mut canonical);
     crate::serve::carry_cache_salt(&shell_req, &mut canonical);
+    crate::serve::carry_prefix_requirement(&shell_req, &mut canonical);
     let (id, _) = stamp.request_id("msg");
     let plan = MessagesPlan { id, stop_sequences };
 

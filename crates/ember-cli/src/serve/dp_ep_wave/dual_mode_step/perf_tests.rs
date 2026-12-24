@@ -40,7 +40,7 @@ fn make_cached(
         .collect();
     CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -1519,7 +1519,7 @@ fn make_pooled_cached_with_blocks(
     let pages: Vec<i32> = (0..blocks).map(|b| page_start + b as i32).collect();
     CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -2542,23 +2542,39 @@ fn cached_idle_reclaimable_pages_versioned_invalidates_on_every_ring_mutation() 
     // Repeat unchanged -> fast O(1) hit
     assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 3);
 
-    // Pin via mutate_metadata_at (bumps epoch, NOT structural_epoch!) -> must invalidate!
     serving
         .resident_chain_index
         .ensure_synced(&serving.cached, 16);
+    let general = serving.cached.epoch();
+    let reclaim = serving.cached.reclaim_epoch();
+    let key = epoch.reclaimable_ring_key;
+    serving
+        .cached
+        .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| {
+            e.last_active_ms = 123;
+        });
+    assert_ne!(serving.cached.epoch(), general);
+    assert_eq!(serving.cached.reclaim_epoch(), reclaim);
+    assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 3);
+    assert_eq!(epoch.reclaimable_ring_key, key);
+
     serving
         .cached
         .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| e.claim_reader());
+    assert_ne!(serving.cached.reclaim_epoch(), reclaim);
     assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 0);
     assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 0);
 
     // Release via mutate_metadata_at -> returns to 3
+    let claimed = serving.cached.reclaim_epoch();
     serving
         .cached
         .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| {
             e.release_reader();
         });
     assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 3);
+
+    assert_ne!(serving.cached.reclaim_epoch(), claimed);
 
     // Replace CachedRing wholesale via std::mem::take -> new ring_id must invalidate!
     let _old = std::mem::take(&mut serving.cached);
@@ -2640,6 +2656,82 @@ fn harvest_mirror_blocks_differential_matches_legacy_oracle() {
         let actual: BTreeSet<BlockDigest> = serving.peer_block_cache.digests().collect();
         assert_eq!(actual, expected_digests, "harvest mismatch on case {name}");
     }
+}
+
+#[test]
+fn anchor_ttl_invalidates_transfer_headroom_without_ring_mutation() {
+    use ember_core::{KvHygiene, PageAllocPolicy, PageTier};
+
+    let world = crate::rank_group::RankWorld::new(vec![0]).unwrap();
+    let mut serving = crate::serve::sim4::sim::sim_serving(&Default::default(), 0, &world);
+    let pool = PagePool::with_tiers(1, 4, KvHygiene::Off, PageAllocPolicy::FirstFit);
+    serving.kv_pool = Some(pool.clone());
+    serving.cache_now_override = Some(100);
+    let mut epoch = DualModeEpochState::new(
+        Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+            2, 4,
+        ))),
+        NarrowGraphMenu::default(),
+    );
+    let chain = Arc::new(crate::session_cache::BlockChain::new(16, [7; 32], &[3; 32]));
+    let key = (chain.domain(), *chain.hashes().last().unwrap());
+    for (slot, parent, tier) in [
+        (10, None, PageTier::Vram),
+        (70_000, Some(10), PageTier::HostVmm),
+    ] {
+        let lease = pool.lease_in_tier(tier, 1).unwrap();
+        let mut entry = make_cached(
+            slot,
+            1,
+            1,
+            vec![lease.pages()[0] as i32],
+            0,
+            1,
+            Some(lease),
+            parent,
+            false,
+        );
+        if parent.is_some() {
+            entry.chain = Some(Arc::clone(&chain));
+        }
+        serving.cached.push_back(entry);
+    }
+    assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 1);
+    serving
+        .continuations
+        .create_or_append(
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": "anchor"}],
+                "pinned": true, "ttl_secs": 1
+            }),
+            None,
+            "scope",
+            "",
+            100,
+            |_, _, _, _, _| crate::serve::continuations::PinBasis {
+                token_count: 32,
+                pin_keys: vec![key],
+            },
+        )
+        .unwrap();
+    assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 0);
+    assert_eq!(serving.wide_vram_headroom_pages(&pool, None), 0);
+    assert_eq!(serving.evict_idle_vram_prefixes_until(1), 0);
+    assert_eq!(pool.tier_stats().vram_free, 0);
+    // Transfer fallback calls the physical row allocator directly, without
+    // SnapshotRing. Neither the pinned leaf nor its parent may be reclaimed.
+    for slot in [10, 70_000] {
+        assert_eq!(
+            serving.reclaim_transfer_snapshot_row(slot, slot, |_| true, |_| true),
+            (None, false)
+        );
+    }
+
+    serving.cache_now_override = Some(1_101);
+    assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 1);
+    assert_eq!(serving.wide_vram_headroom_pages(&pool, None), 1);
+    assert_eq!(serving.evict_idle_vram_prefixes_until(1), 2);
+    assert_eq!(pool.tier_stats().vram_free, 1);
 }
 
 #[test]
@@ -2773,6 +2865,60 @@ fn two_tier_vmm_alloc_rank_mirror_page_enforces_vram_and_evicts_vram_only() {
 }
 
 #[test]
+fn tiered_live_alias_blocks_both_vram_parents_and_avoids_useless_host_peeling() {
+    use ember_core::{KvHygiene, PageAllocPolicy, PageTier};
+    let world = crate::rank_group::RankWorld::new(vec![0]).unwrap();
+    for alias in [30, 70_000] {
+        let mut serving = crate::serve::sim4::sim::sim_serving(&Default::default(), 0, &world);
+        let pool = PagePool::with_tiers(2, 8, KvHygiene::Off, PageAllocPolicy::FirstFit);
+        serving.kv_pool = Some(pool.clone());
+        let mut epoch = DualModeEpochState::new(
+            Arc::new(DualModeWorldState::new(DualModePolicy::for_narrow_lanes(
+                2, 4,
+            ))),
+            NarrowGraphMenu::default(),
+        );
+        for (slot, parent) in [
+            (10, None),
+            (20, None),
+            (alias, Some(10)),
+            (alias, Some(20)),
+            (40, Some(20)),
+        ] {
+            let tier = if parent.is_none() {
+                PageTier::Vram
+            } else {
+                PageTier::HostVmm
+            };
+            let lease = pool.lease_in_tier(tier, 1).unwrap();
+            let seq = serving.cached.len() as u64 + 1;
+            let entry = make_cached(
+                slot,
+                seq,
+                seq,
+                vec![lease.pages()[0] as i32],
+                0,
+                1,
+                Some(lease),
+                parent,
+                false,
+            );
+            serving.cached.push_back(entry);
+        }
+        assert_eq!(serving.wide_vram_headroom_pages(&pool, Some(alias)), 0);
+        for live in [2, 3] {
+            serving.cached[live].in_use = true;
+            assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 0);
+            assert_eq!(serving.wide_vram_headroom_pages(&pool, None), 0);
+            assert_eq!(serving.evict_idle_vram_prefixes_until(1), 0);
+            assert_eq!(serving.cached.len(), 5);
+            serving.cached[live].in_use = false;
+        }
+        assert_eq!(epoch.cached_idle_reclaimable_pages(&serving), 2);
+    }
+}
+
+#[test]
 fn two_tier_vmm_evict_peels_host_vmm_child_to_reclaim_idle_vram_parent() {
     use ember_core::{KvHygiene, PageAllocPolicy, PagePool, PageTier};
 
@@ -2813,7 +2959,7 @@ fn two_tier_vmm_evict_peels_host_vmm_child_to_reclaim_idle_vram_parent() {
         None,
         false,
     );
-    parent.key.prefix.tokens = vec![1; 32];
+    parent.key.prefix.tokens = vec![1; 32].into();
 
     let mut child_pages = parent_pages;
     child_pages.extend(child_host.pages().iter().map(|&p| p as i32));
@@ -2828,11 +2974,11 @@ fn two_tier_vmm_evict_peels_host_vmm_child_to_reclaim_idle_vram_parent() {
         Some(10),
         false,
     );
-    child.key.prefix.tokens = vec![1; 64];
+    child.key.prefix.tokens = vec![1; 64].into();
 
     let other_pages: Vec<i32> = other_host.pages().iter().map(|&p| p as i32).collect();
     let mut other = make_cached(12, 3, 3, other_pages, 0, 2, Some(other_host), None, false);
-    other.key.prefix.tokens = vec![9; 32];
+    other.key.prefix.tokens = vec![9; 32].into();
 
     serving.cached.push_back(parent);
     serving.cached.push_back(child);
@@ -2897,7 +3043,7 @@ fn two_tier_vmm_report_headroom_live_pages_and_interior_demotion_coherence() {
         None,
         false,
     );
-    e_vram.key.prefix.tokens = vram_tokens.clone();
+    e_vram.key.prefix.tokens = vram_tokens.as_slice().into();
     let mut e_host = make_cached(
         2,
         2,
@@ -2909,7 +3055,7 @@ fn two_tier_vmm_report_headroom_live_pages_and_interior_demotion_coherence() {
         None,
         false,
     );
-    e_host.key.prefix.tokens = host_tokens.clone();
+    e_host.key.prefix.tokens = host_tokens.as_slice().into();
     serving.cached.push_back(e_vram);
     serving.cached.push_back(e_host);
 
@@ -3463,7 +3609,7 @@ fn bench_dual_mode_vmm_sharded_and_reclaimable_hot_paths() {
     }
     let new_wide_report_ns = t_new_wide.elapsed().as_nanos() as f64 / iters as f64;
 
-    // B. Wide 512-entry CachedRing `reclaimable_idle_prefix_pages`: legacy sort+bsearch vs live_subtree_presence vs (ring_id, epoch) cache hit.
+    // B. Wide 512-entry ring: legacy sort+bsearch vs direct count vs router cache hit.
     let small_pool = PagePool::new(4096);
     let mut ring = crate::serve::cache::CachedRing::new();
     for i in 0..512i64 {
@@ -3498,25 +3644,16 @@ fn bench_dual_mode_vmm_sharded_and_reclaimable_hot_paths() {
 
     let t_new_rec = Instant::now();
     for _ in 0..iters_r {
-        black_box(crate::serve::dp_ep_wave::reclaimable_idle_prefix_pages(
+        black_box(crate::serve::cache::idle_cached_reclaimable_pages_fast(
             &ring,
         ));
     }
     let new_rec_ns = t_new_rec.elapsed().as_nanos() as f64 / iters_r as f64;
 
-    let mut cache: Option<(u64, u64, usize)> = None;
+    let mut cache = crate::serve::dp_ep_wave::IdlePrefixPages::default();
     let t_cached_rec = Instant::now();
     for _ in 0..iters_r {
-        let key = (ring.ring_id(), ring.epoch());
-        let sum = match cache {
-            Some((rid, ep, pages)) if (rid, ep) == key => pages,
-            _ => {
-                let pages = crate::serve::dp_ep_wave::reclaimable_idle_prefix_pages(&ring);
-                cache = Some((key.0, key.1, pages));
-                pages
-            }
-        };
-        black_box(sum);
+        black_box(cache.get(&ring, None));
     }
     let cached_rec_ns = t_cached_rec.elapsed().as_nanos() as f64 / iters_r as f64;
 
@@ -3754,4 +3891,330 @@ fn sync_parked_checkpoints_published_only_avoids_epoch_digest_rebuilds_and_prese
     assert_eq!(serving.pin_cached_block(&epoch, d_71), Some((20, 71)));
     assert_eq!(serving.pin_cached_block(&epoch, d_72), None);
     serving.release_cached_pins(&[71]);
+}
+
+#[test]
+fn steady_wide_skip_prunes_retired_digest_lanes_and_drops_prompt_arcs() {
+    use ember_core::{EpCodec, EpExpertLayout, ParallelismContract};
+
+    let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).expect("world");
+    let contract = ParallelismContract::dp_ep(
+        4,
+        EpCodec::Mxfp8,
+        EpCodec::Mxfp8,
+        EpExpertLayout::Interleaved,
+        false,
+    )
+    .expect("DP4-EP4 contract")
+    .with_dp_ep_narrow_lanes(32)
+    .expect("dual-mode narrow cap");
+    world
+        .install_parallelism(contract)
+        .expect("install dual-mode parallelism");
+    let dm = world.dual_mode_arc().expect("dual-mode world");
+    let serving = crate::serve::sim4::sim::sim_serving(
+        &crate::serve::sim4::sim::SimConfig {
+            page_tokens: 16,
+            ..Default::default()
+        },
+        0,
+        &world,
+    );
+    let mut epoch = DualModeEpochState::new(Arc::clone(&dm), NarrowGraphMenu::default());
+    let _ = dm.observe_wave(crate::dual_mode::DualModeObservation {
+        active_lanes: 128,
+        active_fleet_pages: 4096,
+        pages_per_rank: 65536,
+        min_peer_free_pages: 60000,
+        pending_mirror_pages: 0,
+    });
+    assert_eq!(dm.active_mode(), ExecutionMode::Wide);
+    // Steady Wide mode above the 48-lane skip floor (`32 + 16`).
+    assert!(can_skip_steady_wide_dual_mode_turn(&epoch, 128));
+
+    let page_tokens = 16usize;
+    let mut retired_arcs: Vec<Arc<Vec<u32>>> = Vec::new();
+    let mut next_uid = 1u64;
+
+    // 1. Stack fast path (<= 64 active lanes): simulate 80 sequential Wide
+    //    requests retiring while steady-wide skip stays active.
+    for wave in 0..80u32 {
+        let prompt: Vec<u32> = (0..64u32).map(|i| 10_000 + wave * 64 + i).collect();
+        let (mut live, _peer) = make_live(vec![0, 1, 2, 3], false);
+        live.lane_uid = next_uid;
+        live.ids = Arc::new(prompt);
+        let ids_handle = Arc::clone(&live.ids);
+        let lid = dual_mode_lane_id(serving.rank, live.lane_uid);
+        let _ = epoch.digests.lane_block_digests_seeded_with_salt(
+            lid,
+            &live.ids,
+            &live.out,
+            4,
+            page_tokens,
+            &serving.cached,
+            -1,
+            None,
+        );
+        assert_eq!(Arc::strong_count(&ids_handle), 3);
+        assert_eq!(epoch.digests.lane_count(), 1);
+
+        // Live lane stays retained while `!lane.done`.
+        serving.prune_retired_wide_digest_lanes(&mut epoch, std::slice::from_ref(&live));
+        assert_eq!(epoch.digests.lane_count(), 1);
+
+        // Marking `done` immediately drops the digest entry and releases
+        // `ids: Arc<Vec<u32>>`.
+        live.done = true;
+        serving.prune_retired_wide_digest_lanes(&mut epoch, std::slice::from_ref(&live));
+        assert_eq!(epoch.digests.lane_count(), 0);
+        drop(live);
+        assert_eq!(
+            Arc::strong_count(&ids_handle),
+            1,
+            "wave {wave}: retired prompt Arc must be released immediately"
+        );
+        retired_arcs.push(ids_handle);
+        next_uid += 1;
+    }
+    assert_eq!(retired_arcs.len(), 80);
+
+    // 2. Heap fallback path (> 64 active lanes): 70 live + 10 retired lanes.
+    let mut lives = Vec::new();
+    let mut _peers = Vec::new();
+    let mut large_retired = Vec::new();
+    for i in 0..80u32 {
+        let prompt: Vec<u32> = (0..32u32).map(|k| 50_000 + i * 32 + k).collect();
+        let (mut live, peer) = make_live(vec![0, 1], false);
+        live.lane_uid = next_uid;
+        live.ids = Arc::new(prompt);
+        let ids_handle = Arc::clone(&live.ids);
+        let lid = dual_mode_lane_id(serving.rank, live.lane_uid);
+        let _ = epoch.digests.lane_block_digests_seeded_with_salt(
+            lid,
+            &live.ids,
+            &live.out,
+            2,
+            page_tokens,
+            &serving.cached,
+            -1,
+            None,
+        );
+        if i >= 70 {
+            live.done = true;
+            large_retired.push(ids_handle);
+        }
+        lives.push(live);
+        _peers.push(peer);
+        next_uid += 1;
+    }
+    assert_eq!(epoch.digests.lane_count(), 80);
+    serving.prune_retired_wide_digest_lanes(&mut epoch, &lives);
+    assert_eq!(epoch.digests.lane_count(), 70);
+    lives.retain(|l| !l.done);
+    for (idx, h) in large_retired.into_iter().enumerate() {
+        assert_eq!(
+            Arc::strong_count(&h),
+            1,
+            "retired lane {idx} in >64 batch must drop its prompt Arc"
+        );
+    }
+}
+
+#[test]
+fn narrow_published_head_residency_matches_live_index_fast_and_fallback_paths() {
+    let world = crate::rank_group::RankWorld::new(vec![0, 1, 2, 3]).expect("world");
+    let mut serving = crate::serve::sim4::sim::sim_serving(
+        &crate::serve::sim4::sim::SimConfig {
+            page_tokens: 16,
+            ..Default::default()
+        },
+        0,
+        &world,
+    );
+    serving.page_tokens = 16;
+    serving.slot_lo = 65;
+    serving.slot_hi = 200;
+    serving.session_cache = true;
+
+    let pool = PagePool::new(512);
+    for idx in 0..8i64 {
+        let slot = 65 + idx;
+        let seq = (idx + 1) as u64;
+        let p0 = (idx * 2) as i32;
+        let lease = if slot == 68 {
+            None
+        } else {
+            Some(pool.lease(2).expect("cached lease"))
+        };
+        serving.cached.push_back(make_cached(
+            slot,
+            seq,
+            seq,
+            vec![p0, p0 + 1],
+            i64::from(p0),
+            2,
+            lease,
+            None,
+            false,
+        ));
+    }
+    // Excluded by the exact LivePhysicalSlotIndex predicate.
+    serving.cached.get_mut(1).expect("slot 66").poisoned = true;
+    serving
+        .cached
+        .get_mut(2)
+        .expect("slot 67")
+        .row_reuse_inflight = true;
+    serving.cached.get_mut(3).expect("slot 68").lease = None;
+
+    // Synced resident index: every query is O(1) and never builds the fallback.
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, serving.page_tokens);
+    let oracle =
+        LivePhysicalSlotIndex::build(&serving.cached, serving.slot_lo, serving.slot_hi, |s| {
+            serving.overflow_virtual(s)
+        });
+    for slot in [65i64, 66, 67, 68, 69, 70, 71, 72, 73, 199, 999, -1] {
+        let mut fallback = None;
+        let got = serving.narrow_published_head_resident(slot, &mut fallback);
+        assert_eq!(got, oracle.contains(slot), "synced parity at slot {slot}");
+        assert!(
+            fallback.is_none(),
+            "synced path must not build the scan fallback at slot {slot}"
+        );
+    }
+
+    // Stale resident index: the one-shot fallback matches the old scan and is
+    // reused across all queried slots in this sync.
+    let lease80 = pool.lease(2).expect("slot 80 lease");
+    serving.cached.push_back(make_cached(
+        80,
+        100,
+        100,
+        vec![40, 41],
+        40,
+        2,
+        Some(lease80),
+        None,
+        false,
+    ));
+    let oracle_stale =
+        LivePhysicalSlotIndex::build(&serving.cached, serving.slot_lo, serving.slot_hi, |s| {
+            serving.overflow_virtual(s)
+        });
+    let mut fallback = None;
+    for slot in [65i64, 66, 68, 70, 80, 81, 999] {
+        let got = serving.narrow_published_head_resident(slot, &mut fallback);
+        assert_eq!(
+            got,
+            oracle_stale.contains(slot),
+            "stale-index fallback parity at slot {slot}"
+        );
+    }
+    assert!(
+        fallback.is_some(),
+        "stale resident index must use the one-shot fallback"
+    );
+
+    // Duplicate slots disable the O(1) slot map; the fallback must still match
+    // the union semantics of LivePhysicalSlotIndex.
+    let lease_dup = pool.lease(2).expect("duplicate lease");
+    serving.cached.push_back(make_cached(
+        65,
+        101,
+        101,
+        vec![42, 43],
+        42,
+        2,
+        Some(lease_dup),
+        None,
+        false,
+    ));
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, serving.page_tokens);
+    assert!(serving.resident_chain_index.has_duplicate_slots());
+    let oracle_dup =
+        LivePhysicalSlotIndex::build(&serving.cached, serving.slot_lo, serving.slot_hi, |s| {
+            serving.overflow_virtual(s)
+        });
+    let mut fallback = None;
+    for slot in [65i64, 66, 68, 70, 80, 81, 999] {
+        let got = serving.narrow_published_head_resident(slot, &mut fallback);
+        assert_eq!(
+            got,
+            oracle_dup.contains(slot),
+            "duplicate-slot fallback parity at slot {slot}"
+        );
+    }
+    assert!(
+        fallback.is_some(),
+        "duplicate-slot resident index must use the one-shot fallback"
+    );
+
+    // Distinguish the union rule from first-write/last-write-wins maps: poison
+    // either alias of duplicate slot 65 and add an eligible alias for the
+    // already-poisoned slot 66.
+    let lease_dup_66 = pool.lease(2).expect("duplicate slot 66 lease");
+    serving.cached.push_back(make_cached(
+        66,
+        102,
+        102,
+        vec![44, 45],
+        44,
+        2,
+        Some(lease_dup_66),
+        None,
+        false,
+    ));
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, serving.page_tokens);
+    assert!(serving.resident_chain_index.has_duplicate_slots());
+    let check_dup = |serving: &Serving, slot: i64, expected: bool, label: &str| {
+        let oracle =
+            LivePhysicalSlotIndex::build(&serving.cached, serving.slot_lo, serving.slot_hi, |s| {
+                serving.overflow_virtual(s)
+            });
+        assert_eq!(oracle.contains(slot), expected, "oracle {label}");
+        let mut fallback = None;
+        assert_eq!(
+            serving.narrow_published_head_resident(slot, &mut fallback),
+            expected,
+            "duplicate-slot union {label}"
+        );
+        assert!(fallback.is_some(), "duplicate-slot fallback {label}");
+    };
+
+    // Slot 66: poisoned first alias + eligible last alias -> true.
+    check_dup(&serving, 66, true, "poisoned-then-live");
+    // Slot 65: eligible first alias + poisoned last alias -> still true.
+    serving
+        .cached
+        .get_mut(9)
+        .expect("duplicate slot 65")
+        .poisoned = true;
+    check_dup(&serving, 65, true, "live-then-poisoned");
+    // Invert slot 65: poisoned first alias + eligible last alias -> true.
+    serving.cached.get_mut(0).expect("first slot 65").poisoned = true;
+    serving
+        .cached
+        .get_mut(9)
+        .expect("duplicate slot 65")
+        .poisoned = false;
+    check_dup(&serving, 65, true, "poisoned-then-live-inverted");
+    // Both duplicate aliases ineligible -> false.
+    serving
+        .cached
+        .get_mut(9)
+        .expect("duplicate slot 65")
+        .poisoned = true;
+    check_dup(&serving, 65, false, "both-poisoned");
+    serving
+        .cached
+        .get_mut(10)
+        .expect("duplicate slot 66")
+        .poisoned = true;
+    check_dup(&serving, 66, false, "both-poisoned-66");
 }

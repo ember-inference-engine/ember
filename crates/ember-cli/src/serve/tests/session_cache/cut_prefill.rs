@@ -188,7 +188,7 @@ fn entry_record(serving: &Serving) -> Option<(usize, Vec<u32>)> {
     serving
         .cached
         .front()
-        .map(|entry| (entry.key.span(), entry.key.prefix.tokens.clone()))
+        .map(|entry| (entry.key.span(), entry.key.prefix.tokens.to_vec()))
 }
 
 /// The regression: a cut after the first content token keeps the exact prompt

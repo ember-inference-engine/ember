@@ -41,6 +41,9 @@ use crate::dp_ep_spec_policy::spec_load_bucket;
 use crate::launch_plan::{PlanBoard, ProgressClock};
 use crate::mtp_serve::split_depth::{SplitLaneInput, SplitVerifyReason, SPLIT_COST_PROBE_SAMPLES};
 
+mod staged;
+use staged::{PaddedChainedBidSlot, PendingOutcomeSlot};
+
 /// Maximum candidate `packed-verify` rungs per batch supported inline on stack
 /// (covers C64/C256/C512/C1024/C2048 catalogs up to 12 rungs/batch without
 /// silently disabling midpoint election on high-budget wide packages).
@@ -1034,6 +1037,13 @@ pub(crate) struct DpEpSplitWorldController {
     in_flight_chain_bucket: Option<(usize, usize)>,
     /// Optional shared lock-free snapshot published for [`DpEpSplitMidpointState`].
     chain_snapshot: Option<Arc<AtomicChainSnapshot>>,
+    /// Optional cache-line-padded per-rank lock-free outcome staging slots owned
+    /// by [`DpEpSplitMidpointState`] and drained before any controller read/mutation.
+    staged_outcomes: Option<Arc<[PendingOutcomeSlot]>>,
+    /// Optional cache-line-padded per-rank retrospective chained-bid staging slots
+    /// owned by [`DpEpSplitMidpointState`] and drained before staged outcomes so
+    /// `commit_fleet_outcome` observes all per-rank chained bids on bypassed waves.
+    staged_chained_bids: Option<Arc<[PaddedChainedBidSlot]>>,
     chained_waves: u64,
     disagreement_fallbacks: u64,
 }
@@ -1041,10 +1051,15 @@ pub(crate) struct DpEpSplitWorldController {
 impl DpEpSplitWorldController {
     #[must_use]
     pub(crate) fn new(world: usize) -> Self {
-        Self::with_snapshot(world, None)
+        Self::with_snapshot_and_staged(world, None, None, None)
     }
 
-    fn with_snapshot(world: usize, chain_snapshot: Option<Arc<AtomicChainSnapshot>>) -> Self {
+    fn with_snapshot_and_staged(
+        world: usize,
+        chain_snapshot: Option<Arc<AtomicChainSnapshot>>,
+        staged_outcomes: Option<Arc<[PendingOutcomeSlot]>>,
+        staged_chained_bids: Option<Arc<[PaddedChainedBidSlot]>>,
+    ) -> Self {
         let world = world.max(1);
         Self {
             world,
@@ -1054,9 +1069,45 @@ impl DpEpSplitWorldController {
             chained_bids: vec![None; world],
             in_flight_chain_bucket: None,
             chain_snapshot,
+            staged_outcomes,
+            staged_chained_bids,
             chained_waves: 0,
             disagreement_fallbacks: 0,
         }
+    }
+
+    /// Drain all per-rank staged retrospective chained bids into `self.chained_bids`.
+    fn drain_staged_chained_bids(&mut self) {
+        let Some(slots) = self.staged_chained_bids.as_ref().map(Arc::clone) else {
+            return;
+        };
+        for (rank, slot) in slots.iter().enumerate() {
+            if let Some(bid) = slot.take_locked() {
+                self.record_chained_bid(rank, bid);
+            }
+        }
+    }
+
+    /// Drain all per-rank lock-free staged [`DpEpSplitRankOutcome`] slots into
+    /// this controller in rank order.
+    fn drain_staged_outcomes(&mut self) {
+        let Some(slots) = self.staged_outcomes.as_ref().map(Arc::clone) else {
+            return;
+        };
+        for (rank, slot) in slots.iter().enumerate() {
+            if let Some(outcome) = slot.take_locked() {
+                self.record_outcome(rank, outcome);
+            }
+        }
+    }
+
+    /// Drain staged per-rank retrospective chained bids FIRST, then staged
+    /// post-verify outcomes so `commit_fleet_outcome` always sees all active
+    /// ranks' chained bids when recovering `\mathcal{F}_P`-measurable
+    /// predictions on pre-Phase-1 chained waves.
+    fn drain_staged_inputs(&mut self) {
+        self.drain_staged_chained_bids();
+        self.drain_staged_outcomes();
     }
 
     #[inline]
@@ -1928,6 +1979,7 @@ fn decide_dp_ep_split_verify(bids: &[DpEpSplitMidpointBid]) -> DpEpSplitVerifyDe
         let mut ctrl = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.drain_staged_inputs();
         ctrl.elect(bids, step_key)
     } else {
         let max_packed = bids.first().map_or(1, |b| b.max_packed);
@@ -1946,6 +1998,8 @@ pub(crate) struct DpEpSplitMidpointState {
     board: Arc<PlanBoard<DpEpSplitMidpointBid, DpEpSplitVerifyDecision>>,
     keys: Vec<PaddedAtomicU64>,
     last_agreed: Vec<PaddedAtomicU64>,
+    staged_outcomes: Arc<[PendingOutcomeSlot]>,
+    staged_chained_bids: Arc<[PaddedChainedBidSlot]>,
     chain_snapshot: Arc<AtomicChainSnapshot>,
     controller: Arc<Mutex<DpEpSplitWorldController>>,
 }
@@ -1961,6 +2015,15 @@ impl std::fmt::Debug for DpEpSplitMidpointState {
 impl DpEpSplitMidpointState {
     pub(crate) fn new(degree: usize, timeout: Duration, progress: Arc<ProgressClock>) -> Self {
         let chain_snapshot = Arc::new(AtomicChainSnapshot::new());
+        let slot_count = degree.max(1);
+        let staged_outcomes: Arc<[PendingOutcomeSlot]> = (0..slot_count)
+            .map(|_| PendingOutcomeSlot::new())
+            .collect::<Vec<_>>()
+            .into();
+        let staged_chained_bids: Arc<[PaddedChainedBidSlot]> = (0..slot_count)
+            .map(|_| PaddedChainedBidSlot::new())
+            .collect::<Vec<_>>()
+            .into();
         Self {
             board: PlanBoard::with_progress(
                 degree,
@@ -1974,10 +2037,16 @@ impl DpEpSplitMidpointState {
             last_agreed: (0..degree)
                 .map(|_| PaddedAtomicU64(AtomicU64::new(0)))
                 .collect(),
-            controller: Arc::new(Mutex::new(DpEpSplitWorldController::with_snapshot(
-                degree,
-                Some(Arc::clone(&chain_snapshot)),
-            ))),
+            controller: Arc::new(Mutex::new(
+                DpEpSplitWorldController::with_snapshot_and_staged(
+                    degree,
+                    Some(Arc::clone(&chain_snapshot)),
+                    Some(Arc::clone(&staged_outcomes)),
+                    Some(Arc::clone(&staged_chained_bids)),
+                ),
+            )),
+            staged_outcomes,
+            staged_chained_bids,
             chain_snapshot,
         }
     }
@@ -1987,6 +2056,7 @@ impl DpEpSplitMidpointState {
             .controller
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.drain_staged_inputs();
         ctrl.clear_in_flight_chain();
         for bucket in &mut ctrl.buckets {
             bucket.last_elected_prediction = None;
@@ -2031,90 +2101,14 @@ impl DpEpSplitMidpointState {
             .and_then(|slot| unpack_shape(slot.0.swap(0, Ordering::Relaxed)))
     }
 
-    /// Record one rank's completed Phase-1 + Phase-2 round outcome into the
-    /// world controller.
-    pub(crate) fn record_outcome(&self, rank: usize, outcome: DpEpSplitRankOutcome) {
-        let mut ctrl = self
-            .controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ctrl.record_outcome(rank, outcome);
-    }
-
-    /// Audit and clear any prior in-flight chained DP-EP split wave.
-    pub(crate) fn audit_in_flight_chain(&self) {
-        if self.chain_snapshot.is_definitely_empty() {
-            return;
-        }
-        let mut ctrl = self
-            .controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ctrl.audit_in_flight_chain();
-    }
-
-    /// Return the canonical `(rung_count, max_packed, packeds)` ladder for an
-    /// active in-flight pre-Phase-1 chained DP-EP split wave matching
-    /// `(batch, packed)`.
-    pub(crate) fn in_flight_chain_rungs(
-        &self,
-        batch: usize,
-        packed: usize,
-    ) -> Option<(usize, usize, [usize; MAX_DP_EP_SPLIT_RUNGS])> {
-        if let Ok(rungs) = self.chain_snapshot.try_read_rungs(batch, packed) {
-            return rungs;
-        }
-        let ctrl = self
-            .controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ctrl.in_flight_chain_rungs(batch, packed)
-    }
-
-    /// Record one rank's retrospective causal bid from a pre-Phase-1
-    /// chained/bypassed DP-EP split wave.
-    pub(crate) fn record_chained_bid(&self, rank: usize, bid: DpEpSplitMidpointBid) {
-        let mut ctrl = self
-            .controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ctrl.record_chained_bid(rank, bid);
-    }
-
-    /// Predict a settled Phase-2 verifier `packed` capacity before Phase 1 on a
-    /// multi-rung DP-EP split ladder so all `W` ranks can skip the midpoint
-    /// `world.dp_ep_split.agree` barrier (and stream-chain Phase 1 -> Phase 2
-    /// when unmasked).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn predict_chained_packed(
-        &self,
-        batch: usize,
-        fleet_lanes: usize,
-        active_mask: u64,
-        packeds_slice: &[usize],
-        max_rank_lanes: usize,
-        min_packed: usize,
-        max_rank_ceiling: usize,
-        max_packed: usize,
-    ) -> Option<usize> {
-        let mut ctrl = self
-            .controller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ctrl.predict_chained_packed(
-            batch,
-            fleet_lanes,
-            active_mask,
-            packeds_slice,
-            max_rank_lanes,
-            min_packed,
-            max_rank_ceiling,
-            max_packed,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn controller(&self) -> &Arc<Mutex<DpEpSplitWorldController>> {
+        let mut ctrl = self
+            .controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.drain_staged_inputs();
+        drop(ctrl);
         &self.controller
     }
 }

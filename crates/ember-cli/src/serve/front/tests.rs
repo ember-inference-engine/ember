@@ -397,8 +397,7 @@ fn differential_cases() -> Vec<(&'static str, Vec<u8>)> {
         ),
         (
             "garbage_content_length_zero",
-            b"POST /x HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: nope\r\n\r\nabc"
-                .to_vec(),
+            b"POST /x HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: nope\r\n\r\nabc".to_vec(),
         ),
         (
             "negative_content_length_zero",
@@ -536,8 +535,7 @@ fn parser_matches_frozen_legacy_oracle_for_every_split() {
         .map_or(4, std::num::NonZeroUsize::get)
         .min(cases.len())
         .max(1);
-    let mut buckets: Vec<Vec<(&'static str, Vec<u8>)>> =
-        (0..workers).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<(&'static str, Vec<u8>)>> = (0..workers).map(|_| Vec::new()).collect();
     for (index, case) in cases.into_iter().enumerate() {
         buckets[index % workers].push(case);
     }
@@ -1114,8 +1112,7 @@ fn a_slow_client_does_not_stop_complete_requests() {
 #[test]
 fn disconnects_do_not_enqueue_and_partial_headers_get_one_400() {
     let limit = Arc::new(Limit::bounded(16).expect("limit"));
-    let (addr, rx, _, malformed) =
-        spawn_front(Arc::clone(&limit), Duration::from_secs(2), 16, 16);
+    let (addr, rx, _, malformed) = spawn_front(Arc::clone(&limit), Duration::from_secs(2), 16, 16);
     // A preconnect that never writes is a clean close.
     let mut pre = connect(addr);
     pre.shutdown(std::net::Shutdown::Write).expect("shutdown");
@@ -1151,7 +1148,10 @@ fn a_saturated_queue_answers_429_without_enqueuing() {
     second.read_to_string(&mut reply).expect("reply");
     assert!(reply.starts_with("HTTP/1.1 429"), "{reply}");
     assert!(reply.contains("\"code\":\"queue_full\""), "{reply}");
-    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
     assert_eq!(
         pending.load(Ordering::SeqCst),
         1,
@@ -1279,7 +1279,11 @@ fn the_read_deadline_closes_a_slowloris_and_releases_its_permit() {
     std::thread::spawn(move || {
         // Expire the held socket only after its complete headers have arrived.
         TEST_READ_AGE.set(Some(|reader| {
-            if reader.header_end.is_some() { Duration::from_secs(1) } else { Duration::ZERO }
+            if reader.header_end.is_some() {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
         }));
         run_front(listener, tx, config, Instant::now()).expect("front")
     });
@@ -1287,7 +1291,9 @@ fn the_read_deadline_closes_a_slowloris_and_releases_its_permit() {
     let mut refused = 0;
     for mut client in clients {
         let mut reply = Vec::new();
-        client.read_to_end(&mut reply).expect("front closed the connection");
+        client
+            .read_to_end(&mut reply)
+            .expect("front closed the connection");
         if !reply.is_empty() {
             let reply = std::str::from_utf8(&reply).expect("HTTP response");
             assert!(reply.starts_with("HTTP/1.1 429"), "{reply}");
@@ -1714,7 +1720,11 @@ fn a_draining_front_refuses_new_work_and_reports_the_state() {
         .expect("a refusal names when to retry")
         .parse()
         .expect("seconds");
-    assert_eq!(retry, DRAIN.timeout().as_secs(), "the drain clock hasn't advanced");
+    assert_eq!(
+        retry,
+        DRAIN.timeout().as_secs(),
+        "the drain clock hasn't advanced"
+    );
     let refusal: serde_json::Value = serde_json::from_str(&body).expect("refusal JSON");
     assert_eq!(
         refusal["error"]["code"],
@@ -1731,8 +1741,10 @@ fn a_draining_front_refuses_new_work_and_reports_the_state() {
         head.starts_with("HTTP/1.1 503 Service Unavailable"),
         "{head}"
     );
-    let health_retry: u64 = header(&head, "Retry-After").expect("health retry header")
-        .parse().expect("seconds");
+    let health_retry: u64 = header(&head, "Retry-After")
+        .expect("health retry header")
+        .parse()
+        .expect("seconds");
     let health: serde_json::Value = serde_json::from_str(&body).expect("health JSON");
     assert_eq!(health["state"], "draining", "{body}");
     assert_eq!(health["active_requests"], 1);
@@ -1807,8 +1819,8 @@ fn the_resident_fragment_is_appended_live_to_both_metrics_documents() {
             "{name}:\n{text}"
         );
     }
-    let json = metrics_response_with("GET", "/metrics?format=json", "", &config, running)
-        .expect("json");
+    let json =
+        metrics_response_with("GET", "/metrics?format=json", "", &config, running).expect("json");
     let body = json.split("\r\n\r\n").nth(1).expect("json body");
     let value: serde_json::Value = serde_json::from_str(body).expect("the JSON body parses");
     assert_eq!(value["a_series"], 1);
@@ -1844,7 +1856,19 @@ fn health_reports_the_engram_warm_state() {
         health_response_with("GET", "/health", "", &config, Some(warming)).expect("health");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("body").1;
-    let value: serde_json::Value = serde_json::from_str(body).expect("health JSON");
+    let mut value: serde_json::Value = serde_json::from_str(body).expect("health JSON");
+    // Process-global keep-alive counters can be incremented by parallel
+    // world_proxy tests in the same binary; assert presence as u64 rather than 0.
+    let map = value.as_object_mut().expect("health JSON object");
+    for key in [
+        "ember_keep_alive_reused_total",
+        "ember_keep_alive_connections_closed_total",
+    ] {
+        assert!(
+            map.remove(key).and_then(|v| v.as_u64()).is_some(),
+            "{key} must be an integer"
+        );
+    }
     // The private drain has no gauge, no queued job and no request ticket,
     // so both live fields are this probe's own and belong in the exact
     // document.
@@ -1862,6 +1886,10 @@ fn health_reports_the_engram_warm_state() {
             "graphs_seeded": 0,
             "graphs_lazy": 0,
             "graphs_lazy_reason": "none",
+            "ember_prefix_guard_rejects_total": 0,
+            "ember_anchors_active": 0,
+            "ember_continuations_delta_tokens_saved_total": 0,
+            "ember_quarantined_unmapped_graphs_total": 0,
             "self_test": {"state": "off"},
             "state": "serving",
             "retry_after_s": 0,
@@ -1874,8 +1902,7 @@ fn health_reports_the_engram_warm_state() {
         state: "done",
         ..warming
     };
-    let response =
-        health_response_with("GET", "/health", "", &config, Some(done)).expect("health");
+    let response = health_response_with("GET", "/health", "", &config, Some(done)).expect("health");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("body").1;
     let value: serde_json::Value = serde_json::from_str(body).expect("health JSON");
@@ -1901,7 +1928,10 @@ fn head_health_answers_with_get_headers_and_no_body() {
         health_response_with("HEAD", "/health", headers, &config, None).expect("HEAD health");
     let (get_head, get_body) = get.split_once("\r\n\r\n").expect("GET head block");
     let (head_head, head_body) = head.split_once("\r\n\r\n").expect("HEAD head block");
-    assert_eq!(head_head, get_head, "HEAD must carry GET's headers verbatim");
+    assert_eq!(
+        head_head, get_head,
+        "HEAD must carry GET's headers verbatim"
+    );
     assert!(!get_body.is_empty(), "GET health has a JSON body");
     assert!(head_body.is_empty(), "HEAD health must not write a body");
 }
@@ -2053,8 +2083,7 @@ fn four_rank_fronts_answer_metrics_while_a_wave_lane_holds_dispatch() {
     let mut live_lanes = Vec::with_capacity(RANKS);
     for rank in 0..RANKS {
         let snapshot = Arc::new(MetricsSnapshot::default());
-        let text =
-            format!("# TYPE ember_requests_total counter\nember_requests_total {rank}\n");
+        let text = format!("# TYPE ember_requests_total counter\nember_requests_total {rank}\n");
         let json = format!("{{\"ember_requests_total\":{rank}}}");
         snapshot.publish(text, json);
         let published_at = snapshot.load().expect("snapshot was published").rendered_at;
@@ -2151,7 +2180,10 @@ fn four_rank_fronts_answer_metrics_while_a_wave_lane_holds_dispatch() {
                 .is_some_and(|len| len > 0),
             "rank {rank}: HEAD health lost GET's Content-Length: {head_head}"
         );
-        assert!(head_body.is_empty(), "rank {rank}: HEAD health wrote a body");
+        assert!(
+            head_body.is_empty(),
+            "rank {rank}: HEAD health wrote a body"
+        );
         assert!(
             rx.try_recv().is_err(),
             "rank {rank}: HEAD health took a dispatch slot"
@@ -2508,6 +2540,50 @@ fn deferred_metrics_snapshot_matches_eager_render_and_isolates_later_mutations()
 }
 
 #[test]
+fn deferred_metrics_scrape_invalidates_on_area02_counter_and_gauge_changes() {
+    let snapshot = Arc::new(MetricsSnapshot::default());
+    let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+    serving.metrics_snapshot = Some(Arc::clone(&snapshot));
+    serving.publish_metrics_snapshot();
+    let config = probe_config(Arc::clone(&snapshot), Vec::new());
+    let inactive = crate::engram_resident::EngramResidentCounters::default();
+
+    let first = metrics_response_with("GET", "/metrics", "", &config, inactive).expect("first");
+    assert!(
+        first.contains("\nember_prefix_guard_rejects_total 0\n"),
+        "{first}"
+    );
+    assert!(first.contains("\nember_anchors_active 0\n"), "{first}");
+
+    serving
+        .metrics
+        .prefix_guard_rejects
+        .fetch_add(2, Ordering::Relaxed);
+    serving.metrics.anchors_active.store(3, Ordering::Relaxed);
+    let second = metrics_response_with("GET", "/metrics", "", &config, inactive).expect("second");
+    assert!(
+        second.contains("\nember_prefix_guard_rejects_total 2\n"),
+        "{second}"
+    );
+    assert!(second.contains("\nember_anchors_active 3\n"), "{second}");
+    let second_json = metrics_response_with("GET", "/metrics?format=json", "", &config, inactive)
+        .expect("second json");
+    let second_value: serde_json::Value =
+        serde_json::from_str(second_json.split_once("\r\n\r\n").unwrap().1).expect("json");
+    assert_eq!(second_value["ember_prefix_guard_rejects_total"], 2);
+    assert_eq!(second_value["ember_anchors_active"], 3);
+
+    // Gauge decrease after an anchor expiry must invalidate the cached render
+    // just like a counter increase.
+    serving.metrics.anchors_active.store(1, Ordering::Relaxed);
+    let third_json = metrics_response_with("GET", "/metrics?format=json", "", &config, inactive)
+        .expect("third json");
+    let third_value: serde_json::Value =
+        serde_json::from_str(third_json.split_once("\r\n\r\n").unwrap().1).expect("json");
+    assert_eq!(third_value["ember_anchors_active"], 1);
+}
+
+#[test]
 fn metrics_scrape_reflects_live_pending_queue_depth_without_republish() {
     let snapshot = Arc::new(MetricsSnapshot::default());
     let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
@@ -2776,7 +2852,10 @@ fn discovery_routes_answer_on_front_while_dispatch_is_blocked() {
         );
         let json: serde_json::Value = serde_json::from_str(&body).expect("valid json");
         assert_eq!(json["object"], "list");
-        assert_eq!(json["data"][0]["id"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert_eq!(
+            json["data"][0]["id"],
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        );
     }
 
     // HEAD /v1/models suppresses body while keeping exact Content-Length.
@@ -2844,18 +2923,15 @@ fn discovery_routes_answer_on_front_while_dispatch_is_blocked() {
 #[test]
 fn discovery_front_respects_public_drain_gate() {
     static DRAIN_PENDING: AtomicUsize = AtomicUsize::new(0);
-    let drain: &'static super::super::drain::Drain = Box::leak(Box::new(
-        super::super::drain::Drain::new(&DRAIN_PENDING),
-    ));
+    let drain: &'static super::super::drain::Drain =
+        Box::leak(Box::new(super::super::drain::Drain::new(&DRAIN_PENDING)));
     let mut config = probe_config(Arc::default(), Vec::new());
     config.drain = drain;
     config.discovery = Some(test_discovery_snapshot(None));
 
     // Before drain: answered directly on front.
-    assert!(
-        probe_response("GET", "/v1/models", &[], "", &config)
-            .is_some_and(|r| r.starts_with("HTTP/1.1 200"))
-    );
+    assert!(probe_response("GET", "/v1/models", &[], "", &config)
+        .is_some_and(|r| r.starts_with("HTTP/1.1 200")));
     // During public drain: returns None so `hand_off` -> `refuse_draining` issues 503.
     drain.begin();
     assert!(probe_response("GET", "/v1/models", &[], "", &config).is_none());
@@ -3006,8 +3082,12 @@ fn front_epoll_handles_concurrent_burst_reuse_and_wall_clock_expiry() {
     //    registration/deregistration, slot freelist reuse, and >256 compaction.
     let total = 264usize;
     let limit = Arc::new(Limit::bounded(total + 32).unwrap());
-    let (addr, rx, _pending, _malformed) =
-        spawn_front(Arc::clone(&limit), Duration::from_secs(30), total + 32, total + 32);
+    let (addr, rx, _pending, _malformed) = spawn_front(
+        Arc::clone(&limit),
+        Duration::from_secs(30),
+        total + 32,
+        total + 32,
+    );
 
     let mut clients = Vec::with_capacity(total);
     for _ in 0..total {
@@ -3218,4 +3298,62 @@ fn a_broken_metrics_snapshot_answers_500_without_live_appends() {
         response.ends_with("metrics snapshot unavailable\n"),
         "{response}"
     );
+}
+
+#[test]
+fn metrics_snapshot_emits_live_host_tier_gauges_and_counters() {
+    let snapshot = Arc::new(MetricsSnapshot::default());
+    let tier = super::super::host_tier::HostTier::test_with_bound(64 * 1024);
+    let vmm = Arc::new(crate::session::vmm_controller::VmmTierMetrics::default());
+    snapshot.attach_vmm_tier_metrics(Arc::clone(&vmm));
+    snapshot.attach_host_tier_metrics(tier.metrics_handle());
+    snapshot.publish(
+        "ember_requests_total 7\n".to_string(),
+        r#"{"ember_requests_total":7}"#.to_string(),
+    );
+
+    let inactive = crate::engram_resident::EngramResidentCounters::default();
+    let text = snapshot
+        .render_for_scrape(false, inactive, 0)
+        .expect("snapshot published")
+        .expect("valid text");
+    assert!(text.contains("ember_host_tier_bound_bytes 65536\n"), "{text}");
+    assert!(
+        text.contains("ember_host_tier_configured_bound_bytes 65536\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ember_host_tier_headroom_trims_total 0\n"),
+        "{text}"
+    );
+
+    let json = snapshot
+        .render_for_scrape(true, inactive, 0)
+        .expect("snapshot published")
+        .expect("valid json");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid merged json");
+    assert_eq!(parsed["ember_requests_total"], 7);
+    assert_eq!(parsed["ember_host_tier_bound_bytes"], 65_536);
+    assert_eq!(parsed["ember_host_tier_configured_bound_bytes"], 65_536);
+    assert_eq!(parsed["ember_host_tier_records"], 0);
+    assert_eq!(parsed["ember_host_tier_headroom_declines_total"], 0);
+
+    // Also validate streaming JSON appends on `{}` and non-empty objects.
+    let snap = tier.metrics_handle().snapshot();
+    let appended_empty =
+        append_live_json_str("{}", inactive, Some(vmm.snapshot()), Some(snap), None);
+    let parsed_empty: serde_json::Value =
+        serde_json::from_str(&appended_empty).expect("valid json from empty base");
+    assert_eq!(parsed_empty["ember_host_tier_bound_bytes"], 65_536);
+    let appended_owned = append_live_json_owned(
+        r#"{"ember_requests_total":3}"#.to_string(),
+        inactive,
+        None,
+        Some(snap),
+        None,
+    );
+    let parsed_owned: serde_json::Value =
+        serde_json::from_str(&appended_owned).expect("valid json from owned base");
+    assert_eq!(parsed_owned["ember_requests_total"], 3);
+    assert_eq!(parsed_owned["ember_host_tier_bound_bytes"], 65_536);
 }

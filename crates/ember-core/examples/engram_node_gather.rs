@@ -1,7 +1,7 @@
 //! Does an Engram row gather get slower when the row's page-cache page sits on
 //! the other NUMA node? (david/ember#998)
 //!
-//! On Super (2-socket EPYC 72F3, all four cards on node 1) one Ember boot left
+//! On the reference host (2-socket EPYC 72F3, all four cards on node 1) one Ember boot left
 //! 57.6 GiB of the 183 GiB Engram weight-plane page cache on node 0. Decode
 //! gathers run single-threaded on the `engram-<layer>-mailbox` thread through
 //! `RowSource::stage_ids_into`, copying 256 B FP8 rows out of a read-only file
@@ -33,7 +33,7 @@
 //!    drift; shapes >= 8192 rows also time `stage_ids_parallel_into` with 2
 //!    workers. Major faults are counted per round and must be zero.
 //!
-//! Run on Super, in the builder container, after an Ember boot on
+//! Run on the reference host after an Ember boot on
 //! package-export6 left the plane pages cached:
 //!
 //! ```text

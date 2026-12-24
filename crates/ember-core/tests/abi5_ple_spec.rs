@@ -973,6 +973,46 @@ fn hybrid_engram_placement_routes_disk_tables_direct_and_warms_resident_tables()
     assert_eq!(disk_w0, expected_w0);
     assert_eq!(disk_s0, expected_s0);
 
+    // 2b. Multi-rank `SharedEngramPlanes` shares ONE scan-resistant SLRU hot
+    //     row cache across peer ranks opening the same disk-backed `FileExtent`,
+    //     so rows fetched by rank 0 hit immediately on rank 1 with zero disk I/O.
+    let shared_disk = ember_core::engram::SharedEngramPlanes::default();
+    let mut rank0_disk = ember_core::engram::EngramBootSources::open_shared_with_policy(
+        p2.as_ref(),
+        &catalog,
+        Some(&shared_disk),
+        &zero_policy,
+    )
+    .expect("rank0 shared disk open");
+    let mut rank1_disk = ember_core::engram::EngramBootSources::open_shared_with_policy(
+        p2.as_ref(),
+        &catalog,
+        Some(&shared_disk),
+        &zero_policy,
+    )
+    .expect("rank1 shared disk open");
+    rank0_disk.sources[0].stats = Default::default();
+    rank1_disk.sources[0].stats = Default::default();
+    let (r0_w, r0_s) = rank0_disk.sources[0]
+        .stage(&sample_rows)
+        .expect("rank0 disk stage");
+    assert_eq!(r0_w, expected_w0);
+    assert_eq!(r0_s, expected_s0);
+    assert!(rank0_disk.sources[0].stats.reads > 0);
+    let (r1_w, r1_s) = rank1_disk.sources[0]
+        .stage(&sample_rows)
+        .expect("rank1 shared-cache hit");
+    assert_eq!(r1_w, expected_w0);
+    assert_eq!(r1_s, expected_s0);
+    assert_eq!(
+        rank1_disk.sources[0].stats.reads, 0,
+        "peer rank must hit shared cross-rank disk SLRU cache with zero disk reads"
+    );
+    assert_eq!(
+        rank1_disk.sources[0].stats.cache_hits,
+        sample_rows.len() as u64
+    );
+
     // 3. Two-table hybrid catalog view (same table duplicated across a second
     //    synthetic source slot where table 0 is Resident/mapped and table 1 is
     //    Disk/direct): `resident::plan_with_host` MUST still plan a warm pass

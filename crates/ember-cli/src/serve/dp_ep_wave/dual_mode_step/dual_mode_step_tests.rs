@@ -548,7 +548,7 @@ fn wide_steady_build_dual_mode_report_skips_cache_index_and_lane_snapshots() {
         let pages: Vec<i32> = (0..4i32).map(|p| (i as i32) * 8 + p).collect();
         s.cached.push_back(CachedPrefix {
             key: PackageIdentity::new(PrefixIdentity {
-                tokens,
+                tokens: tokens.into(),
                 render: RenderIdentity {
                     style: 0,
                     thinking: false,
@@ -767,7 +767,7 @@ fn seed_cross_rank_source_cache(
     };
     serving.cached.push_back(crate::serve::CachedPrefix {
         key: crate::prefix_cache::PackageIdentity::new(crate::prefix_cache::PrefixIdentity {
-            tokens: assignment.announcement.prompt_tokens[..hyd.hit_tokens].to_vec(),
+            tokens: assignment.announcement.prompt_tokens[..hyd.hit_tokens].into(),
             render: crate::prefix_cache::RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -2324,7 +2324,7 @@ fn make_transfer_test_cached_entry(
     let stored_pages = pages.len();
     crate::serve::CachedPrefix {
         key: PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,

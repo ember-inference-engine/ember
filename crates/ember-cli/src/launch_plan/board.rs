@@ -8,16 +8,6 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Two-stage bounded adaptive spin before parking on the condvar, shaped by
-/// the board's [`ember_cuda::SpinBudget`] (200 µs tight / 1 ms total):
-/// 1. Tight `spin_loop` up to `spin.tight` catches lockstep arrivals on
-///    dedicated TP cores in nanoseconds with zero syscalls.
-/// 2. Cooperative `yield_now` up to `spin.total` avoids burning CPU on
-///    oversubscribed cores while re-syncing cleanly after a brief preemption
-///    instead of falling into a sustained futex-convoy loop.
-///
-/// The tight phase reads the clock once every `SPIN_CHECK_STRIDE` iterations.
-const SPIN_CHECK_STRIDE: u32 = 32;
 const INLINE_WATCH_CAP: usize = 16;
 
 /// Lock-free 2-bank fast-path word layout (`BoardFastState::word`):
@@ -800,12 +790,8 @@ impl<R, P> PlanBoard<R, P> {
             return Ok(FastAttempt::Fallback(report));
         }
 
-        let mut spin_started = false;
-        let mut tight_until = entered;
-        let mut spin_until = entered;
-        let mut iter = 0u32;
-        let mut yielding = false;
-        let mut start_event = 0u64;
+        let mut key_wait = None;
+        let spin_enabled = !self.spin.is_zero() && !self.timeout.is_zero();
         let word = loop {
             let w = self.fast.word.load(Ordering::Acquire);
             if w == 0 || (w & FAST_FLAG_SEALED) != 0 {
@@ -819,38 +805,15 @@ impl<R, P> PlanBoard<R, P> {
             if active_key == key {
                 break w;
             }
-            if key == active_key.saturating_add(1)
-                && !self.spin.is_zero()
-                && !self.timeout.is_zero()
-            {
-                if !spin_started {
-                    spin_started = true;
-                    start_event = self.fast.event_seq.load(Ordering::Acquire);
-                    tight_until = (entered + self.spin.tight).min(deadline);
-                    spin_until = (entered + self.spin.total).min(deadline);
-                }
-                if self.fast.event_seq.load(Ordering::Acquire) != start_event {
+            if key > 0 && active_key == key - 1 && spin_enabled {
+                let (start_event, backoff) = key_wait.get_or_insert_with(|| {
+                    (
+                        self.fast.event_seq.load(Ordering::Acquire),
+                        self.spin.backoff(entered, deadline),
+                    )
+                });
+                if self.fast.event_seq.load(Ordering::Acquire) != *start_event || !backoff() {
                     return Ok(FastAttempt::Fallback(report));
-                }
-                if yielding {
-                    if Instant::now() >= spin_until {
-                        return Ok(FastAttempt::Fallback(report));
-                    }
-                    std::thread::yield_now();
-                } else {
-                    iter = iter.wrapping_add(1);
-                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                        let t = Instant::now();
-                        if t >= spin_until {
-                            return Ok(FastAttempt::Fallback(report));
-                        }
-                        if t >= tight_until {
-                            yielding = true;
-                            std::thread::yield_now();
-                            continue;
-                        }
-                    }
-                    std::hint::spin_loop();
                 }
                 continue;
             }
@@ -1010,10 +973,7 @@ impl<R, P> PlanBoard<R, P> {
         }
 
         let start_event = self.fast.event_seq.load(Ordering::Acquire);
-        let tight_until = (entered + self.spin.tight).min(deadline);
-        let spin_until = (entered + self.spin.total).min(deadline);
-        let mut iter = 0u32;
-        let mut yielding = false;
+        let mut backoff = self.spin.backoff(entered, deadline);
         loop {
             let ready = bank.plan_ready.load(Ordering::Acquire);
             if ready == PLAN_FAST_READY {
@@ -1073,29 +1033,11 @@ impl<R, P> PlanBoard<R, P> {
                 self.record_split(rank, entered, decided, now);
                 return Ok(FastAttempt::Done(plan));
             }
-            if ready == PLAN_ESCALATED || self.fast.event_seq.load(Ordering::Acquire) != start_event
+            if ready == PLAN_ESCALATED
+                || self.fast.event_seq.load(Ordering::Acquire) != start_event
+                || !backoff()
             {
                 return Ok(FastAttempt::EscalatedSubmitted);
-            }
-            if yielding {
-                if Instant::now() >= spin_until {
-                    return Ok(FastAttempt::EscalatedSubmitted);
-                }
-                std::thread::yield_now();
-            } else {
-                iter = iter.wrapping_add(1);
-                if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                    let t = Instant::now();
-                    if t >= spin_until {
-                        return Ok(FastAttempt::EscalatedSubmitted);
-                    }
-                    if t >= tight_until {
-                        yielding = true;
-                        std::thread::yield_now();
-                        continue;
-                    }
-                }
-                std::hint::spin_loop();
             }
         }
     }
@@ -1456,42 +1398,17 @@ impl<R, P> PlanBoard<R, P> {
                         if can_spin {
                             let start_event = self.fast.event_seq.load(Ordering::Acquire);
                             drop(state);
-                            let now = Instant::now();
-                            let tight_until = (now + self.spin.tight).min(deadline);
-                            let spin_until = (now + self.spin.total).min(deadline);
-                            let mut iter = 0u32;
-                            let mut yielding = false;
                             let target_fast = if key < MAX_FAST_KEY {
                                 encode_fast_key(key)
                             } else {
                                 0
                             };
-                            while self.fast.round_readers.load(Ordering::Acquire) < self.degree
-                                && (target_fast == 0
-                                    || self.fast.word.load(Ordering::Acquire) != target_fast)
-                                && self.fast.event_seq.load(Ordering::Acquire) == start_event
-                            {
-                                if yielding {
-                                    if Instant::now() >= spin_until {
-                                        break;
-                                    }
-                                    std::thread::yield_now();
-                                } else {
-                                    iter = iter.wrapping_add(1);
-                                    if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                                        let t = Instant::now();
-                                        if t >= spin_until {
-                                            break;
-                                        }
-                                        if t >= tight_until {
-                                            yielding = true;
-                                            std::thread::yield_now();
-                                            continue;
-                                        }
-                                    }
-                                    std::hint::spin_loop();
-                                }
-                            }
+                            self.spin.spin(Instant::now(), deadline, || {
+                                self.fast.round_readers.load(Ordering::Acquire) >= self.degree
+                                    || (target_fast != 0
+                                        && self.fast.word.load(Ordering::Acquire) == target_fast)
+                                    || self.fast.event_seq.load(Ordering::Acquire) != start_event
+                            });
                             if !retried_fast
                                 && target_fast != 0
                                 && self.fast.word.load(Ordering::Acquire) == target_fast
@@ -1774,37 +1691,10 @@ impl<R, P> PlanBoard<R, P> {
             {
                 let start_event = self.fast.event_seq.load(Ordering::Acquire);
                 drop(state);
-                let tight_until = (entered + self.spin.tight).min(deadline);
-                let spin_until = (entered + self.spin.total).min(deadline);
-                let mut iter = 0u32;
-                let mut yielding = false;
-                loop {
-                    if self.slots[rank].ready_seq.load(Ordering::Acquire) == round_seq
+                self.spin.spin(entered, deadline, || {
+                    self.slots[rank].ready_seq.load(Ordering::Acquire) == round_seq
                         || self.fast.event_seq.load(Ordering::Acquire) != start_event
-                    {
-                        break;
-                    }
-                    if yielding {
-                        if Instant::now() >= spin_until {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    } else {
-                        iter = iter.wrapping_add(1);
-                        if (iter & (SPIN_CHECK_STRIDE - 1)) == 0 {
-                            let t = Instant::now();
-                            if t >= spin_until {
-                                break;
-                            }
-                            if t >= tight_until {
-                                yielding = true;
-                                std::thread::yield_now();
-                                continue;
-                            }
-                        }
-                        std::hint::spin_loop();
-                    }
-                }
+                });
                 state = self.lock();
             }
         }
@@ -2464,6 +2354,82 @@ mod board_tests {
         assert!(board.parks(0) >= 1, "the early submitter parked");
         assert_eq!(board.parks(1), 0, "the last arrival never parks");
         assert_eq!(board.parks(9), 0, "an out-of-range rank reads 0");
+    }
+
+    fn armed_sum_board(spin: SpinBudget) -> Arc<PlanBoard<u64, u64>> {
+        let board = PlanBoard::with_spin(
+            2,
+            Duration::from_secs(30),
+            |reports: &[u64]| reports.iter().sum::<u64>(),
+            None,
+            spin,
+        );
+        std::thread::scope(|s| {
+            let early = s.spawn(|| board.report(0, 1, 1));
+            assert_eq!(*board.report(1, 1, 2).unwrap(), 3);
+            assert_eq!(*early.join().unwrap().unwrap(), 3);
+        });
+        assert_eq!(board.fast.word.load(Ordering::Acquire), encode_fast_key(2));
+        board
+    }
+
+    /// Abort an already submitted fast report, not a future arrival.
+    #[test]
+    fn fast_path_abort_wakes_plan_ready_spinner() {
+        let board = armed_sum_board(SpinBudget::from_us(0, 10_000_000));
+        let peer = {
+            let b = Arc::clone(&board);
+            std::thread::spawn(move || b.report(1, 2, 20))
+        };
+        let wait_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some((key, missing)) = board.pending_round() {
+                if key == 2 && missing.as_slice() == [0] {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "rank 1 did not reach the fast plan-ready spin"
+            );
+            std::thread::yield_now();
+        }
+        board.abort("test abort");
+        let err = peer.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the launch plan aborted: test abort"),
+            "{err}"
+        );
+        assert!(!err.is::<PlanTimeout>());
+        let late = board.report(0, 2, 10).unwrap_err();
+        assert_eq!(late.to_string(), err.to_string());
+    }
+
+    /// Force expiry after an armed fast bank escalates to the parked path.
+    #[test]
+    fn fast_path_spin_respects_wall_deadline() {
+        let board = armed_sum_board(SpinBudget::from_us(500, 1_000));
+        let before = board.parks(0);
+        let peer = {
+            let board = Arc::clone(&board);
+            std::thread::spawn(move || board.report(0, 2, 10))
+        };
+        // wait_for_parked seals the fast bank, so observe the park counter
+        // directly instead of changing the path being tested.
+        let guard = Instant::now() + Duration::from_secs(30);
+        while board.parks(0) == before {
+            assert!(Instant::now() < guard, "rank 0 never parked");
+            std::thread::yield_now();
+        }
+        board.expire_wall_deadline_at(2);
+        let err = peer.join().unwrap().unwrap_err();
+        assert_eq!(board.wall_deadline_expiries(), 1);
+        assert!(err.is::<PlanTimeout>(), "expected PlanTimeout, got {err}");
+        assert!(
+            !board.is_aborted(),
+            "a timed-out wave must not abort the board"
+        );
     }
 
     #[test]

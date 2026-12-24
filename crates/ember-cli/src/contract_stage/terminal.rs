@@ -20,6 +20,27 @@ use super::*;
 /// admitted terminal export is a contract-3 export that relies on this default.
 pub(crate) const TERMINAL_PREFILL_MIN_TOKENS: usize = 129;
 
+/// A terminal alternate is an atomic substitution for the last sampling
+/// window, not a prefix offer. It cannot borrow unused rows from a larger
+/// shared token buffer.
+pub(super) fn check_coexec_terminal_window(
+    name: &str,
+    start: usize,
+    rows: usize,
+    prompt_len: usize,
+    sample: bool,
+) -> Result<()> {
+    if let Some(cap) = ember_core::contract::coexec_terminal_prefill_capacity(name) {
+        anyhow::ensure!(
+            sample
+                && start.checked_add(rows) == Some(prompt_len)
+                && (TERMINAL_PREFILL_MIN_TOKENS..=cap).contains(&rows),
+            "{name}: expected a complete sampling terminal window of {TERMINAL_PREFILL_MIN_TOKENS}..={cap} tokens"
+        );
+    }
+    Ok(())
+}
+
 /// Re-cut every multi-chunk prefill segment of a terminal export the upstream
 /// way: encoder-only `prefill<cap>` chunks, then one terminal chunk.
 ///
@@ -59,6 +80,7 @@ pub(super) fn defer_to_terminal_indexed(
     }
     let is_prefill = |name: &str, window: Option<(usize, usize)>| {
         window.is_some()
+            && !crate::prefill_policy::is_coexec_terminal_prefill(name)
             && graphs_by_name
                 .get(name)
                 .is_some_and(|graph| kind::is_prefill(graph.kind))
@@ -202,7 +224,10 @@ fn recut_segment<'a>(
     names: &[String],
     windows: &[Option<(usize, usize)>],
 ) -> Option<Vec<(&'a str, (usize, usize))>> {
-    if names.len() < 2 {
+    // An explicitly chosen CP4 closing launch cannot be recut as a serial twin.
+    if names.len() < 2
+        || crate::prefill_policy::cp4_terminal_prefill_capacity(names.last()?).is_some()
+    {
         return None;
     }
     let start = windows[0]?.0;
@@ -268,6 +293,7 @@ pub(super) fn defer_to_terminal_cached(
     }
     let is_prefill = |name: &str, window: Option<(usize, usize)>| {
         window.is_some()
+            && !crate::prefill_policy::is_coexec_terminal_prefill(name)
             && cache
                 .graph_index(name)
                 .is_some_and(|idx| kind::is_prefill(graphs[idx].kind))
@@ -310,7 +336,10 @@ fn recut_segment_cached<'a>(
     names: &[String],
     windows: &[Option<(usize, usize)>],
 ) -> Option<Vec<(&'a str, (usize, usize))>> {
-    if names.len() < 2 {
+    // An explicitly chosen CP4 closing launch cannot be recut as a serial twin.
+    if names.len() < 2
+        || crate::prefill_policy::cp4_terminal_prefill_capacity(names.last()?).is_some()
+    {
         return None;
     }
     let start = windows[0]?.0;

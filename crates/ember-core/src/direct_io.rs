@@ -225,6 +225,43 @@ impl DirectReader {
         self.block
     }
 
+    /// Raw descriptor, direct-I/O flag, and logical block size for crate-internal
+    /// batched positional reads (such as Engram's `io_uring` / parallel `O_DIRECT`
+    /// row gatherer).
+    #[cfg(unix)]
+    pub(crate) fn active_raw_fd_and_direct(&self) -> (std::os::unix::io::RawFd, bool, usize) {
+        use std::os::unix::io::AsRawFd;
+        match self.direct.as_ref() {
+            Some(file) => (file.as_raw_fd(), true, self.block),
+            None => (self.buffered.as_raw_fd(), false, self.block),
+        }
+    }
+
+    /// Account for a crate-internal batched read in [`Self::io_stats`].
+    pub(crate) fn record_io_stats(&mut self, requested: u64, fetched: u64) {
+        self.stats.requested = self.stats.requested.saturating_add(requested);
+        self.stats.fetched = self.stats.fetched.saturating_add(fetched);
+    }
+
+    /// Handle an `O_DIRECT` error observed by a crate-internal batched reader
+    /// using the exact same policy as [`Self::read_exact_at`]: under
+    /// [`DirectIoMode::Auto`], an unsupported-direct errno drops the direct
+    /// handle, warns once per path, and returns `Ok(())` so the caller can
+    /// retry buffered; any other error or [`DirectIoMode::Required`] returns
+    /// `Err(err)`.
+    #[cfg(unix)]
+    pub(crate) fn fallback_direct_if_auto(&mut self, err: io::Error) -> io::Result<()> {
+        if self.direct.is_some() && is_unsupported(&err) && self.mode != DirectIoMode::Required {
+            self.direct = None;
+            let reason = err.to_string();
+            warn_auto_fallback(&self.path, &reason);
+            self.fallback_reason = Some(reason);
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
     /// Positional read that fills `out` exactly.
     ///
     /// Uses `O_DIRECT` + `pread` when offset, length and buffer address permit,

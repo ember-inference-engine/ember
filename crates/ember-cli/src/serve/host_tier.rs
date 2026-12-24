@@ -46,10 +46,14 @@
 //! freed payloads kept for later parks are charged to the same bound, and those
 //! spares are freed before any image.
 
+use super::session_reclaim::SessionKey;
 use super::*;
+mod headroom;
+mod metrics;
 mod policy;
 mod record_index;
 mod restore_rate;
+mod session_purge;
 mod shadow;
 mod shared;
 use crate::session::host_transfer::{
@@ -58,6 +62,13 @@ use crate::session::host_transfer::{
 };
 use crate::session::KvPlane;
 use anyhow::{Context, Result};
+#[cfg(test)]
+pub(crate) use headroom::usable_after_pending;
+pub(crate) use headroom::usable_host_bytes;
+pub(crate) use metrics::{
+    append_host_tier_metrics_json_fields, append_host_tier_metrics_text,
+    insert_host_tier_metrics_json, HostTierMetrics, HostTierMetricsSnapshot,
+};
 use policy::*;
 use record_index::*;
 use shared::*;
@@ -138,18 +149,15 @@ struct HostRecord {
     /// DP-EP [`SharedHostTier`] for an in-flight peer restore (not owned by
     /// this rank's local `records` deque).
     peer_sourced: bool,
+    /// Explicit session that owned the parked checkpoint, carried across
+    /// host-tier/shared restores for `DELETE` reclamation and re-attach.
+    session: Option<SessionKey>,
 }
 
 impl HostRecord {
     /// The packed image length, as reported to journals and receipts.
     fn image_bytes(&self) -> u64 {
         self.image.bytes() as u64
-    }
-
-    /// Host bytes charged to the bound: the payload allocation, which a
-    /// recycled buffer may hold above the packed length, plus metadata.
-    fn bytes(&self) -> u64 {
-        (self.image.footprint() as u64).saturating_add(metadata_bytes(&self.meta))
     }
 
     /// Reclaim the underlying heap payload for spare recycling when this
@@ -386,6 +394,10 @@ struct PendingRestore {
     last_round: Option<u64>,
     started: Instant,
     journal: Option<RestoreJournal>,
+    /// Session DELETE marked this ticket for discard after its fenced paced
+    /// DMA; it must never publish a resident checkpoint. A Full backing a
+    /// surviving Delta may still be needed in host storage.
+    cancelled: bool,
     /// The end of the last fenced work; the gap to the next call is the
     /// inter-round wait this ticket paid.
     last_touch: Instant,
@@ -556,36 +568,6 @@ fn restore_stage_fields(
     )
 }
 
-/// The process's usable host memory: `MemAvailable` capped by the cgroup v2
-/// hierarchy's reclaimable headroom (which already counts the inactive page
-/// cache), less the snapshot-overflow host rows a rank registered but has not
-/// pinned yet ([`usable_after_pending`]). `None` when unreadable or under a
-/// cgroup v1 limit, which is invisible in `MemAvailable`: a cgroup OOM kill
-/// is not a recoverable allocation failure, so callers fail closed, exactly
-/// as the warm lock does.
-pub(crate) fn usable_host_bytes() -> Option<u64> {
-    let host = ember_core::engram::resident::HostMemory::read();
-    let reading = match host.cgroup {
-        ember_core::engram::resident::CgroupHeadroom::Unlimited => host.available,
-        ember_core::engram::resident::CgroupHeadroom::Limited(headroom) => {
-            host.available.map(|available| available.min(headroom))
-        }
-        ember_core::engram::resident::CgroupHeadroom::Unknown => None,
-    };
-    usable_after_pending(reading, super::snapshot_overflow::pending_host_pin_bytes())
-}
-
-/// A usable-memory `reading` less the `pending` bytes of overflow host rows
-/// whose pin waits on the Engram warm (`EMBER_ENGRAM_PLACEMENT=cards`). The
-/// memory still reads free until the pin lands, so a host session tier that
-/// sized itself first would budget the same bytes twice. The boot's own
-/// sizing read ([`super::snapshot_overflow::boot_host_overflow_rows`]) runs
-/// before any rank registers its rows, so it sees `pending == 0`. Saturates
-/// at zero; no reading stays no reading.
-pub(crate) fn usable_after_pending(reading: Option<u64>, pending: u64) -> Option<u64> {
-    reading.map(|reading| reading.saturating_sub(pending))
-}
-
 /// One paced host-tier H2D slice enqueued onto `HostTransfer::write_stream`
 /// inside an active GPU decode shadow, awaiting its terminal fence right after
 /// the serving stream completes.
@@ -633,13 +615,8 @@ struct ActivePrepark {
     meta: CachedPrefix,
     pages_kind: RecordPages,
     backing_key: Option<BackingStoreKey>,
+    session: Option<SessionKey>,
     cursor: GatherCursor,
-}
-
-impl ActivePrepark {
-    fn bytes(&self) -> u64 {
-        (self.cursor.footprint() as u64).saturating_add(metadata_bytes(&self.meta))
-    }
 }
 
 /// One shadow-overlapped D2H pre-park slice submitted onto
@@ -694,20 +671,29 @@ pub(crate) struct HostTier {
     spares_bytes: u64,
     transfer: Option<HostTransfer>,
     precreated_handles: Option<HostTransferHandles>,
-    /// Per-rank byte bound, resolved once from host memory and the world
-    /// degree. `None` means no useful budget or a failed probe.
+    /// Per-rank static byte ceiling resolved from host memory and world degree.
     bound: Option<u64>,
+    /// Live per-rank ceiling enforced after OS headroom sampling.
+    effective_bound: Option<u64>,
     probed: bool,
+    live_headroom: bool,
+    live_reserve_bytes: u64,
+    live_degree: usize,
+    headroom_sampled_at: Option<Instant>,
+    last_probe_retry: Option<Instant>,
     /// A record removed for a tentative restore still occupies host memory;
     /// charge it until the restore commits or rolls back.
     inflight_bytes: u64,
     /// The next record id. Ids only order records within this boot.
     next_id: u64,
-    /// Bytes copied into the host store so far and bytes written back to a
-    /// fresh device placement.
     parked: u64,
+    parked_bytes_total: u64,
     restored: u64,
+    restored_bytes_total: u64,
     dropped: u64,
+    headroom_trims: u64,
+    headroom_declines: u64,
+    metrics: Arc<HostTierMetrics>,
     /// Count of `park_one_victim` promotions satisfied in O(1) from `preparked`.
     prepark_hits: u64,
     /// Whether this boot has the same-process rank world a step-0 admission
@@ -767,7 +753,7 @@ pub(crate) struct HostTier {
     /// O(1) pending restore counts per origin `(total, local_non_peer, full)`.
     pending_origin_counts: Digest32Map<(u32, u32, u32)>,
     /// O(1) exact refcount of `Delta` records in `records` + `preparked` +
-    /// `pending` referencing each `base_origin`.
+    /// non-cancelled `pending` referencing each `base_origin`.
     delta_base_counts: Digest32Map<u32>,
     /// Count of `RecordPages::Delta` entries currently in `records` so
     /// `prune_orphaned_deltas` exits in O(1) when zero deltas exist.
@@ -827,12 +813,23 @@ impl HostTier {
             transfer: None,
             precreated_handles: None,
             bound: None,
+            effective_bound: None,
             probed: false,
+            live_headroom: false,
+            live_reserve_bytes: 0,
+            live_degree: 1,
+            headroom_sampled_at: None,
+            last_probe_retry: None,
             inflight_bytes: 0,
             next_id: 0,
             parked: 0,
+            parked_bytes_total: 0,
             restored: 0,
+            restored_bytes_total: 0,
             dropped: 0,
+            headroom_trims: 0,
+            headroom_declines: 0,
+            metrics: Arc::new(HostTierMetrics::default()),
             prepark_hits: 0,
             vote_scope,
             pending: VecDeque::new(),
@@ -1037,13 +1034,14 @@ impl HostTier {
             shared.unregister_owner(self.owner_id);
         }
         self.precreated_handles = None;
-        let Some(transfer) = self.transfer.take() else {
-            return;
-        };
+        let transfer = self.transfer.take();
+        self.sync_metrics();
         if stopping {
-            // cuMemFreeHost is unbounded. Process exit reclaims the
-            // pinned window along with the other stopped CUDA owners.
-            std::mem::forget(transfer);
+            if let Some(transfer) = transfer {
+                // cuMemFreeHost is unbounded. Process exit reclaims the
+                // pinned window along with the other stopped CUDA owners.
+                std::mem::forget(transfer);
+            }
         }
     }
 }
@@ -1118,7 +1116,7 @@ impl HostTier {
         }
         if rec.pages_kind == RecordPages::Full {
             entry.2 += 1;
-        } else {
+        } else if !ticket.cancelled() {
             self.index_delta_base_inc(rec.pages_kind);
         }
     }
@@ -1140,7 +1138,7 @@ impl HostTier {
         if remove {
             self.pending_origin_counts.remove(&rec.origin);
         }
-        if rec.pages_kind != RecordPages::Full {
+        if rec.pages_kind != RecordPages::Full && !ticket.cancelled() {
             self.index_delta_base_dec(rec.pages_kind);
         }
     }
@@ -1237,12 +1235,14 @@ impl HostTier {
         self.records_bytes = self.records_bytes.saturating_add(record.bytes());
         self.index_record_added(&record);
         self.records.push_front(record);
+        self.sync_metrics();
     }
 
     fn pop_record_back(&mut self) -> Option<HostRecord> {
         let record = self.records.pop_back()?;
         self.records_bytes = self.records_bytes.saturating_sub(record.bytes());
         self.index_record_removed(&record);
+        self.sync_metrics();
         Some(record)
     }
 
@@ -1274,6 +1274,7 @@ impl HostTier {
         let record = self.records.remove_slot(slot)?;
         self.records_bytes = self.records_bytes.saturating_sub(record.bytes());
         self.index_record_removed(&record);
+        self.sync_metrics();
         Some(record)
     }
 
@@ -1289,6 +1290,7 @@ impl HostTier {
         self.preparked.push_back(entry);
         self.preparked_gen = self.preparked_gen.wrapping_add(1);
         self.last_pruned_cached = None;
+        self.sync_metrics();
     }
 
     fn push_preparked_with_slot(&mut self, seq: u64, slot: i64, record: HostRecord) {
@@ -1307,6 +1309,7 @@ impl HostTier {
         self.preparked_slot_hints.remove(&entry.seq);
         self.preparked_gen = self.preparked_gen.wrapping_add(1);
         self.last_pruned_cached = None;
+        self.sync_metrics();
         Some(entry.record)
     }
 
@@ -1317,6 +1320,7 @@ impl HostTier {
         self.preparked_slot_hints.remove(&entry.seq);
         self.preparked_gen = self.preparked_gen.wrapping_add(1);
         self.last_pruned_cached = None;
+        self.sync_metrics();
         Some(entry.record)
     }
 
@@ -1330,10 +1334,10 @@ impl HostTier {
             .any(|entry| entry.record.origin == origin)
     }
 
-    /// Free the lowest-priority (most distant victim, back of deque) pre-parked
-    /// image and return its payload buffer, preferring entries not referenced
-    /// as a delta base. Never increments `dropped`.
-    fn free_one_preparked(&mut self, protected_base: Option<[u8; 32]>) -> Option<Vec<u8>> {
+    /// Remove the lowest-priority (most distant victim, back of deque)
+    /// pre-parked image and return the removed record, preferring entries not
+    /// referenced as a delta base. Never increments `dropped`.
+    fn free_one_preparked(&mut self, protected_base: Option<[u8; 32]>) -> Option<HostRecord> {
         let idx = (0..self.preparked.len())
             .rev()
             .find(|&idx| {
@@ -1348,13 +1352,13 @@ impl HostTier {
                 })
             })
             .or_else(|| self.preparked.len().checked_sub(1))?;
-        let record = self.remove_preparked_at(idx)?;
-        record.try_into_payload()
+        self.remove_preparked_at(idx)
     }
 
     fn set_active_prepark(&mut self, active: ActivePrepark) {
         self.active_prepark_bytes = active.bytes();
         self.active_prepark = Some(active);
+        self.sync_metrics();
     }
 
     /// Abort any in-progress shadow pre-park, releasing `active_prepark_bytes`.
@@ -1368,8 +1372,10 @@ impl HostTier {
             if let Some(payload) = payload {
                 self.recycle_payload(payload);
             }
+            self.sync_metrics();
             None
         } else {
+            self.sync_metrics();
             payload
         }
     }
@@ -1458,131 +1464,6 @@ impl HostTier {
         ));
     }
 
-    fn charged_bytes(&self) -> u64 {
-        let staging = self
-            .transfer
-            .as_ref()
-            .map_or(0, |transfer| transfer.bounded_pinned_bytes() as u64);
-        let unleased_pinned = self
-            .transfer
-            .as_ref()
-            .map_or(0, |transfer| transfer.pinned_pool_unleased_bytes() as u64);
-        self.record_bytes()
-            .saturating_add(self.preparked_bytes_checked())
-            .saturating_add(self.active_prepark_bytes)
-            .saturating_add(self.spares_bytes)
-            .saturating_add(staging)
-            .saturating_add(unleased_pinned)
-            .saturating_add(self.inflight_bytes)
-    }
-
-    /// Reclaim up to `target_bytes` of completely idle pinned slabs back to the
-    /// OS when host-tier budget pressure requires shrinking `total_pinned_bytes()`.
-    fn trim_idle_pinned(&self, target_bytes: u64) -> u64 {
-        if target_bytes == 0 {
-            return 0;
-        }
-        let target = usize::try_from(target_bytes).unwrap_or(usize::MAX);
-        self.transfer
-            .as_ref()
-            .map_or(0, |transfer| transfer.trim_idle_pinned_slabs(target) as u64)
-    }
-
-    /// Non-mutating feasibility check mirroring [`Self::ensure_room_preserving`]'s
-    /// fixed-floor check so `park_one_victim` does not register a doomed
-    /// in-flight `SharedHostTier` claim for an image that can never fit `bound`.
-    fn can_fit_park(&self, payload: u64, meta: u64) -> bool {
-        let Some(bound) = self.bound else {
-            return false;
-        };
-        let staging = self
-            .transfer
-            .as_ref()
-            .map_or(0, |transfer| transfer.bounded_pinned_bytes() as u64);
-        let unleased_pinned = self
-            .transfer
-            .as_ref()
-            .map_or(0, |transfer| transfer.pinned_pool_unleased_bytes() as u64);
-        let reclaimable_pinned = self.transfer.as_ref().map_or(0, |transfer| {
-            transfer.pinned_pool_reclaimable_bytes() as u64
-        });
-        let fixed = self
-            .inflight_bytes
-            .saturating_add(staging)
-            .saturating_add(unleased_pinned.saturating_sub(reclaimable_pinned));
-        fixed.saturating_add(payload).saturating_add(meta) <= bound
-    }
-
-    /// Keep a dropped image's payload for a later park when it fits the spare
-    /// limits and the tier's bound; otherwise free it.
-    fn recycle_payload(&mut self, payload: Vec<u8>) {
-        let capacity = payload.capacity() as u64;
-        let keep = capacity > 0
-            && self.spares.len() < MAX_SPARE_BUFFERS
-            && self.spares_bytes.saturating_add(capacity) <= MAX_SPARE_BYTES
-            && self
-                .bound
-                .is_some_and(|bound| self.charged_bytes().saturating_add(capacity) <= bound);
-        if keep {
-            self.spares_bytes = self.spares_bytes.saturating_add(capacity);
-            self.spares.push(payload);
-        }
-    }
-
-    /// Drop a record that is no longer charged, unregistering it from the
-    /// shared DP-EP directory first so single-owner `Arc::try_unwrap` can keep
-    /// its payload as a warm spare when it fits.
-    fn recycle_record(&mut self, record: HostRecord) {
-        self.unregister_shared_if_absent(&record);
-        if let Some(payload) = record.try_into_payload() {
-            self.recycle_payload(payload);
-        }
-    }
-
-    /// Take the smallest spare that may carry a `need`-byte image under
-    /// [`spare_fits`]. The returned buffer is no longer charged.
-    fn take_spare(&mut self, need: usize) -> Option<Vec<u8>> {
-        let index = self
-            .spares
-            .iter()
-            .enumerate()
-            .filter(|(_, spare)| spare_fits(spare.capacity(), need))
-            .min_by_key(|(_, spare)| spare.capacity())
-            .map(|(index, _)| index)?;
-        let spare = self.spares.swap_remove(index);
-        self.spares_bytes = self.spares_bytes.saturating_sub(spare.capacity() as u64);
-        Some(spare)
-    }
-
-    /// Free the largest spare. Returns whether one was freed.
-    fn free_spare(&mut self) -> bool {
-        let Some(index) = self
-            .spares
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, spare)| spare.capacity())
-            .map(|(index, _)| index)
-        else {
-            return false;
-        };
-        let spare = self.spares.swap_remove(index);
-        self.spares_bytes = self.spares_bytes.saturating_sub(spare.capacity() as u64);
-        true
-    }
-
-    /// Resolve the per-rank bound from the process's usable host memory. One
-    /// read, on the first pressure event; [`usable_host_bytes`] halved for
-    /// serving, capped at [`WORLD_HOST_TIER_CAP_BYTES`] (256 GiB) across the
-    /// world, and divided evenly among ranks.
-    fn resolve_bound(&mut self, degree: usize) -> Option<u64> {
-        if self.probed {
-            return self.bound;
-        }
-        self.probed = true;
-        self.bound = resolve_per_rank_tier_bound(usable_host_bytes(), degree);
-        self.bound
-    }
-
     /// A CPU fixture: a real image with a real shape, inserted under a known
     /// bound. The host tier's tests use it to exercise budget and candidate
     /// bookkeeping without a device.
@@ -1633,9 +1514,10 @@ impl HostTier {
             pages_kind,
             backing_key,
             peer_sourced: false,
+            session: None,
         };
         let bytes = record.bytes();
-        let Some(bound) = self.bound else {
+        let Some(bound) = self.active_bound() else {
             return 0;
         };
         if self.charged_bytes().saturating_add(bytes) > bound {
@@ -1652,7 +1534,9 @@ impl HostTier {
     fn with_bound(bound: u64) -> Self {
         let mut tier = Self::new(true);
         tier.bound = Some(bound);
+        tier.effective_bound = Some(bound);
         tier.probed = true;
+        tier.sync_metrics();
         tier
     }
 
@@ -1697,6 +1581,7 @@ impl HostTier {
             self.precreated_handles,
         )?);
         self.precreated_handles = None;
+        self.sync_metrics();
         Ok(true)
     }
 
@@ -1721,7 +1606,7 @@ impl HostTier {
         meta: u64,
         protected_base: Option<[u8; 32]>,
     ) -> Option<Option<Vec<u8>>> {
-        let bound = self.bound?;
+        let bound = self.active_bound()?;
         let staging = self
             .transfer
             .as_ref()
@@ -1767,15 +1652,17 @@ impl HostTier {
             if self.trim_idle_pinned(deficit) > 0 {
                 continue;
             }
-            if let Some(freed) = self.free_one_preparked(protected_base) {
-                let reuse = buffer.is_none()
-                    && need.is_some_and(|need| spare_fits(freed.capacity(), need))
-                    && fixed
-                        .saturating_add(freed.capacity() as u64)
-                        .saturating_add(meta)
-                        <= bound;
-                if reuse {
-                    buffer = Some(freed);
+            if let Some(removed) = self.free_one_preparked(protected_base) {
+                if let Some(freed) = removed.try_into_payload() {
+                    let reuse = buffer.is_none()
+                        && need.is_some_and(|need| spare_fits(freed.capacity(), need))
+                        && fixed
+                            .saturating_add(freed.capacity() as u64)
+                            .saturating_add(meta)
+                            <= bound;
+                    if reuse {
+                        buffer = Some(freed);
+                    }
                 }
                 continue;
             }
@@ -1797,6 +1684,7 @@ impl HostTier {
             // referenced `Full` shared-head base).
             let dropped = self.pop_evictable_record(protected_base)?;
             self.dropped += 1;
+            self.sync_metrics();
             self.unregister_shared_if_absent(&dropped);
             if let Some(freed) = dropped.try_into_payload() {
                 let reuse = buffer.is_none()
@@ -1822,7 +1710,7 @@ impl HostTier {
         if self.preparked.len() >= MAX_PREPARKED_RECORDS || self.active_prepark.is_some() {
             return None;
         }
-        let bound = self.bound?;
+        let bound = self.active_bound()?;
         let prepark_cap = bound / 4;
         let prepark_used = self
             .preparked_bytes
@@ -1858,6 +1746,7 @@ impl HostTier {
                 .map(|(idx, _)| idx)?;
             let spare = self.spares.swap_remove(idx);
             self.spares_bytes = self.spares_bytes.saturating_sub(spare.capacity() as u64);
+            self.sync_metrics();
             Some(spare)
         });
         let charge = buffer
@@ -1892,7 +1781,7 @@ impl HostTier {
     /// to any attached [`SharedHostTier`]), or `false` when declined because no
     /// byte bound is configured or room cannot be made.
     fn insert_record(&mut self, mut record: HostRecord) -> bool {
-        let Some(bound) = self.bound else {
+        let Some(bound) = self.active_bound() else {
             return false;
         };
         let replaced = self
@@ -2042,7 +1931,9 @@ impl HostTier {
                 continue;
             }
             let Some(oldest) = self.pop_evictable_record(protected_base) else {
-                self.dropped += 1;
+                if self.is_headroom_constrained() {
+                    self.headroom_declines = self.headroom_declines.saturating_add(1);
+                }
                 for record in replaced
                     .into_iter()
                     .chain(pruned)
@@ -2051,6 +1942,7 @@ impl HostTier {
                 {
                     self.recycle_record(record);
                 }
+                self.sync_metrics();
                 return false;
             };
             self.dropped += 1;
@@ -2061,6 +1953,7 @@ impl HostTier {
         self.next_id = self.next_id.saturating_add(1);
         record.id = self.next_id;
         self.parked += 1;
+        self.parked_bytes_total = self.parked_bytes_total.saturating_add(record.image_bytes());
         self.push_record_front(record);
         for old in replaced.into_iter().chain(pruned).chain(prepark_recycled) {
             self.recycle_record(old);
@@ -2278,6 +2171,7 @@ impl HostTier {
                 if let Some(dropped) = self.remove_record_slot(slot) {
                     self.dropped += 1;
                     self.recycle_record(dropped);
+                    self.sync_metrics();
                 }
             }
         }
@@ -2305,11 +2199,8 @@ impl HostTier {
             };
         in_records
             || self.pending.iter().any(|ticket| {
-                let meta = match ticket {
-                    PendingTicket::Queued(queued) => &queued.record.meta,
-                    PendingTicket::Active(active) => &active.record.meta,
-                };
-                is_strict_lineage_descendant(meta, entry)
+                !ticket.cancelled()
+                    && is_strict_lineage_descendant(&pending_ticket_record(ticket).meta, entry)
             })
     }
 
@@ -2327,6 +2218,7 @@ impl HostTier {
     fn take_for_restore_slot(&mut self, slot: u32) -> Option<HostRecord> {
         let record = self.remove_record_slot(slot)?;
         self.inflight_bytes = self.inflight_bytes.saturating_add(record.bytes());
+        self.sync_metrics();
         Some(record)
     }
 
@@ -2345,11 +2237,13 @@ impl HostTier {
     fn rollback_restore(&mut self, record: HostRecord) {
         self.inflight_bytes = self.inflight_bytes.saturating_sub(record.bytes());
         if record.peer_sourced {
+            self.sync_metrics();
             return;
         }
         self.records_bytes = self.records_bytes.saturating_add(record.bytes());
         self.index_record_added(&record);
         self.records.insert_by_id_desc(record);
+        self.sync_metrics();
     }
 
     /// Complete a restore: for peer-sourced DP-EP restores, skip duplicating
@@ -2362,6 +2256,9 @@ impl HostTier {
     fn commit_restore(&mut self, mut record: HostRecord) -> bool {
         self.inflight_bytes = self.inflight_bytes.saturating_sub(record.bytes());
         self.restored += 1;
+        self.restored_bytes_total = self
+            .restored_bytes_total
+            .saturating_add(record.image_bytes());
         if record.peer_sourced {
             self.peer_restored = self.peer_restored.saturating_add(1);
             let still_backed_by_peer = self.shared.as_ref().is_some_and(|shared| {
@@ -2376,14 +2273,17 @@ impl HostTier {
             });
             if still_backed_by_peer {
                 drop(record);
+                self.sync_metrics();
                 return false;
             }
             // The original parking rank evicted the image while we uploaded it:
             // adopt ownership locally if it fits without evicting other records.
             record.peer_sourced = false;
         }
-        let Some(bound) = self.bound else {
+        let _ = self.refresh_live_headroom(LIVE_HEADROOM_REFRESH_INTERVAL, record.base_origin());
+        let Some(bound) = self.active_bound() else {
             self.recycle_record(record);
+            self.sync_metrics();
             return false;
         };
         if let Some(dup) = self.take_preparked(record.origin) {
@@ -2391,6 +2291,7 @@ impl HostTier {
         }
         if self.has_local_origin(record.origin) {
             self.recycle_record(record);
+            self.sync_metrics();
             return false;
         }
         let need = record.bytes();
@@ -2409,6 +2310,7 @@ impl HostTier {
             > bound
         {
             self.recycle_record(record);
+            self.sync_metrics();
             return false;
         }
         let protected_base = record.base_origin();
@@ -2431,6 +2333,7 @@ impl HostTier {
                 continue;
             }
             self.recycle_record(record);
+            self.sync_metrics();
             return false;
         }
         self.next_id = self.next_id.saturating_add(1);
@@ -3379,6 +3282,10 @@ impl Serving {
         };
         let endpoint = entry.key.span();
         record.meta = stripped_meta(entry, origin);
+        record.session = self
+            .session_owners
+            .key_for_seq(entry.seq)
+            .or_else(|| record.session.take());
         let base_still_valid = match record.pages_kind {
             RecordPages::Full => true,
             RecordPages::Delta {
@@ -3451,7 +3358,16 @@ impl Serving {
             return;
         }
         if !self.host_tier_ready() {
+            if self.host_tier.is_activation_headroom_deferred() {
+                self.host_tier.record_headroom_decline();
+            }
             return;
+        }
+        let trimmed = self
+            .host_tier
+            .refresh_live_headroom(LIVE_HEADROOM_REFRESH_INTERVAL, None);
+        if trimmed > 0 {
+            self.host_tier.prune_orphaned_deltas(&self.cached);
         }
         if allow_sync_gather {
             self.fence_compute_stream_if_entries_hold_host_vmm(victims);
@@ -3569,6 +3485,9 @@ impl Serving {
                 .context("the host tier transfer was not prepared")?
                 .payload_bytes(gather_pages.len())?;
             if !self.host_tier.can_fit_park(payload, metadata_bytes(&meta)) {
+                if self.host_tier.is_headroom_constrained() {
+                    self.host_tier.record_headroom_decline();
+                }
                 return Ok(());
             }
         }
@@ -3670,6 +3589,9 @@ impl Serving {
             metadata_bytes(&meta),
             pages_kind.base_origin(),
         ) else {
+            if self.host_tier.is_headroom_constrained() {
+                self.host_tier.record_headroom_decline();
+            }
             return Ok(());
         };
         let source_stream = self.stream;
@@ -3723,6 +3645,7 @@ impl Serving {
             pages_kind,
             backing_key,
             peer_sourced: false,
+            session: self.session_owners.key_for_seq(entry.seq),
         };
         if self.finish_parked_record(entry, endpoint, origin, record, park_started, park_at_us) {
             if let Some(claim) = publish_claim.as_mut() {
@@ -3888,6 +3811,7 @@ impl Serving {
                 pages_kind: entry.pages_kind,
                 backing_key: Some(entry.backing_key),
                 peer_sourced: true,
+                session: entry.session.clone(),
             };
             (record, valid, image.pages())
         };
@@ -3915,6 +3839,7 @@ impl Serving {
         }
         self.host_tier.inflight_bytes =
             self.host_tier.inflight_bytes.saturating_add(record.bytes());
+        self.host_tier.sync_metrics();
         let lookup_us = elapsed_us(started, Instant::now());
         Some((record, row_bytes, lookup_us, note))
     }
@@ -3978,6 +3903,7 @@ impl Serving {
                 self.host_tier.recycle_record(record);
             }
             self.host_tier.prune_orphaned_deltas(&self.cached);
+            self.host_tier.sync_metrics();
             serve_err!(
                 "[  warn  ] Host tier. parked image {} does not match this boot's geometry or key",
                 id
@@ -3997,6 +3923,7 @@ impl Serving {
                 self.host_tier.recycle_record(record);
             }
             self.host_tier.prune_orphaned_deltas(&self.cached);
+            self.host_tier.sync_metrics();
             return None;
         }
         // A `Delta` record needs a compatible resident ancestor on GPU right
@@ -4235,6 +4162,7 @@ impl Serving {
             last_round: None,
             started,
             journal,
+            cancelled: false,
             last_touch: Instant::now(),
         })
     }
@@ -4341,6 +4269,14 @@ impl Serving {
                 return RestoreStep::Idle;
             };
 
+            if self.host_tier.pending[idx].cancelled() {
+                if let Some(PendingTicket::Active(pending)) =
+                    self.host_tier.remove_pending_ticket_at(idx)
+                {
+                    self.return_taken_pending(*pending, "session_delete");
+                }
+                continue;
+            }
             if matches!(self.host_tier.pending[idx], PendingTicket::Queued(_)) {
                 if activations >= 1 {
                     return last_step.unwrap_or(RestoreStep::Idle);
@@ -4446,6 +4382,10 @@ impl Serving {
 
     /// Publish a taken ticket and close its journal note.
     fn publish_noted_restore(&mut self, mut pending: PendingRestore) -> bool {
+        if pending.cancelled {
+            self.return_taken_pending(pending, "session_delete");
+            return false;
+        }
         let note = pending.journal.take();
         if let Some(note) = note {
             // Publication can evict or park other entries. Charge that work
@@ -4465,6 +4405,10 @@ impl Serving {
     }
 
     fn publish_host_restore(&mut self, mut pending: PendingRestore) -> bool {
+        if pending.cancelled {
+            self.return_taken_pending(pending, "session_delete");
+            return false;
+        }
         if !pending.cursor.is_done() {
             self.return_taken_pending(pending, "failed");
             return false;
@@ -4503,6 +4447,10 @@ impl Serving {
         pending: PendingRestore,
         clear_device: Option<&dyn crate::session::KvClearDevice>,
     ) -> bool {
+        if pending.cancelled {
+            self.return_taken_pending(pending, "session_delete");
+            return false;
+        }
         let publish_start = Instant::now();
         let started = pending.started;
         let first_round = pending.first_round.unwrap_or(0);
@@ -4568,6 +4516,7 @@ impl Serving {
                         &mut self.cached,
                         self.page_tokens,
                         capacity_pages,
+                        Some(&self.continuations),
                         now_ms,
                         key,
                         slot,
@@ -4613,6 +4562,7 @@ impl Serving {
                             &mut self.cached,
                             self.page_tokens,
                             capacity_pages,
+                            Some(&self.continuations),
                             now_ms,
                             key.clone(),
                             slot,
@@ -4659,6 +4609,7 @@ impl Serving {
                         &mut self.cached,
                         self.page_tokens,
                         capacity_pages,
+                        Some(&self.continuations),
                         now_ms,
                         key,
                         slot,
@@ -4747,6 +4698,7 @@ impl Serving {
             self.metrics.session_evictions +=
                 self.prefix_hook.metrics().evictions - evictions_before;
         }
+        self.reattach_restored_session(&record, slot);
         self.reserved_snapshots.remove(&slot);
         self.sync_wide_parked_checkpoints_if_dirty();
         let peer_sourced = record.peer_sourced;
@@ -4847,32 +4799,6 @@ impl Serving {
     /// The per-round upload budget derived from the pooled staging window.
     pub(crate) fn host_restore_quantum(&self) -> usize {
         self.host_tier.upload_quantum()
-    }
-
-    /// Return a ticket that was already taken from the tier: drop the row
-    /// reservation, clear and release its lease, and put the image back as a
-    /// candidate at its old age.
-    fn return_taken_pending(&mut self, pending: PendingRestore, outcome: &'static str) {
-        let PendingRestore {
-            record,
-            pinned_parent,
-            lease,
-            slot,
-            journal,
-            ..
-        } = pending;
-        self.release_pinned_parent(pinned_parent);
-        self.discard_tentative_row(slot);
-        // A first advance can enqueue copies, fail mid-slice and drain while
-        // `uploaded` is still 0 because the cursor commits only fenced bytes.
-        // The destination may therefore be dirty even when no slice completed:
-        // clear unconditionally, exactly like the synchronous scatter failure
-        // path, before the pool may grant these pages to a new owner.
-        self.rollback_fresh_lease(lease);
-        self.host_tier.rollback_restore(record);
-        if let Some(note) = journal {
-            note.finish(&mut self.cache_events, outcome);
-        }
     }
 
     /// Restore one image in this call, for callers that cannot pace the upload
@@ -4986,5 +4912,7 @@ impl Serving {
 
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod session_reclaim_tests;
 #[cfg(test)]
 mod tests;

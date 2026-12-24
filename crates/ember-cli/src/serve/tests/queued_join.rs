@@ -10,7 +10,7 @@
 //! board is asked with nothing on the stream.
 //!
 //! The fixture (measured catalogue, seeded width controller, two-rung join)
-//! follows the review reproduction at `agent-ember-tp4/ember@ad3b9062`.
+//! follows the review reproduction at commit `ad3b9062`.
 use super::*;
 use crate::contract_spec::SpecFrameOutcome;
 use crate::mtp_serve::{RoundCosts, RoundPlan, VerificationPolicy};

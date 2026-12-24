@@ -982,7 +982,13 @@ impl IncomingSink {
 /// deterministic timeline needs no real TCP pair; no production allocation is
 /// added by the test-only variant.
 pub(super) enum ClientStream {
-    Tcp(TcpStream, super::client_capture::WireBytes),
+    Tcp(
+        TcpStream,
+        super::client_capture::WireBytes,
+        #[cfg(target_os = "linux")] Option<super::keep_alive::KeepAliveRecycler>,
+    ),
+    #[cfg(target_os = "linux")]
+    Recycled,
     #[cfg(test)]
     Sink(TestSink),
 }
@@ -991,15 +997,120 @@ impl ClientStream {
     /// A production client socket. `capture` is set only when this request's
     /// public body and reply are journaled; a disabled capture writes one bool
     /// and allocates no buffer.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(super) fn tcp(stream: TcpStream, capture: bool) -> Self {
-        Self::Tcp(stream, super::client_capture::WireBytes::new(capture))
+        Self::Tcp(
+            stream,
+            super::client_capture::WireBytes::new(capture),
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tcp_reusable(
+        stream: TcpStream,
+        capture: bool,
+        recycler: Option<super::keep_alive::KeepAliveRecycler>,
+    ) -> Self {
+        Self::Tcp(
+            stream,
+            super::client_capture::WireBytes::new(capture),
+            recycler,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn wants_keep_alive(&self) -> bool {
+        matches!(self, Self::Tcp(_, _, Some(_)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_capture(&mut self, buf: &[u8]) {
+        if let Self::Tcp(_, capture, _) = self {
+            capture.written(buf, buf.len());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn write_nonblocking_wire_only(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(stream, capture, _) => {
+                use std::os::fd::AsRawFd;
+                let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+                // SAFETY: `stream` is an open socket fd and `buf` is valid for `buf.len()` bytes.
+                let n = unsafe {
+                    libc::send(
+                        stream.as_raw_fd(),
+                        buf.as_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        flags,
+                    )
+                };
+                if n >= 0 {
+                    Ok(n as usize)
+                } else {
+                    let error = std::io::Error::last_os_error();
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        capture.failed();
+                    }
+                    Err(error)
+                }
+            }
+            Self::Recycled => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client stream already recycled",
+            )),
+            #[cfg(test)]
+            Self::Sink(sink) => sink.write(buf),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn write_all_wire_only(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(stream, capture, _) => match stream.write_all(buf) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    capture.failed();
+                    Err(error)
+                }
+            },
+            Self::Recycled => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client stream already recycled",
+            )),
+            #[cfg(test)]
+            Self::Sink(sink) => sink.write_all(buf),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_keep_alive_recycle(
+        &mut self,
+    ) -> Option<(TcpStream, super::keep_alive::KeepAliveRecycler)> {
+        if !matches!(self, Self::Tcp(_, _, Some(_))) {
+            return None;
+        }
+        match std::mem::replace(self, Self::Recycled) {
+            Self::Tcp(stream, _, Some(recycler)) => Some((stream, recycler)),
+            other => {
+                *self = other;
+                None
+            }
+        }
     }
 
     /// The bytes this client received, and whether a write failed. Empty for
     /// the test sink.
     pub(super) fn take_captured(&mut self) -> (Vec<u8>, bool) {
         match self {
-            Self::Tcp(_, capture) => capture.take(),
+            Self::Tcp(_, capture, ..) => capture.take(),
+            #[cfg(target_os = "linux")]
+            Self::Recycled => (Vec::new(), false),
             #[cfg(test)]
             Self::Sink(_) => (Vec::new(), false),
         }
@@ -1009,7 +1120,9 @@ impl ClientStream {
     /// test sink.
     pub(super) fn try_clone_tcp(&self) -> Option<TcpStream> {
         match self {
-            Self::Tcp(stream, _) => stream.try_clone().ok(),
+            Self::Tcp(stream, ..) => stream.try_clone().ok(),
+            #[cfg(target_os = "linux")]
+            Self::Recycled => None,
             #[cfg(test)]
             Self::Sink(_) => None,
         }
@@ -1020,7 +1133,9 @@ impl ClientStream {
     #[cfg(unix)]
     pub(super) fn raw_tcp_fd(&self) -> Option<std::os::fd::RawFd> {
         match self {
-            Self::Tcp(stream, _) => Some(std::os::fd::AsRawFd::as_raw_fd(stream)),
+            Self::Tcp(stream, ..) => Some(std::os::fd::AsRawFd::as_raw_fd(stream)),
+            #[cfg(target_os = "linux")]
+            Self::Recycled => None,
             #[cfg(test)]
             Self::Sink(_) => None,
         }
@@ -1031,7 +1146,9 @@ impl ClientStream {
     /// write).
     pub(super) fn peer_closed(&self) -> bool {
         match self {
-            Self::Tcp(stream, _) => super::wave::peer_closed(stream),
+            Self::Tcp(stream, ..) => super::wave::peer_closed(stream),
+            #[cfg(target_os = "linux")]
+            Self::Recycled => true,
             #[cfg(test)]
             Self::Sink(_) => false,
         }
@@ -1041,9 +1158,11 @@ impl ClientStream {
     /// a relay thread or its DP-EP lane lease indefinitely.
     pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) {
         match self {
-            Self::Tcp(stream, _) => {
+            Self::Tcp(stream, ..) => {
                 let _ = stream.set_write_timeout(timeout);
             }
+            #[cfg(target_os = "linux")]
+            Self::Recycled => {}
             #[cfg(test)]
             Self::Sink(_) => {}
         }
@@ -1054,7 +1173,7 @@ impl ClientStream {
     /// `WouldBlock` and `Interrupted` are NOT marked as capture failures.
     pub(super) fn write_nonblocking(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(stream, capture) => {
+            Self::Tcp(stream, capture, ..) => {
                 #[cfg(unix)]
                 {
                     use std::os::fd::AsRawFd;
@@ -1105,6 +1224,11 @@ impl ClientStream {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            Self::Recycled => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client stream already recycled",
+            )),
             #[cfg(test)]
             Self::Sink(sink) => sink.write(buf),
         }
@@ -1113,7 +1237,9 @@ impl ClientStream {
     /// Record a write/stall failure in the capture buffer (for timeout or zero-byte writes).
     pub(super) fn mark_capture_failed(&mut self) {
         match self {
-            Self::Tcp(_, capture) => capture.failed(),
+            Self::Tcp(_, capture, ..) => capture.failed(),
+            #[cfg(target_os = "linux")]
+            Self::Recycled => {}
             #[cfg(test)]
             Self::Sink(_) => {}
         }
@@ -1124,9 +1250,11 @@ impl ClientStream {
     /// lane finishes. The read side is untouched.
     pub(super) fn shutdown_write(&mut self) {
         match self {
-            Self::Tcp(stream, _) => {
+            Self::Tcp(stream, ..) => {
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
+            #[cfg(target_os = "linux")]
+            Self::Recycled => {}
             #[cfg(test)]
             Self::Sink(_) => {}
         }
@@ -1136,7 +1264,7 @@ impl ClientStream {
 impl Write for ClientStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Tcp(stream, capture) => match stream.write(buf) {
+            Self::Tcp(stream, capture, ..) => match stream.write(buf) {
                 Ok(n) => {
                     capture.written(buf, n);
                     Ok(n)
@@ -1146,6 +1274,11 @@ impl Write for ClientStream {
                     Err(error)
                 }
             },
+            #[cfg(target_os = "linux")]
+            Self::Recycled => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client stream already recycled",
+            )),
             #[cfg(test)]
             Self::Sink(sink) => sink.write(buf),
         }
@@ -1153,13 +1286,15 @@ impl Write for ClientStream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Tcp(stream, capture) => match stream.flush() {
+            Self::Tcp(stream, capture, ..) => match stream.flush() {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     capture.failed();
                     Err(error)
                 }
             },
+            #[cfg(target_os = "linux")]
+            Self::Recycled => Ok(()),
             #[cfg(test)]
             Self::Sink(sink) => sink.flush(),
         }
@@ -1686,6 +1821,8 @@ pub(super) fn accept_loop(
                 heads,
                 guard,
                 connections: Arc::clone(&connections),
+                reused: false,
+                initial_bytes: Vec::new(),
                 #[cfg(test)]
                 initial_cohort,
             };
@@ -1766,11 +1903,14 @@ pub(super) fn accept_loop(
                     stream,
                     request,
                     head_at,
+                    false,
+                    Vec::new(),
                     announced,
                     None,
                     ports,
                     world,
                     sink,
+                    heads,
                     &connections_for_worker,
                     #[cfg(test)]
                     initial_cohort,
@@ -1825,14 +1965,19 @@ pub(super) fn finish_accepted_request<A>(
     mut stream: TcpStream,
     mut request: Request,
     head_at: Instant,
+    keep_alive: bool,
+    initial_bytes: Vec<u8>,
     announced: Option<A>,
     guard: Option<ConnectionGuard>,
     ports: Vec<u16>,
     world: Arc<RankWorld>,
     sink: IncomingSink,
+    heads: Option<Arc<HeadArrivals>>,
     connections: &Arc<AcceptedConnections>,
     #[cfg(test)] initial_cohort: Option<Arc<super::cohort_gate::CohortGate>>,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&keep_alive, &initial_bytes, &heads);
     // Wave membership is the front's to mint. A client header with the
     // same name must never reach a rank: it could make that rank hold a
     // phantom wave or abort the world at the gate.
@@ -1842,6 +1987,10 @@ pub(super) fn finish_accepted_request<A>(
             && !name.eq_ignore_ascii_case(WAVE_LANES_HEADER)
             && !name.eq_ignore_ascii_case(STAMP_HEADER)
             && !name.eq_ignore_ascii_case(crate::serve::dp_ep_wave::DP_EP_JOIN_HEADER)
+            && !name.eq_ignore_ascii_case(
+                crate::rank_group::continuation_clock::CONTINUATION_CLOCK_HEADER,
+            )
+            && !name.eq_ignore_ascii_case(crate::serve::continuations::dispatch::READ_HEADER)
     });
     // The drain gate (`serve/drain.rs`) is the world front's: the rank
     // fronts behind it never refuse a lane this front admitted.
@@ -1905,13 +2054,39 @@ pub(super) fn finish_accepted_request<A>(
         #[cfg(target_os = "linux")]
         {
             let fallback_stream = stream.try_clone().ok();
+            let recycler = keep_alive.then(|| super::keep_alive::KeepAliveRecycler {
+                ports: ports.clone(),
+                world: Arc::clone(&world),
+                sink,
+                heads,
+                connections: Arc::clone(connections),
+                initial_bytes,
+                #[cfg(test)]
+                initial_cohort,
+            });
             let task = move || {
-                let _guard = guard;
                 let mut stream = stream;
                 let drain = world.drain();
-                let _lane = (!crate::serve::drain::exempt(&request.path)).then(|| drain.lane());
-                if let Err(e) = handle_parsed(&mut stream, request, &ports, &world) {
-                    serve_err!("[  warn  ] World front: {e}");
+                let lane = (!crate::serve::drain::exempt(&request.path)).then(|| drain.lane());
+                let can_reuse = match handle_parsed_with_keep_alive(
+                    &mut stream,
+                    request,
+                    &ports,
+                    &world,
+                    recycler.is_some(),
+                ) {
+                    Ok(reuse) => reuse,
+                    Err(e) => {
+                        serve_err!("[  warn  ] World front: {e}");
+                        false
+                    }
+                };
+                drop(lane);
+                drop(guard);
+                if can_reuse {
+                    if let Some(recycler) = recycler {
+                        let _ = recycler.recycle(stream);
+                    }
                 }
             };
             if connections.try_spawn(task).is_err() {
@@ -1953,8 +2128,29 @@ pub(super) fn finish_accepted_request<A>(
             let authenticated = super::client_capture::authenticated(&world, &request);
             super::client_capture::IncomingCapture::new(journal, authenticated, &request.path)
         });
+    #[cfg(target_os = "linux")]
+    let client_stream = {
+        let recycler = (keep_alive && world.parallelism().is_dp_ep()).then(|| {
+            super::keep_alive::KeepAliveRecycler {
+                ports: ports.clone(),
+                world: Arc::clone(&world),
+                sink: sink.clone(),
+                heads: heads.clone(),
+                connections: Arc::clone(connections),
+                initial_bytes,
+                #[cfg(test)]
+                initial_cohort: initial_cohort.clone(),
+            }
+        });
+        ClientStream::tcp_reusable(stream, capture.is_some(), recycler)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let client_stream = ClientStream::tcp(stream, capture.is_some());
+    if world.parallelism().is_dp_ep() {
+        super::wire::enrich_continuation_routing(&mut request, &world);
+    }
     let sent = sink.send(Incoming {
-        stream: ClientStream::tcp(stream, capture.is_some()),
+        stream: client_stream,
         request,
         head_at,
         _lane: drain.lane(),
@@ -1981,7 +2177,7 @@ pub(super) fn finish_accepted_request<A>(
         let protocol = crate::protocols::WireProtocol::from_path(&item.request.path);
         item.stream.set_write_timeout(Some(FAILED_HEALTH_IO));
         match &mut item.stream {
-            ClientStream::Tcp(stream, _) if shutdown => {
+            ClientStream::Tcp(stream, ..) if shutdown => {
                 write_json_error(
                     stream,
                     503,
@@ -1990,7 +2186,7 @@ pub(super) fn finish_accepted_request<A>(
                 );
                 super::client_capture::mark(&mut item, "shutdown", false);
             }
-            ClientStream::Tcp(stream, _) if aborted.is_some() => {
+            ClientStream::Tcp(stream, ..) if aborted.is_some() => {
                 write_lane_abort_error(
                     stream,
                     protocol,
@@ -1999,7 +2195,7 @@ pub(super) fn finish_accepted_request<A>(
                 );
                 super::client_capture::mark(&mut item, "world_abort", false);
             }
-            ClientStream::Tcp(stream, _) => {
+            ClientStream::Tcp(stream, ..) => {
                 write_json_error(
                     stream,
                     429,
@@ -2009,6 +2205,8 @@ pub(super) fn finish_accepted_request<A>(
                 );
                 super::client_capture::mark(&mut item, "queue_full", false);
             }
+            #[cfg(target_os = "linux")]
+            ClientStream::Recycled => {}
             #[cfg(test)]
             ClientStream::Sink(_) => {}
         }

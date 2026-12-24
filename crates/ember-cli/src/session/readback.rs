@@ -1847,6 +1847,29 @@ fn settle_from(
     settle_two_slices_from(site, low, high, ready, 0, copy).map(|half| half * len)
 }
 
+/// Bounded geometric retry delay on consecutive unlanded-sentinel recopies.
+///
+/// Attempt 1 (`unlanded_retries == 1`) returns `Duration::ZERO` so a legitimate
+/// static payload colliding with `SENTINELS[0]` on copy 0 pays zero sleep
+/// latency. Subsequent consecutive unlanded retries pause `25 -> 50 -> 100 ->
+/// 200 -> 400 -> 800 -> 1000 µs` (`2.575 ms` worst-case total across all 8
+/// retries) so in-flight PCIe posted writes can drain instead of burning all 9
+/// recopies inside a single microseconds-wide posting window
+/// (`david/ember#2641 c149574`/`c149585`).
+#[inline]
+pub(super) fn unlanded_recopy_backoff(attempt: u32) -> std::time::Duration {
+    match attempt {
+        0 | 1 => std::time::Duration::ZERO,
+        2 => std::time::Duration::from_micros(25),
+        3 => std::time::Duration::from_micros(50),
+        4 => std::time::Duration::from_micros(100),
+        5 => std::time::Duration::from_micros(200),
+        6 => std::time::Duration::from_micros(400),
+        7 => std::time::Duration::from_micros(800),
+        _ => std::time::Duration::from_micros(1_000),
+    }
+}
+
 /// Core sentinel-and-witness settlement loop over two equal-length mutable
 /// halves `low` (even copies, `SENTINELS[0]`) and `high` (odd copies,
 /// `SENTINELS[1]`), returning `0` when `low` is accepted or `1` when `high` is
@@ -1858,7 +1881,32 @@ fn settle_two_slices_from(
     high: &mut [u8],
     ready: u32,
     already_fault_observed: u32,
+    copy: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<usize> {
+    settle_two_slices_with_backoff(
+        site,
+        low,
+        high,
+        ready,
+        already_fault_observed,
+        copy,
+        |attempt| {
+            let delay = unlanded_recopy_backoff(attempt);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        },
+    )
+}
+
+fn settle_two_slices_with_backoff(
+    site: Site,
+    low: &mut [u8],
+    high: &mut [u8],
+    ready: u32,
+    already_fault_observed: u32,
     mut copy: impl FnMut(&mut [u8]) -> Result<()>,
+    mut on_unlanded_retry: impl FnMut(u32),
 ) -> Result<usize> {
     debug_assert_eq!(low.len(), high.len());
     let witness = site.witness();
@@ -1892,6 +1940,7 @@ fn settle_two_slices_from(
     }
     let mut previous_landed = false;
     let mut unlanded = 0usize;
+    let mut unlanded_retries = 0u32;
     let mut disagreements = 0u32;
     let mut copies = 0u32;
     while copies <= RECOPY_LIMIT {
@@ -1929,7 +1978,11 @@ fn settle_two_slices_from(
             let missing = unlanded_words(current, &sentinel, previous);
             debug_assert!(missing > 0);
             unlanded += missing;
+            unlanded_retries = unlanded_retries.saturating_add(1);
             previous_landed = false;
+            if copies <= RECOPY_LIMIT && copies >= ready {
+                on_unlanded_retry(unlanded_retries);
+            }
             continue;
         }
         let accepted = match witness {
@@ -2819,6 +2872,106 @@ mod batched_d2h_unit_tests {
     }
 
     #[test]
+    fn feedback_frames_up_to_16k_use_lock_free_stack_path() {
+        // Half-frame byte extents for `float32[2, slots, depth]` feedback
+        // buffers at depth 15: C=1 (1 slot), C=128 (32/64/128 local rows) and
+        // C=256 (256 fleet rows). Every one of these must stay off the
+        // Staging mutex/arena path.
+        for slots in [1usize, 32, 64, 128, 256] {
+            let len = slots * 15 * 4;
+            assert!(
+                len <= MAPPED_HOST_FEEDBACK_STACK_LIMIT,
+                "feedback frame {len} B must fit the lock-free feedback stack path"
+            );
+            let payload: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31) ^ 0xA5) & 0xff) as u8)
+                .collect();
+            let staging = Staging::default();
+            // SAFETY: `payload` lives through the call and is read-only.
+            let decoded = unsafe {
+                read_mapped_host_into_staging(
+                    &staging,
+                    Site::FeedbackFrame,
+                    len,
+                    payload.as_ptr() as u64,
+                    |raw| Ok(raw.to_vec()),
+                )
+            }
+            .expect("mapped host feedback frame");
+            assert_eq!(decoded, payload, "exact bytes at len {len}");
+            assert!(
+                staging.0.lock().unwrap().is_none(),
+                "len {len} must not allocate a staging arena"
+            );
+        }
+
+        // The exact 16 KiB boundary is still stack-served; the Agree witness
+        // compares two stack copies and returns the exact bytes.
+        let at_limit: Vec<u8> = (0..MAPPED_HOST_FEEDBACK_STACK_LIMIT)
+            .map(|i| (i & 0xff) as u8)
+            .collect();
+        let staging = Staging::default();
+        // SAFETY: `at_limit` lives through the call and is read-only.
+        let decoded = unsafe {
+            read_mapped_host_into_staging(
+                &staging,
+                Site::FeedbackFrame,
+                at_limit.len(),
+                at_limit.as_ptr() as u64,
+                |raw| Ok(raw.to_vec()),
+            )
+        }
+        .expect("16 KiB feedback frame");
+        assert_eq!(decoded, at_limit);
+        assert!(staging.0.lock().unwrap().is_none());
+
+        // Above 16 KiB, feedback frames fall back to the settled Staging path.
+        let over_limit: Vec<u8> = (0..MAPPED_HOST_FEEDBACK_STACK_LIMIT + 4)
+            .map(|i| ((i.wrapping_mul(17) ^ 0x5A) & 0xff) as u8)
+            .collect();
+        let staging_over = Staging::default();
+        // SAFETY: `over_limit` lives through the call and is read-only.
+        let decoded_over = unsafe {
+            read_mapped_host_into_staging(
+                &staging_over,
+                Site::FeedbackFrame,
+                over_limit.len(),
+                over_limit.as_ptr() as u64,
+                |raw| Ok(raw.to_vec()),
+            )
+        }
+        .expect("over-16 KiB feedback frame fallback");
+        assert_eq!(decoded_over, over_limit);
+        assert!(
+            staging_over.0.lock().unwrap().is_some(),
+            "frames above 16 KiB must use the Staging arena fallback"
+        );
+
+        // Non-feedback sites above the generic 4 KiB stack limit keep using the
+        // Staging arena path rather than the 16 KiB feedback instantiation.
+        let non_fb: Vec<u8> = (0..MAPPED_HOST_STACK_LIMIT + 4)
+            .map(|i| (i & 0xff) as u8)
+            .collect();
+        let staging_non_fb = Staging::default();
+        // SAFETY: `non_fb` lives through the call and is read-only.
+        let decoded_non_fb = unsafe {
+            read_mapped_host_into_staging(
+                &staging_non_fb,
+                Site::CompletionRow,
+                non_fb.len(),
+                non_fb.as_ptr() as u64,
+                |raw| Ok(raw.to_vec()),
+            )
+        }
+        .expect("non-feedback >4 KiB read fallback");
+        assert_eq!(decoded_non_fb, non_fb);
+        assert!(
+            staging_non_fb.0.lock().unwrap().is_some(),
+            "non-feedback reads above 4 KiB must stay off the 16 KiB feedback stack"
+        );
+    }
+
+    #[test]
     fn avx2_fill_scan_and_agree_match_scalar_across_lengths_and_positions() {
         let sentinel = SENTINELS[0].to_le_bytes();
         let lengths = [
@@ -3412,10 +3565,76 @@ mod batched_d2h_unit_tests {
 }
 
 /// Maximum mapped-host frame size served straight through an uninitialized
-/// stack buffer without taking the `Staging` mutex, allocating a CUDA pinned
-/// arena, or running sentinel pre-fills (`proposal_confidence` is typically
-/// 896–1,792 bytes).
+/// stack buffer on the generic path without taking the `Staging` mutex,
+/// allocating a CUDA pinned arena, or running sentinel pre-fills.
 const MAPPED_HOST_STACK_LIMIT: usize = 4096;
+
+/// Maximum feedback-frame size served on the lock-free stack path.
+///
+/// `proposal_confidence` and `completion_speculative_survival` are
+/// `float32[2, request_slots, depth]` half-frames: a 15-draft SA verifier at
+/// C=64..C=256 (up to 256 fleet rows / 128 local rows) is 3,840–15,360 B,
+/// past the generic 4 KiB cut-off. Keeping those frames out of the
+/// `Staging` mutex + pinned arena + 2× sentinel fill/scan path saves the
+/// per-round feedback readback overhead while generic small reads keep their
+/// 4 KiB stack frame. Larger frames retain the heap/arena settled fallback.
+const MAPPED_HOST_FEEDBACK_STACK_LIMIT: usize = 16 * 1024;
+
+/// Result of the lock-free stack read: either `f` consumed the settled bytes,
+/// or a `Witness::Agree` mismatch left `f` unconsumed for the caller's settled
+/// staging fallback.
+enum StackRead<T, F> {
+    Done(Result<T>),
+    Retry(F),
+}
+
+/// Lock-free `Witness`-checked stack read of `len <= N` mapped-host bytes.
+///
+/// Kept out of line so each caller's stack frame carries only the `N` its
+/// site needs: the generic 4 KiB path stays small while feedback frames get
+/// their 16 KiB buffer only on the dedicated instantiation.
+///
+/// # Safety
+///
+/// Same preconditions as [`read_mapped_host_into_staging`], plus `len <= N`.
+#[inline(never)]
+unsafe fn read_mapped_host_on_stack<T, F, const N: usize>(
+    site: Site,
+    len: usize,
+    src: u64,
+    f: F,
+) -> StackRead<T, F>
+where
+    F: FnOnce(&[u8]) -> Result<T>,
+{
+    debug_assert!(len <= N);
+    let mut low = [std::mem::MaybeUninit::<u8>::uninit(); N];
+    // SAFETY: caller proved `src..src + len` is a valid, post-sync mapped
+    // host slice in this process; `low` is a disjoint stack buffer of
+    // `N >= len` bytes, so `low[..len]` is fully initialized by
+    // `copy_nonoverlapping`.
+    let low_slice: &[u8] = unsafe {
+        let dst = low.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(src as *const u8, dst, len);
+        std::slice::from_raw_parts(dst, len)
+    };
+    if site.witness() == Witness::Landed {
+        return StackRead::Done(f(low_slice));
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    let mut high = [std::mem::MaybeUninit::<u8>::uninit(); N];
+    // SAFETY: same mapped-host and stack-buffer bounds as `low` above;
+    // `high[..len]` is fully initialized before forming `high_slice`.
+    let high_slice: &[u8] = unsafe {
+        let dst = high.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(src as *const u8, dst, len);
+        std::slice::from_raw_parts(dst, len)
+    };
+    if low_slice == high_slice {
+        return StackRead::Done(f(high_slice));
+    }
+    StackRead::Retry(f)
+}
 
 /// Core implementation of [`Device::read_mapped_host_with`] operating directly
 /// on a readback [`Staging`] arena.
@@ -3428,7 +3647,7 @@ unsafe fn read_mapped_host_into_staging<T>(
     site: Site,
     len: usize,
     src: u64,
-    f: impl FnOnce(&[u8]) -> Result<T>,
+    mut f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
     if len == 0 {
         return f(&[]);
@@ -3438,31 +3657,29 @@ unsafe fn read_mapped_host_into_staging<T>(
     // double is active: avoids the `Staging` mutex, CUDA pinned staging arena,
     // and sentinel pre-fill/scan while preserving `Witness::Agree`'s
     // double-read byte-equality check across an explicit Acquire fence.
-    if len <= MAPPED_HOST_STACK_LIMIT && !fault::is_active() {
-        let mut low = [std::mem::MaybeUninit::<u8>::uninit(); MAPPED_HOST_STACK_LIMIT];
-        // SAFETY: caller proved `src..src + len` is a valid, post-sync mapped
-        // host slice in this process; `low` is a disjoint stack buffer of
-        // `MAPPED_HOST_STACK_LIMIT >= len` bytes, so `low[..len]` is fully
-        // initialized by `copy_nonoverlapping`.
-        let low_slice: &[u8] = unsafe {
-            let dst = low.as_mut_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(src as *const u8, dst, len);
-            std::slice::from_raw_parts(dst, len)
-        };
-        if site.witness() == Witness::Landed {
-            return f(low_slice);
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        let mut high = [std::mem::MaybeUninit::<u8>::uninit(); MAPPED_HOST_STACK_LIMIT];
-        // SAFETY: same mapped-host and stack-buffer bounds as `low` above;
-        // `high[..len]` is fully initialized before forming `high_slice`.
-        let high_slice: &[u8] = unsafe {
-            let dst = high.as_mut_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(src as *const u8, dst, len);
-            std::slice::from_raw_parts(dst, len)
-        };
-        if low_slice == high_slice {
-            return f(high_slice);
+    if !fault::is_active() {
+        if len <= MAPPED_HOST_STACK_LIMIT {
+            // SAFETY: caller proved `src..src + len` is a valid, post-sync
+            // mapped host slice in this process, and the guard above ensures
+            // `len <= MAPPED_HOST_STACK_LIMIT`.
+            match unsafe {
+                read_mapped_host_on_stack::<T, _, MAPPED_HOST_STACK_LIMIT>(site, len, src, f)
+            } {
+                StackRead::Done(result) => return result,
+                StackRead::Retry(retry) => f = retry,
+            }
+        } else if site == Site::FeedbackFrame && len <= MAPPED_HOST_FEEDBACK_STACK_LIMIT {
+            // SAFETY: same mapped-host and synchronization precondition as the
+            // generic stack path above, and the guard above ensures
+            // `len <= MAPPED_HOST_FEEDBACK_STACK_LIMIT`.
+            match unsafe {
+                read_mapped_host_on_stack::<T, _, MAPPED_HOST_FEEDBACK_STACK_LIMIT>(
+                    site, len, src, f,
+                )
+            } {
+                StackRead::Done(result) => return result,
+                StackRead::Retry(retry) => f = retry,
+            }
         }
     }
     let copy_from_host = |dst: &mut [u8]| -> Result<()> {

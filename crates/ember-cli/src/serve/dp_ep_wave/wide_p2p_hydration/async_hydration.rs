@@ -128,15 +128,24 @@ pub(in crate::serve) enum WidePeerHydrationStep {
     AsyncInFlight,
 }
 
-/// Per-rank slot owning at most one in-flight asynchronous Wide P2P prefix
-/// hydration on `Serving::dual_mode_p2p_stream` / `dual_mode_phase1_event`.
+/// Maximum concurrent in-flight asynchronous Wide P2P prefix hydrations per
+/// rank. Every entry owns a distinct completion event on the shared
+/// `dual_mode_p2p_stream`, so concurrent deferred joins can submit their BAR1
+/// copies back-to-back instead of serializing one per wave.
+pub(crate) const MAX_ASYNC_WIDE_HYDRATIONS: usize = 8;
+/// Maximum completed hydration input keys retained until their waiting join
+/// re-enters admission (drop oldest if a disconnected join never consumes).
+const MAX_COMPLETED_ASYNC_HYDRATION_KEYS: usize = 64;
+
+/// Per-rank slots owning in-flight asynchronous Wide P2P prefix hydrations on
+/// `Serving::dual_mode_p2p_stream`.
 #[derive(Default)]
 pub(in crate::serve) struct AsyncWideHydrationSlot {
-    pending: Option<Box<PendingAsyncWidePeerHydration>>,
-    /// `(input.ids.as_ptr() as usize, input.ids.len())` of the most recently
-    /// committed async hydration, consumed once when the waiting deferred join
-    /// re-enters admission so `lane.per_request.peer_hydrated` stays accurate.
-    last_completed_input_key: Option<(usize, usize)>,
+    pending: Vec<PendingAsyncWidePeerHydration>,
+    /// `(input.ids.as_ptr() as usize, input.ids.len())` of committed async
+    /// hydrations, consumed once when the waiting deferred join re-enters
+    /// admission so `lane.per_request.peer_hydrated` stays accurate.
+    completed_input_keys: Vec<(usize, usize)>,
 }
 
 pub(super) struct PendingAsyncWidePeerHydration {
@@ -156,20 +165,31 @@ pub(super) struct PendingAsyncWidePeerHydration {
     pub(super) key: PackageIdentity,
     pub(super) store_chain: Arc<BlockChain>,
     pub(super) waiting_input_key: (usize, usize),
+    /// Completion event recorded after this hydration's copies on
+    /// `p2p_stream`.
+    pub(super) event: u64,
+    /// True when `event` was created for this pending hydration and must be
+    /// destroyed once settled; false when it reuses `dual_mode_phase1_event`.
+    pub(super) owns_event: bool,
 }
 
 impl Serving {
     #[inline]
     pub(in crate::serve) fn has_pending_async_wide_peer_hydration(&self) -> bool {
-        self.wide_p2p_async.pending.is_some()
+        !self.wide_p2p_async.pending.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn has_async_wide_hydration_capacity(&self) -> bool {
+        self.wide_p2p_async.pending.len() < MAX_ASYNC_WIDE_HYDRATIONS
     }
 
     #[inline]
     pub(super) fn pending_async_hydration_matches_input(&self, input_key: (usize, usize)) -> bool {
         self.wide_p2p_async
             .pending
-            .as_ref()
-            .is_some_and(|p| p.waiting_input_key == input_key)
+            .iter()
+            .any(|p| p.waiting_input_key == input_key)
     }
 
     #[inline]
@@ -177,11 +197,68 @@ impl Serving {
         &mut self,
         input_key: (usize, usize),
     ) -> bool {
-        if self.wide_p2p_async.last_completed_input_key == Some(input_key) {
-            self.wide_p2p_async.last_completed_input_key = None;
+        let keys = &mut self.wide_p2p_async.completed_input_keys;
+        if let Some(pos) = keys.iter().position(|&k| k == input_key) {
+            keys.remove(pos);
             true
         } else {
             false
+        }
+    }
+
+    #[inline]
+    fn record_completed_async_hydration(&mut self, input_key: (usize, usize)) {
+        let keys = &mut self.wide_p2p_async.completed_input_keys;
+        if let Some(pos) = keys.iter().position(|&k| k == input_key) {
+            keys.remove(pos);
+        }
+        keys.push(input_key);
+        if keys.len() > MAX_COMPLETED_ASYNC_HYDRATION_KEYS {
+            let drop = keys.len() - MAX_COMPLETED_ASYNC_HYDRATION_KEYS;
+            keys.drain(..drop);
+        }
+    }
+
+    /// Allocate a completion event for one async hydration. The first pending
+    /// borrows the boot-time `dual_mode_phase1_event` (without clearing the
+    /// field, so `Serving` always retains ownership of its boot handle);
+    /// additional concurrent slots create their own event.
+    fn allocate_async_wide_event(&mut self) -> Result<(u64, bool)> {
+        if let Some(event) = self.dual_mode_phase1_event {
+            if !self.wide_p2p_async.pending.iter().any(|p| !p.owns_event) {
+                return Ok((event, false));
+            }
+        }
+        if self.s.session.is_some() {
+            let event = self.s.cuda.event_create_disable_timing()?;
+            return Ok((event, true));
+        }
+        #[cfg(test)]
+        {
+            let base = self
+                .dual_mode_p2p_stream
+                .unwrap_or(0x1000)
+                .wrapping_add(0x1000);
+            let mut event = base;
+            while self.wide_p2p_async.pending.iter().any(|p| p.event == event)
+                || self.dual_mode_phase1_event == Some(event)
+            {
+                event = event.wrapping_add(1);
+            }
+            Ok((event, true))
+        }
+        #[cfg(not(test))]
+        {
+            anyhow::bail!("CUDA session unavailable for async Wide P2P event allocation")
+        }
+    }
+
+    fn release_async_wide_event(&mut self, event: u64, owns_event: bool) {
+        if !owns_event {
+            return;
+        }
+        if self.s.session.is_some() && !self.context_dead {
+            let _ = self.s.cuda.event_destroy(event);
         }
     }
 
@@ -224,7 +301,7 @@ impl Serving {
         pending
             .dm
             .register_async_wide_pin_watcher(Arc::clone(&pending.watcher));
-        self.wide_p2p_async.pending = Some(Box::new(pending));
+        self.wide_p2p_async.pending.push(pending);
     }
 
     /// Execute one validated, resource-leased Wide P2P prefix hydration either
@@ -260,9 +337,9 @@ impl Serving {
         let src_snapshot_row = pinned.pin.snapshot_row();
         let src_checkpoint_id = pinned.pin.checkpoint_id();
 
-        let Some(key) = store_key_with_salt(
+        let Some(key) = store_key_with_salt_shared(
             boot,
-            &input.ids[..hit_tokens],
+            &input.ids,
             input.reasoning_expected,
             &self.render,
             hit_tokens,
@@ -298,18 +375,28 @@ impl Serving {
             )
         };
 
-        let async_handles = (allow_async
+        let async_p2p_stream = (allow_async
             && matches!(dst_target, WideHydrationDstTarget::Physical(_))
-            && !self.has_pending_async_wide_peer_hydration()
+            && self.has_async_wide_hydration_capacity()
+            && !self.pending_async_hydration_matches_input((
+                input.ids.as_ptr() as usize,
+                input.ids.len(),
+            ))
             && !dm.mirror_in_flight())
-        .then(|| self.dual_mode_p2p_stream.zip(self.dual_mode_phase1_event))
+        .then_some(self.dual_mode_p2p_stream)
         .flatten();
+        let async_handles = async_p2p_stream.and_then(|p2p_stream| {
+            self.allocate_async_wide_event()
+                .ok()
+                .map(|(event, owns_event)| (p2p_stream, event, owns_event))
+        });
 
-        let (transfer_stream, transfer_sync, pinned_parent_slot) =
-            if let Some((p2p_stream, event)) = async_handles {
+        let (transfer_stream, transfer_sync, pinned_parent_slot, async_event) =
+            if let Some((p2p_stream, event, owns_event)) = async_handles {
                 let pinned_parent = if let Some(ps) = parent_slot {
                     let Some(idx) = self.cached.iter().position(|e| e.slot == ps && !e.poisoned)
                     else {
+                        self.release_async_wide_event(event, owns_event);
                         drop(delta_lease);
                         drop(pinned);
                         self.reserved_snapshots.remove(&dst_slot_i64);
@@ -361,6 +448,7 @@ impl Serving {
                             "[  warn  ] Async Wide P2P clear fence failed on rank {}: {err:#}",
                             self.rank
                         );
+                        self.release_async_wide_event(event, owns_event);
                         if let Some(ps) = pinned_parent {
                             self.release_cached_pins(&[ps]);
                         }
@@ -374,9 +462,10 @@ impl Serving {
                     p2p_stream,
                     PeerTransferSync::RecordEvent(event),
                     pinned_parent,
+                    Some((event, owns_event)),
                 )
             } else {
-                (self.stream, PeerTransferSync::StreamSync, None)
+                (self.stream, PeerTransferSync::StreamSync, None, None)
             };
 
         let transfer_res: Result<WidePeerHydrationOutcome> = {
@@ -425,9 +514,15 @@ impl Serving {
         };
 
         let receipt = match transfer_res {
-            Ok(WidePeerHydrationOutcome::Completed(receipt)) => receipt,
+            Ok(WidePeerHydrationOutcome::Completed(receipt)) => {
+                if let Some((event, owns_event)) = async_event {
+                    self.release_async_wide_event(event, owns_event);
+                }
+                receipt
+            }
             Ok(WidePeerHydrationOutcome::AsyncInFlight(guard)) => {
                 if let PeerTransferSync::RecordEvent(event) = transfer_sync {
+                    let (event, owns_event) = async_event.unwrap_or((event, true));
                     let dst_ctx = if self.s.session.is_some() {
                         self.s.cuda.context_handle()
                     } else {
@@ -458,11 +553,16 @@ impl Serving {
                         key,
                         store_chain,
                         waiting_input_key: (input.ids.as_ptr() as usize, input.ids.len()),
+                        event,
+                        owns_event,
                     });
                     *async_in_flight = true;
                     return (false, None);
                 }
                 guard.abort();
+                if let Some((event, owns_event)) = async_event {
+                    self.release_async_wide_event(event, owns_event);
+                }
                 if let Some(ps) = pinned_parent_slot {
                     self.release_cached_pins(&[ps]);
                 }
@@ -476,6 +576,9 @@ impl Serving {
                     self.rank,
                     src_rank
                 );
+                if let Some((event, owns_event)) = async_event {
+                    self.release_async_wide_event(event, owns_event);
+                }
                 if let Some(ps) = pinned_parent_slot {
                     self.release_cached_pins(&[ps]);
                 }
@@ -578,6 +681,7 @@ impl Serving {
             &mut self.cached,
             self.page_tokens,
             capacity_pages,
+            Some(&self.continuations),
             now_ms,
             key,
             dst_slot_i64,
@@ -686,38 +790,39 @@ impl Serving {
     ///
     /// Returns `true` if a pending hydration settled (committed or rolled back).
     pub(in crate::serve) fn poll_async_wide_peer_hydration(&mut self) -> bool {
-        let Some(pending_ref) = self.wide_p2p_async.pending.as_ref() else {
-            return false;
-        };
-        #[cfg(test)]
-        let has_test_backend = pending_ref.dm.test_backend().is_some();
-        let has_session = self.s.session.is_some();
-        let context_dead = self.context_dead;
-        let settle = pending_ref.watcher.try_take_settled(|_dst_rank, _ctx, ev| {
+        let mut settled_any = false;
+        let mut index = 0usize;
+        while index < self.wide_p2p_async.pending.len() {
+            let pending_ref = &self.wide_p2p_async.pending[index];
             #[cfg(test)]
-            if has_test_backend {
-                if context_dead {
-                    anyhow::bail!("context dead during async wide peer hydration poll");
+            let has_test_backend = pending_ref.dm.test_backend().is_some();
+            let has_session = self.s.session.is_some();
+            let context_dead = self.context_dead;
+            let settle = pending_ref.watcher.try_take_settled(|_dst_rank, _ctx, ev| {
+                #[cfg(test)]
+                if has_test_backend {
+                    if context_dead {
+                        anyhow::bail!("context dead during async wide peer hydration poll");
+                    }
+                    return pending_ref
+                        .dm
+                        .test_async_wide_events()
+                        .event_query(_dst_rank, ev);
                 }
-                return pending_ref
-                    .dm
-                    .test_async_wide_events()
-                    .event_query(_dst_rank, ev);
+                if has_session && !context_dead {
+                    self.s.cuda.event_query(ev)
+                } else if context_dead {
+                    anyhow::bail!("context dead during async wide peer hydration poll")
+                } else {
+                    anyhow::bail!("CUDA session unavailable during async wide peer hydration poll")
+                }
+            });
+            if matches!(settle, AsyncWidePinSettle::InFlight) {
+                index += 1;
+                continue;
             }
-            if has_session && !context_dead {
-                self.s.cuda.event_query(ev)
-            } else if context_dead {
-                anyhow::bail!("context dead during async wide peer hydration poll")
-            } else {
-                anyhow::bail!("CUDA session unavailable during async wide peer hydration poll")
-            }
-        });
-        let AsyncWidePinSettle::InFlight = settle else {
-            let pending = *self
-                .wide_p2p_async
-                .pending
-                .take()
-                .expect("pending async wide hydration present");
+            let pending = self.wide_p2p_async.pending.remove(index);
+            let (event, owns_event) = (pending.event, pending.owns_event);
             pending
                 .dm
                 .unregister_async_wide_pin_watcher(&pending.watcher);
@@ -738,7 +843,7 @@ impl Serving {
                         pending.store_chain,
                     );
                     if stored {
-                        self.wide_p2p_async.last_completed_input_key = Some(input_key);
+                        self.record_completed_async_hydration(input_key);
                     }
                 }
                 AsyncWidePinSettle::Failed { err, guard } => {
@@ -746,9 +851,55 @@ impl Serving {
                 }
                 AsyncWidePinSettle::InFlight => unreachable!(),
             }
+            self.release_async_wide_event(event, owns_event);
+            settled_any = true;
+        }
+        settled_any
+    }
+
+    /// Bounded, stop-observing WaitJoin helper: poll once, and if a hydration
+    /// is still in flight, poll the oldest pending completion event (copies are
+    /// FIFO on `dual_mode_p2p_stream`) through `ember_cuda::poll_within` (25 µs
+    /// tight spin + <= 125 µs backoff, bounded by `max_wait`, immediately
+    /// observing `shutdown::requested()`) instead of sleeping a flat 1 ms
+    /// quantum or blocking unboundedly in `cuEventSynchronize`.
+    /// Returns true when at least one pending hydration settled.
+    pub(in crate::serve) fn wait_async_wide_peer_hydration_event(
+        &mut self,
+        max_wait: std::time::Duration,
+    ) -> bool {
+        if self.poll_async_wide_peer_hydration() {
             return true;
+        }
+        let Some((event, dm)) = self
+            .wide_p2p_async
+            .pending
+            .first()
+            .map(|p| (p.event, Arc::clone(&p.dm)))
+        else {
+            return false;
         };
-        false
+        #[cfg(test)]
+        let has_test_backend = dm.test_backend().is_some();
+        #[cfg(not(test))]
+        let has_test_backend = {
+            let _ = &dm;
+            false
+        };
+        if has_test_backend {
+            #[cfg(test)]
+            let _ = dm.test_async_wide_events().event_sync(self.rank, event);
+        } else if self.s.session.is_some() && !self.context_dead {
+            let _ = ember_cuda::poll_within(
+                || self.s.cuda.event_query(event),
+                max_wait,
+                crate::serve::shutdown::requested,
+            );
+        } else if self.s.session.is_none() {
+            std::thread::yield_now();
+            return false;
+        }
+        self.poll_async_wide_peer_hydration()
     }
 
     /// Blocking drain called before reusing `dual_mode_p2p_stream` /
@@ -756,70 +907,73 @@ impl Serving {
     /// `Serving`. Unregisters the pin watcher first and synchronizes its mutex
     /// so no sibling thread can access `dst_ctx` or `event` afterwards.
     pub(in crate::serve) fn drain_async_wide_peer_hydration_blocking(&mut self) {
-        let Some(pending_box) = self.wide_p2p_async.pending.take() else {
-            return;
-        };
-        let pending = *pending_box;
-        pending
-            .dm
-            .unregister_async_wide_pin_watcher(&pending.watcher);
-        #[cfg(test)]
-        let has_test_backend = pending.dm.test_backend().is_some();
-        let has_session = self.s.session.is_some();
-        let context_dead = self.context_dead;
-        let settle = pending
-            .watcher
-            .force_finish_blocking(|_dst_rank, _ctx, ev| {
-                #[cfg(test)]
-                if has_test_backend {
-                    if context_dead {
-                        anyhow::bail!("context dead during async wide peer hydration drain");
+        while !self.wide_p2p_async.pending.is_empty() {
+            let pending = self.wide_p2p_async.pending.remove(0);
+            let (event, owns_event) = (pending.event, pending.owns_event);
+            pending
+                .dm
+                .unregister_async_wide_pin_watcher(&pending.watcher);
+            #[cfg(test)]
+            let has_test_backend = pending.dm.test_backend().is_some();
+            let has_session = self.s.session.is_some();
+            let context_dead = self.context_dead;
+            let settle = pending
+                .watcher
+                .force_finish_blocking(|_dst_rank, _ctx, ev| {
+                    #[cfg(test)]
+                    if has_test_backend {
+                        if context_dead {
+                            anyhow::bail!("context dead during async wide peer hydration drain");
+                        }
+                        return pending
+                            .dm
+                            .test_async_wide_events()
+                            .event_sync(_dst_rank, ev);
                     }
-                    return pending
-                        .dm
-                        .test_async_wide_events()
-                        .event_sync(_dst_rank, ev);
-                }
-                if has_session && !context_dead {
-                    self.s.cuda.event_sync(ev)
-                } else if context_dead {
-                    anyhow::bail!("context dead during async wide peer hydration drain")
-                } else {
-                    anyhow::bail!("CUDA session unavailable during async wide peer hydration drain")
-                }
-            });
-        match settle {
-            AsyncWidePinSettle::Completed(receipt) => {
-                if crate::serve::shutdown::requested() || self.context_dead {
-                    drop(pending.delta_lease);
-                    if let Some(ps) = pending.pinned_parent_slot {
-                        self.release_cached_pins(&[ps]);
+                    if has_session && !context_dead {
+                        self.s.cuda.event_sync(ev)
+                    } else if context_dead {
+                        anyhow::bail!("context dead during async wide peer hydration drain")
+                    } else {
+                        anyhow::bail!(
+                            "CUDA session unavailable during async wide peer hydration drain"
+                        )
                     }
-                    self.reserved_snapshots.remove(&pending.dst_slot_i64);
-                } else {
-                    let input_key = pending.waiting_input_key;
-                    let stored = self.commit_hydrated_wide_peer_checkpoint(
-                        receipt,
-                        pending.dst_slot_i64,
-                        pending.parent_slot,
-                        pending.pinned_parent_slot,
-                        pending.delta_lease,
-                        pending.src_checkpoint_id,
-                        pending.hit_blocks,
-                        pending.state_arm,
-                        pending.capacity_pages,
-                        pending.key,
-                        pending.store_chain,
-                    );
-                    if stored {
-                        self.wide_p2p_async.last_completed_input_key = Some(input_key);
+                });
+            match settle {
+                AsyncWidePinSettle::Completed(receipt) => {
+                    if crate::serve::shutdown::requested() || self.context_dead {
+                        drop(pending.delta_lease);
+                        if let Some(ps) = pending.pinned_parent_slot {
+                            self.release_cached_pins(&[ps]);
+                        }
+                        self.reserved_snapshots.remove(&pending.dst_slot_i64);
+                    } else {
+                        let input_key = pending.waiting_input_key;
+                        let stored = self.commit_hydrated_wide_peer_checkpoint(
+                            receipt,
+                            pending.dst_slot_i64,
+                            pending.parent_slot,
+                            pending.pinned_parent_slot,
+                            pending.delta_lease,
+                            pending.src_checkpoint_id,
+                            pending.hit_blocks,
+                            pending.state_arm,
+                            pending.capacity_pages,
+                            pending.key,
+                            pending.store_chain,
+                        );
+                        if stored {
+                            self.record_completed_async_hydration(input_key);
+                        }
                     }
                 }
+                AsyncWidePinSettle::Failed { err, guard } => {
+                    self.rollback_failed_async_wide_peer_hydration(pending, &err, guard);
+                }
+                AsyncWidePinSettle::InFlight => unreachable!(),
             }
-            AsyncWidePinSettle::Failed { err, guard } => {
-                self.rollback_failed_async_wide_peer_hydration(pending, &err, guard);
-            }
-            AsyncWidePinSettle::InFlight => unreachable!(),
+            self.release_async_wide_event(event, owns_event);
         }
     }
 
@@ -827,15 +981,14 @@ impl Serving {
     /// `shutdown::requested() || self.context_dead`: releases any held peer pin
     /// immediately and leaks the unproven destination `delta_lease`.
     pub(in crate::serve) fn abort_async_wide_peer_hydration_for_stop(&mut self) {
-        let Some(pending_box) = self.wide_p2p_async.pending.take() else {
-            return;
-        };
-        let pending = *pending_box;
-        pending
-            .dm
-            .unregister_async_wide_pin_watcher(&pending.watcher);
-        pending.watcher.force_abort_for_stop();
-        std::mem::forget(pending.delta_lease);
+        while !self.wide_p2p_async.pending.is_empty() {
+            let pending = self.wide_p2p_async.pending.remove(0);
+            pending
+                .dm
+                .unregister_async_wide_pin_watcher(&pending.watcher);
+            pending.watcher.force_abort_for_stop();
+            std::mem::forget(pending.delta_lease);
+        }
     }
 }
 
@@ -983,6 +1136,106 @@ mod tests {
             }
             WidePeerHydrationStep::AsyncInFlight => {
                 panic!("completed async hydration must admit immediately on next pass");
+            }
+        }
+    }
+
+    #[test]
+    fn async_wide_p2p_hydration_accepts_concurrent_slots_and_event_wait_commits_oldest() {
+        let (world, table, backend) = make_mock_world(2);
+        let dm = world.dual_mode_arc().expect("dm");
+        let events = dm.test_async_wide_events();
+        events.set_defer_recorded_events(true);
+
+        let mut r0 = make_wide_serving(0, &world, true);
+        let mut r1 = make_wide_serving(1, &world, true);
+        r1.dual_mode_p2p_stream = Some(0x1005);
+        r1.dual_mode_phase1_event = Some(0x2005);
+
+        let prefix_a: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 2_000 + i).collect();
+        let prefix_b: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 60_000 + i).collect();
+        let src_slot_a = 5i64;
+        let src_slot_b = 6i64;
+        let _ = park_checkpoint_with_vram_pattern(
+            &mut r0, &table, &backend, &prefix_a, src_slot_a, None, 0x41,
+        );
+        let _ = park_checkpoint_with_vram_pattern(
+            &mut r0, &table, &backend, &prefix_b, src_slot_b, None, 0x52,
+        );
+        assert_eq!(dm.parked_checkpoint_count(), 2);
+
+        let mut prompt_a = prefix_a.clone();
+        prompt_a.extend((0..256u32).map(|i| 90_000 + i));
+        let mut prompt_b = prefix_b.clone();
+        prompt_b.extend((0..128u32).map(|i| 80_000 + i));
+        let lane_a = make_batch_lane(prompt_a);
+        let lane_b = make_batch_lane(prompt_b);
+
+        assert!(matches!(
+            r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_a, &[], true),
+            WidePeerHydrationStep::AsyncInFlight
+        ));
+        assert_eq!(r1.wide_p2p_async.pending.len(), 1);
+        assert_eq!(events.event_record_count(), 1);
+
+        // A second distinct peer-matched join submits on the same P2P stream
+        // instead of deferring behind the single slot and falling through cold.
+        assert!(matches!(
+            r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_b, &[], true),
+            WidePeerHydrationStep::AsyncInFlight
+        ));
+        assert_eq!(r1.wide_p2p_async.pending.len(), 2);
+        assert_eq!(events.event_record_count(), 2);
+        assert_eq!(dm.wide_peer_hydration_stats().async_in_flight_submitted, 2);
+        assert!(r0.is_slot_p2p_pinned(src_slot_a));
+        assert!(r0.is_slot_p2p_pinned(src_slot_b));
+        let events_in_flight: Vec<u64> =
+            r1.wide_p2p_async.pending.iter().map(|p| p.event).collect();
+        assert_ne!(
+            events_in_flight[0], events_in_flight[1],
+            "concurrent hydrations must own distinct completion events"
+        );
+        assert!(!r1.poll_async_wide_peer_hydration());
+
+        // WaitJoin's event-driven helper blocks on (and completes) the oldest
+        // pending hydration, committing only that checkpoint and releasing its
+        // source pin while the second copy remains in flight.
+        assert!(r1.wait_async_wide_peer_hydration_event(std::time::Duration::from_millis(2)));
+        assert_eq!(r1.dual_mode_phase1_event, Some(0x2005));
+        assert_eq!(r1.wide_p2p_async.pending.len(), 1);
+        assert_eq!(r1.cached.len(), 1);
+        assert!(!r0.is_slot_p2p_pinned(src_slot_a));
+        assert!(r0.is_slot_p2p_pinned(src_slot_b));
+        match r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_a, &[], true) {
+            WidePeerHydrationStep::Ready {
+                hydrated,
+                cached_lookup,
+            } => {
+                assert!(hydrated);
+                assert!(cached_lookup.is_some());
+            }
+            WidePeerHydrationStep::AsyncInFlight => {
+                panic!("first completed slot must admit its waiting join");
+            }
+        }
+
+        events.complete_event(1, events_in_flight[1]);
+        assert!(r1.poll_async_wide_peer_hydration());
+        assert!(!r1.has_pending_async_wide_peer_hydration());
+        assert_eq!(r1.cached.len(), 2);
+        assert!(!r0.is_slot_p2p_pinned(src_slot_b));
+        assert_eq!(dm.wide_peer_hydration_stats().hits, 2);
+        assert_eq!(events.stream_sync_count(), 0);
+        match r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_b, &[], true) {
+            WidePeerHydrationStep::Ready {
+                hydrated,
+                cached_lookup,
+            } => {
+                assert!(hydrated);
+                assert!(cached_lookup.is_some());
+            }
+            WidePeerHydrationStep::AsyncInFlight => {
+                panic!("second completed slot must admit its waiting join");
             }
         }
     }

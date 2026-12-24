@@ -254,12 +254,21 @@ struct PendingStreamEvent {
     /// cross-rank BAR1 P2P advertisements until `event` signals complete on
     /// the GPU (empty for demotions and sparse prefetches).
     promoted_slots: Vec<i64>,
+    /// Exact GDDR7 destination page ids written by this promotion event.
+    /// `None` means the enqueue path could not prove the destination page set
+    /// and report-overlap checks must fail closed for any non-empty report.
+    promoted_pages: Option<Vec<u32>>,
     /// Cached-prefix slots (root + idle descendants) whose pages were demoted
     /// into Host-NUMA VMM by this async copy and require `compute_stream` to
     /// wait on `event` before reading, strict-clearing, parking, or releasing
     /// their `HostVmm` pages while `event` has not yet signaled (empty for
     /// promotions and sparse prefetches).
     demoted_slots: Vec<i64>,
+    /// Displaced GDDR7 VRAM pages (`pid < vram_boundary`) held by this
+    /// event's `displaced` leases, snapshotted once at push time so the
+    /// wave-boundary in-flight VRAM count never rescans lease page lists.
+    displaced_vram_pages: usize,
+    displaced_pages: usize,
 }
 
 /// FIFO stream-ordered retirement queue holding in-flight GPU completion events
@@ -269,6 +278,12 @@ pub(crate) struct VmmInFlightRetirementQueue {
     pending: VecDeque<PendingStreamEvent>,
     free_events: Vec<u64>,
     max_free_events: usize,
+    /// Immutable owning-GPU VRAM page boundary (`0..vram_boundary`), captured
+    /// from the runtime so push-time accounting needs no per-query scan.
+    vram_boundary: u64,
+    /// Sum of `PendingStreamEvent::displaced_vram_pages` across `pending`.
+    in_flight_displaced_vram_pages: usize,
+    held_displaced_pages: usize,
     /// Strictly monotonic counter assigning [`PendingStreamEvent::seq`].
     next_event_seq: u64,
     /// `(compute_stream, max_seq)` of the highest `copy_stream` event sequence
@@ -300,6 +315,7 @@ impl VmmInFlightRetirementQueue {
     #[must_use]
     pub(crate) fn with_precreated_events(
         max_free_events: usize,
+        vram_boundary: u64,
         precreated_events: Vec<u64>,
     ) -> Self {
         let max_free = max_free_events.max(precreated_events.len()).max(1);
@@ -307,6 +323,9 @@ impl VmmInFlightRetirementQueue {
             pending: VecDeque::new(),
             free_events: precreated_events,
             max_free_events: max_free,
+            vram_boundary,
+            in_flight_displaced_vram_pages: 0,
+            held_displaced_pages: 0,
             next_event_seq: 0,
             fenced_compute_stream: None,
             unsettled_promoted_counts: HashMap::new(),
@@ -342,6 +361,16 @@ impl VmmInFlightRetirementQueue {
         }
     }
 
+    #[inline]
+    fn pop_pending(&mut self) -> Option<PendingStreamEvent> {
+        let event = self.pending.pop_front()?;
+        // Even a failed sync permanently withholds its displaced leases:
+        // they are no longer pending returns that reclaim can credit.
+        self.in_flight_displaced_vram_pages -= event.displaced_vram_pages;
+        self.held_displaced_pages -= event.displaced_pages;
+        Some(event)
+    }
+
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn in_flight_events(&self) -> usize {
@@ -349,13 +378,8 @@ impl VmmInFlightRetirementQueue {
     }
 
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn held_displaced_pages(&self) -> usize {
-        self.pending
-            .iter()
-            .flat_map(|p| p.displaced.iter())
-            .map(|lease| lease.pages().len())
-            .sum()
+        self.held_displaced_pages
     }
 
     #[must_use]
@@ -370,34 +394,20 @@ impl VmmInFlightRetirementQueue {
         self.pending.back().map(|p| p.event)
     }
 
-    /// O(pending) check whether any in-flight copy event currently holds a
-    /// displaced GDDR7 VRAM lease (`pid < vram_boundary`) that draining would
-    /// return to [`PagePool`].
+    /// O(1) check whether any in-flight copy event currently holds a displaced
+    /// GDDR7 VRAM lease (`pid < vram_boundary`) that draining would return to
+    /// [`PagePool`].
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn has_in_flight_displaced_vram(&self, vram_boundary: u64) -> bool {
-        self.pending.iter().any(|p| {
-            p.displaced
-                .iter()
-                .any(|lease| lease.pages().iter().any(|&pid| pid < vram_boundary))
-        })
+    pub(crate) fn has_in_flight_displaced_vram(&self) -> bool {
+        self.in_flight_displaced_vram_pages > 0
     }
 
-    /// O(pending) count of displaced GDDR7 VRAM pages (`pid < vram_boundary`)
-    /// held by in-flight copy events that draining would return to [`PagePool`].
+    /// O(1) count of displaced GDDR7 VRAM pages (`pid < vram_boundary`) held by
+    /// in-flight copy events that draining would return to [`PagePool`].
     #[must_use]
-    pub(crate) fn in_flight_displaced_vram_pages(&self, vram_boundary: u64) -> usize {
-        self.pending
-            .iter()
-            .flat_map(|p| p.displaced.iter())
-            .map(|lease| {
-                lease
-                    .pages()
-                    .iter()
-                    .filter(|&&pid| pid < vram_boundary)
-                    .count()
-            })
-            .sum()
+    pub(crate) fn in_flight_displaced_vram_pages(&self) -> usize {
+        self.in_flight_displaced_vram_pages
     }
 
     /// Record that the most recently enqueued in-flight copy event promotes
@@ -410,6 +420,9 @@ impl VmmInFlightRetirementQueue {
         let Some(back) = self.pending.back_mut() else {
             return;
         };
+        // This legacy helper carries slot ids only; without exact destination
+        // page ids, report-overlap checks conservatively fail closed.
+        back.promoted_pages = None;
         back.promoted_slots.reserve(slots.len());
         for &slot in slots {
             back.promoted_slots.push(slot);
@@ -424,6 +437,51 @@ impl VmmInFlightRetirementQueue {
     #[must_use]
     pub(crate) fn has_unsettled_promotions(&self) -> bool {
         !self.unsettled_promoted_counts.is_empty()
+    }
+
+    /// Snapshot of the resident cached-prefix slots whose async Host-VMM ->
+    /// VRAM promotion has not yet settled on the copy stream. Order is
+    /// unspecified; callers that need deterministic diagnostics sort it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn unsettled_promoted_slots(&self) -> Vec<i64> {
+        self.unsettled_promoted_counts.keys().copied().collect()
+    }
+
+    /// Snapshot of exact GDDR7 destination page ids written by unsettled
+    /// Host-VMM -> VRAM promotion events, plus whether the evidence is
+    /// complete for every unsettled promotion.
+    ///
+    /// `complete == false` means at least one unsettled promotion lacks exact
+    /// destination page ids (legacy slot-only attach or failed copy event) or
+    /// a permanent `event_sync` taint exists; callers must fail closed and
+    /// settle the copy stream for any non-empty peer-read report.
+    #[must_use]
+    pub(crate) fn unsettled_promoted_page_ids(&self) -> (std::borrow::Cow<'_, [u32]>, bool) {
+        use std::borrow::Cow;
+        if self.unsettled_promoted_counts.is_empty() {
+            return (Cow::Borrowed(&[]), true);
+        }
+        // Borrow a single wave's already sorted evidence. Only overlapping
+        // promotion waves need a temporary union at the report boundary.
+        let mut pages: Cow<'_, [u32]> = Cow::Borrowed(&[]);
+        let mut complete = self.permanently_unsettled_promoted_slots.is_empty();
+        for pending in &self.pending {
+            if pending.promoted_slots.is_empty() {
+                continue;
+            }
+            match pending.promoted_pages.as_deref() {
+                Some(ids) if pages.is_empty() => pages = Cow::Borrowed(ids),
+                Some(ids) => pages.to_mut().extend_from_slice(ids),
+                None => complete = false,
+            }
+        }
+        if let Cow::Owned(ids) = &mut pages {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let complete = complete && !pages.is_empty();
+        (pages, complete)
     }
 
     /// O(1) check whether `slot` has any in-flight Host-VMM -> VRAM promotion
@@ -574,14 +632,13 @@ impl VmmInFlightRetirementQueue {
     }
 
     pub(crate) fn push_in_flight(&mut self, event: u64, displaced: Option<PageLease>) {
-        let seq = self.alloc_event_seq();
-        self.pending.push_back(PendingStreamEvent {
-            seq,
+        self.push_in_flight_wave(
             event,
-            displaced: displaced.into_iter().collect(),
-            promoted_slots: Vec::new(),
-            demoted_slots: Vec::new(),
-        });
+            displaced.into_iter().collect(),
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
     }
 
     /// Push one coalesced wave event fencing every displaced source lease,
@@ -592,8 +649,21 @@ impl VmmInFlightRetirementQueue {
         event: u64,
         displaced: Vec<PageLease>,
         promoted_slots: Vec<i64>,
+        promoted_pages: Option<Vec<u32>>,
         demoted_slots: Vec<i64>,
     ) {
+        let mut displaced_pages = 0;
+        let mut displaced_vram_pages = 0;
+        for lease in &displaced {
+            let pages = lease.pages();
+            displaced_pages += pages.len();
+            displaced_vram_pages += pages
+                .iter()
+                .filter(|&&pid| pid < self.vram_boundary)
+                .count();
+        }
+        self.held_displaced_pages += displaced_pages;
+        self.in_flight_displaced_vram_pages += displaced_vram_pages;
         for &slot in &promoted_slots {
             let count = self.unsettled_promoted_counts.entry(slot).or_insert(0);
             *count = count.saturating_add(1);
@@ -603,12 +673,21 @@ impl VmmInFlightRetirementQueue {
             *count = count.saturating_add(1);
         }
         let seq = self.alloc_event_seq();
+        let mut promoted_pages =
+            promoted_pages.filter(|pages| !promoted_slots.is_empty() && !pages.is_empty());
+        if let Some(pages) = &mut promoted_pages {
+            pages.sort_unstable();
+            pages.dedup();
+        }
         self.pending.push_back(PendingStreamEvent {
             seq,
             event,
             displaced,
             promoted_slots,
+            promoted_pages,
             demoted_slots,
+            displaced_vram_pages,
+            displaced_pages,
         });
     }
 
@@ -652,7 +731,7 @@ impl VmmInFlightRetirementQueue {
                 }
                 Err(err) => return (retired_leases, settled_promoted_slots, Err(err)),
             }
-            let done = self.pending.pop_front().expect("checked non-empty");
+            let done = self.pop_pending().expect("checked non-empty");
             if !done.promoted_slots.is_empty() {
                 settled_promoted_slots += self.settle_promoted_slots(&done.promoted_slots);
             }
@@ -679,7 +758,7 @@ impl VmmInFlightRetirementQueue {
     ) -> (usize, usize, Result<()>) {
         let mut retired_leases = 0usize;
         let mut settled_promoted_slots = 0usize;
-        while let Some(front) = self.pending.pop_front() {
+        while let Some(front) = self.pop_pending() {
             if let Err(err) = backend.event_sync(front.event) {
                 // Fail-closed: if `event_sync` fails, DMA reading `displaced`
                 // or writing migrated pages may still be active; withhold
@@ -743,7 +822,7 @@ impl VmmInFlightRetirementQueue {
             .rposition(|entry| !entry.promoted_slots.is_empty())
         {
             for _ in 0..=last_promo_idx {
-                let Some(front) = self.pending.pop_front() else {
+                let Some(front) = self.pop_pending() else {
                     break;
                 };
                 if let Err(err) = backend.event_sync(front.event) {
@@ -964,7 +1043,7 @@ impl VmmInFlightRetirementQueue {
     /// calling CUDA sync/destroy APIs during operator stop or runtime world
     /// abort (`#2530` parity).
     pub(crate) fn leak_for_abort(&mut self) {
-        while let Some(front) = self.pending.pop_front() {
+        while let Some(front) = self.pop_pending() {
             for displaced in front.displaced {
                 std::mem::forget(displaced);
             }
@@ -1349,6 +1428,7 @@ impl VmmTierRuntime {
 
         let retirements = VmmInFlightRetirementQueue::with_precreated_events(
             config.max_event_pool,
+            vram_pages,
             std::mem::take(precreated_events),
         );
 
@@ -1494,8 +1574,7 @@ impl VmmTierRuntime {
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn has_in_flight_displaced_vram(&self) -> bool {
-        self.retirements
-            .has_in_flight_displaced_vram(self.vram_pages)
+        self.retirements.has_in_flight_displaced_vram()
     }
 
     /// Exact number of displaced GDDR7 VRAM pages held by in-flight copy
@@ -1503,8 +1582,7 @@ impl VmmTierRuntime {
     #[inline]
     #[must_use]
     pub(crate) fn in_flight_displaced_vram_pages(&self) -> usize {
-        self.retirements
-            .in_flight_displaced_vram_pages(self.vram_pages)
+        self.retirements.in_flight_displaced_vram_pages()
     }
 
     /// O(1) check whether `slot` has an unsettled async Host-VMM -> VRAM
@@ -1513,6 +1591,23 @@ impl VmmTierRuntime {
     #[must_use]
     pub(crate) fn is_slot_promotion_unsettled(&self, slot: i64) -> bool {
         self.retirements.is_slot_promotion_unsettled(slot)
+    }
+
+    /// Snapshot of the resident cached-prefix slots whose async Host-VMM ->
+    /// VRAM promotion has not yet settled on this rank's copy stream. Used to
+    /// prove a dual-mode report references none of their pages before skipping
+    /// the blocking peer-read fence.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn unsettled_promoted_slots(&self) -> Vec<i64> {
+        self.retirements.unsettled_promoted_slots()
+    }
+
+    /// Snapshot exact GDDR7 destination page ids written by unsettled
+    /// Host-VMM -> VRAM promotions, plus whether the evidence is complete.
+    #[must_use]
+    pub(crate) fn unsettled_promoted_page_ids(&self) -> (std::borrow::Cow<'_, [u32]>, bool) {
+        self.retirements.unsettled_promoted_page_ids()
     }
 
     /// O(1) check whether `slot` has an unsettled async VRAM -> Host-VMM
@@ -1819,6 +1914,7 @@ impl VmmTierRuntime {
         &mut self,
         displaced: Vec<PageLease>,
         promoted_slots: Vec<i64>,
+        promoted_pages: Option<Vec<u32>>,
         demoted_slots: Vec<i64>,
         backend: &mut B,
     ) -> Result<VmmWaveCommitOutcome> {
@@ -1840,6 +1936,7 @@ impl VmmTierRuntime {
                     event,
                     displaced,
                     promoted_slots,
+                    promoted_pages,
                     demoted_slots,
                 );
                 Ok(VmmWaveCommitOutcome::Recorded(event))
@@ -1974,7 +2071,8 @@ impl VmmTierRuntime {
                 }
             }
         }
-        let commit_res = self.commit_wave_event(wave_displaced, Vec::new(), Vec::new(), backend);
+        let commit_res =
+            self.commit_wave_event(wave_displaced, Vec::new(), None, Vec::new(), backend);
         if let Some(err) = loop_err {
             return Err(err);
         }
@@ -2168,6 +2266,151 @@ mod tests {
         // Clean shutdown destroys every pooled event handle cleanly.
         assert_eq!(rt.retirements.shutdown(&mut backend).unwrap(), 0);
         assert_eq!(backend.destroyed_events, vec![ev1]);
+    }
+
+    #[test]
+    fn in_flight_displaced_vram_pages_are_accounted_incrementally_across_events() {
+        let planes = dsv41_mock_planes(64);
+        let mut backend = MockVmmBackend::new(&planes);
+        backend.auto_ready_events = false;
+        let pool = PagePool::with_tiers(24, 40, KvHygiene::ReuseAsync, PageAllocPolicy::Buddy);
+        let mut rt = VmmTierRuntime::new_mock(
+            planes.clone(),
+            24,
+            40,
+            13,
+            Some(&pool),
+            VmmTierRuntimeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 0);
+        assert!(!rt.has_in_flight_displaced_vram());
+
+        // 3 VRAM pages demoted -> exactly 3 displaced VRAM pages in flight.
+        let mut lease = pool.lease_in_tier(PageTier::Vram, 8).unwrap();
+        rt.migrate_lease_async(
+            &pool,
+            &mut lease,
+            &[0, 1, 2],
+            PageTier::HostVmm,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 3);
+        assert!(rt.has_in_flight_displaced_vram());
+
+        // A second event promoting 2 Host-VMM pages displaces only Host-VMM
+        // pages, so the incremental VRAM count stays 3 until event 1 retires.
+        let mut host_lease = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        rt.migrate_lease_async(
+            &pool,
+            &mut host_lease,
+            &[0, 1],
+            PageTier::Vram,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(rt.retirements().in_flight_events(), 2);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 3);
+        assert_eq!(rt.retirements().held_displaced_pages(), 5);
+        assert!(rt.has_in_flight_displaced_vram());
+        assert_eq!(rt.poll_retirements(&mut backend).unwrap(), 0);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 3);
+
+        // Draining both events subtracts each event's recorded displaced count.
+        assert_eq!(rt.drain_all(&mut backend).unwrap(), 2);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 0);
+        assert!(!rt.has_in_flight_displaced_vram());
+
+        // Wave-queued migration records its displaced VRAM count on commit.
+        let mut wave_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let (_, displaced) = rt
+            .migrate_lease_wave_queued(
+                &pool,
+                &mut wave_lease,
+                &[0],
+                PageTier::HostVmm,
+                &mut backend,
+            )
+            .unwrap();
+        let displaced = displaced.expect("wave migration displaces one lease");
+        assert!(
+            matches!(
+                rt.commit_wave_event(vec![displaced], Vec::new(), None, Vec::new(), &mut backend)
+                    .unwrap(),
+                VmmWaveCommitOutcome::Recorded(_)
+            ),
+            "wave event must record even when auto-ready is disabled"
+        );
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 1);
+        assert!(rt.has_in_flight_displaced_vram());
+        assert_eq!(rt.drain_all(&mut backend).unwrap(), 1);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 0);
+        assert_eq!(rt.retirements().held_displaced_pages(), 0);
+    }
+
+    #[test]
+    fn failed_event_sync_revokes_only_the_withheld_events_vram_credit() {
+        let planes = dsv41_mock_planes(40);
+        let mut inner = MockVmmBackend::new(&planes);
+        inner.auto_ready_events = false;
+        let mut backend = FaultInjectingVmmBackend {
+            inner,
+            fail_event_create: false,
+            fail_event_sync: true,
+            event_create_calls: 0,
+        };
+        let pool = PagePool::with_tiers(16, 24, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut rt = VmmTierRuntime::new_mock(
+            planes.clone(),
+            16,
+            24,
+            17,
+            Some(&pool),
+            VmmTierRuntimeConfig::default(),
+        )
+        .unwrap();
+
+        let mut first_lease = pool.lease_in_tier(PageTier::Vram, 3).unwrap();
+        rt.migrate_lease_async(
+            &pool,
+            &mut first_lease,
+            &[0, 1, 2],
+            PageTier::HostVmm,
+            &mut backend,
+        )
+        .unwrap();
+        let mut second_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        rt.migrate_lease_async(
+            &pool,
+            &mut second_lease,
+            &[0, 1],
+            PageTier::HostVmm,
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 5);
+        let vram_used_before_failure = pool.tier_stats().vram_in_use;
+        assert_eq!(vram_used_before_failure, 5);
+
+        // The first event's sync fails: its displaced lease is withheld forever
+        // (fail-closed), while the second event remains pending and keeps its
+        // 2-page VRAM credit.
+        assert!(rt.drain_all(&mut backend).is_err());
+        assert_eq!(rt.retirements().in_flight_events(), 1);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 2);
+        assert_eq!(rt.retirements().held_displaced_pages(), 2);
+        assert!(rt.has_in_flight_displaced_vram());
+        assert_eq!(pool.tier_stats().vram_in_use, vram_used_before_failure);
+
+        // Retiring the second event clears the remaining credit; the forgotten
+        // 3 pages stay unavailable in the pool.
+        backend.fail_event_sync = false;
+        assert_eq!(rt.drain_all(&mut backend).unwrap(), 1);
+        assert_eq!(rt.in_flight_displaced_vram_pages(), 0);
+        assert!(!rt.has_in_flight_displaced_vram());
+        assert_eq!(rt.retirements().held_displaced_pages(), 0);
+        assert_eq!(pool.tier_stats().vram_in_use, 3);
     }
 
     #[test]
@@ -2665,6 +2908,7 @@ mod tests {
         let host_in_use_before_failed_drain = pool.tier_stats().host_vmm_in_use;
         backend.fail_event_sync = true;
         assert!(rt.drain_all(&mut backend).is_err());
+        assert_eq!(rt.retirements().held_displaced_pages(), 0);
         assert_eq!(
             pool.tier_stats().host_vmm_in_use,
             host_in_use_before_failed_drain,
@@ -2686,6 +2930,7 @@ mod tests {
         rt.note_latest_event_promoted_slots(&[55]);
         let host_in_use_before_abort = pool.tier_stats().host_vmm_in_use;
         rt.leak_for_abort();
+        assert_eq!(rt.retirements().held_displaced_pages(), 0);
         assert_eq!(rt.retirements().in_flight_events(), 0);
         assert_eq!(rt.retirements().pooled_events(), 0);
         assert_eq!(rt.retirements().unsettled_promoted_slot_count(), 0);
@@ -2970,7 +3215,7 @@ mod tests {
         let d_ok = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let host_in_use_before = pool.tier_stats().host_vmm_in_use;
         let out = rt
-            .commit_wave_event(vec![d_ok], vec![55], Vec::new(), &mut backend)
+            .commit_wave_event(vec![d_ok], vec![55], None, Vec::new(), &mut backend)
             .unwrap();
         assert_eq!(out, VmmWaveCommitOutcome::SyncedFallback { retired: 1 });
         assert_eq!(backend.stream_sync_calls, 1);
@@ -2984,7 +3229,7 @@ mod tests {
         let d_leak = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let host_in_use_leak = pool.tier_stats().host_vmm_in_use;
         assert!(rt
-            .commit_wave_event(vec![d_leak], vec![77], vec![88], &mut backend)
+            .commit_wave_event(vec![d_leak], vec![77], None, vec![88], &mut backend)
             .is_err());
         assert_eq!(
             pool.tier_stats().host_vmm_in_use,
@@ -3040,7 +3285,7 @@ mod tests {
         // Wave 1: demotes slots [10, 11] -> ev1
         let d1 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(ev1) = rt
-            .commit_wave_event(vec![d1], Vec::new(), vec![10, 11], &mut backend)
+            .commit_wave_event(vec![d1], Vec::new(), None, vec![10, 11], &mut backend)
             .unwrap()
         else {
             panic!("expected recorded wave event 1");
@@ -3048,7 +3293,7 @@ mod tests {
         // Wave 2: demotes slot [20] -> ev2
         let d2 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(ev2) = rt
-            .commit_wave_event(vec![d2], Vec::new(), vec![20], &mut backend)
+            .commit_wave_event(vec![d2], Vec::new(), None, vec![20], &mut backend)
             .unwrap()
         else {
             panic!("expected recorded wave event 2");
@@ -3056,7 +3301,7 @@ mod tests {
         // Wave 3: promotes slot [30] -> ev3
         let d3 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(ev3) = rt
-            .commit_wave_event(vec![d3], vec![30], Vec::new(), &mut backend)
+            .commit_wave_event(vec![d3], vec![30], None, Vec::new(), &mut backend)
             .unwrap()
         else {
             panic!("expected recorded wave event 3");
@@ -3121,7 +3366,7 @@ mod tests {
         // even after popping the event from `pending`, and rekey transfers the taint.
         let d4 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(_ev4) = rt
-            .commit_wave_event(vec![d4], Vec::new(), vec![42], &mut backend)
+            .commit_wave_event(vec![d4], Vec::new(), None, vec![42], &mut backend)
             .unwrap()
         else {
             panic!("expected recorded wave event 4");
@@ -3180,7 +3425,7 @@ mod tests {
         // Wave 1 promotes slots [10, 11] (`ev1`).
         let d1 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(ev1) = rt
-            .commit_wave_event(vec![d1], vec![10, 11], Vec::new(), &mut backend)
+            .commit_wave_event(vec![d1], vec![10, 11], None, Vec::new(), &mut backend)
             .unwrap()
         else {
             panic!("expected recorded promotion wave event 1");
@@ -3188,7 +3433,7 @@ mod tests {
         // Wave 2 promotes slot [20] (`ev2`).
         let d2 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(ev2) = rt
-            .commit_wave_event(vec![d2], vec![20], Vec::new(), &mut backend)
+            .commit_wave_event(vec![d2], vec![20], None, Vec::new(), &mut backend)
             .unwrap()
         else {
             panic!("expected recorded promotion wave event 2");
@@ -3196,7 +3441,7 @@ mod tests {
         // Wave 3 demotes slot [30] (`ev3`).
         let d3 = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(_ev3) = rt
-            .commit_wave_event(vec![d3], Vec::new(), vec![30], &mut backend)
+            .commit_wave_event(vec![d3], Vec::new(), None, vec![30], &mut backend)
             .unwrap()
         else {
             panic!("expected recorded demotion wave event 3");
@@ -3264,7 +3509,7 @@ mod tests {
 
         let d4 = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
         let VmmWaveCommitOutcome::Recorded(_ev4) = rt
-            .commit_wave_event(vec![d4], vec![42], Vec::new(), &mut backend)
+            .commit_wave_event(vec![d4], vec![42], None, Vec::new(), &mut backend)
             .unwrap()
         else {
             panic!("expected recorded promotion wave event 4");

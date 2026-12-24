@@ -533,7 +533,8 @@ impl Serving {
             return None;
         }
         let page = self.page_tokens.max(1);
-        let masked = self.masks_native_request(input.native.as_deref());
+        let masked =
+            input.packed_grammar.is_some() || self.masks_native_request(input.native.as_deref());
         let forced_dense = self.prefills_dense(input.logprobs.is_some(), &input.sampling);
         let requires_spec = self.requires_spec_checkpoint(cohort.max(1), forced_dense, masked);
         let arm = if requires_spec {
@@ -831,7 +832,8 @@ impl Serving {
             max_batch: self.max_batch,
             page_rebinding_measured: true,
         };
-        let masked = self.masks_native_request(input.native.as_deref());
+        let masked =
+            input.packed_grammar.is_some() || self.masks_native_request(input.native.as_deref());
         self.host_restore_defer = defer_host_restore;
         self.pending_local_chain = precomputed_local_chain.clone();
         let defer_on_vram_busy = !lives.is_empty();
@@ -961,6 +963,21 @@ impl Serving {
         let mut resume = admission.resume;
         let prefix_ticket = admission.ticket;
         let prefix_view = admission.view;
+        if let Some(miss) = input.prefix_requirement.check(
+            resume.prefix_len,
+            input.ids.len(),
+            self.page_tokens,
+            self.exact_continue,
+        ) {
+            self.prefix_abandon_prelaunch_lane(
+                slot as i64,
+                prefix_ticket,
+                resume.prefix_slot,
+                resume.snapshot_slot,
+            );
+            reply_prefix_cache_miss(&mut conn, &mut self.metrics, protocol, miss);
+            return Ok(PreparedInnerOutcome::Refused { conn });
+        }
         // A deferred host return has no resident source entry and no suffix
         // lease yet. Its image, destination pages and row live exclusively in
         // the host tier until the all-ready step plan promotes it; taking a
@@ -1051,15 +1068,15 @@ impl Serving {
                 .self_test
                 .as_ref()
                 .is_some_and(|state| state.window_active());
+        let mut packed_mask = self.build_admission_mask_lane(
+            input.native.as_deref(),
+            input.packed_grammar,
+            input.reasoning_expected,
+            &input.token_stops,
+        )?;
         let native = input.native.map(|config| {
-            let mut stream = NativeStream::for_admission(
-                config,
-                &chunk.id,
-                input.reasoning_expected,
-                masked,
-                &self.eos,
-                &input.token_stops,
-            );
+            let mut stream = NativeStream::new(config, &chunk.id);
+            stream.mask = packed_mask.take();
             if arm_provenance {
                 stream.arm_provenance();
             }
@@ -1107,6 +1124,7 @@ impl Serving {
             grammar: input.grammar,
             tool: input.tool,
             native,
+            packed_mask,
             reasoning_expected: input.reasoning_expected,
             cache_salt: input.cache_salt,
             logprob_answer_started: !input.reasoning_expected,
@@ -1236,7 +1254,7 @@ impl Serving {
         let pooled = self.kv_pool.is_some();
         let mut pending = candidates.into_iter();
         let mut lives: Vec<Live> = Vec::new();
-        while let Some(candidate) = pending.next() {
+        while let Some(mut candidate) = pending.next() {
             // Admission of one 164k-token lane (page lease, prefix lookup,
             // state row) is visible work; peers waiting at the wave's step-0
             // plan reset their dead-rank bound on it.
@@ -1296,7 +1314,8 @@ impl Serving {
                     }
                 }
             };
-            let masked = self.masks_native_request(candidate.input.native.as_deref());
+            let masked = candidate.input.packed_grammar.is_some()
+                || self.masks_native_request(candidate.input.native.as_deref());
             self.host_restore_defer = defer_host_restore;
             let admission = self.prefix_admit_with_cohort_arm_and_salt(
                 candidate.reply.prefix_route(),
@@ -1346,6 +1365,27 @@ impl Serving {
             let mut resume = admission.resume;
             let prefix_ticket = admission.ticket;
             let prefix_view = admission.view;
+            if let Some(miss) = candidate.input.prefix_requirement.check(
+                resume.prefix_len,
+                candidate.input.ids.len(),
+                self.page_tokens,
+                self.exact_continue,
+            ) {
+                self.prefix_abandon_prelaunch_lane(
+                    lives.len() as i64,
+                    prefix_ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
+                let mut conn = candidate.conn;
+                reply_prefix_cache_miss(
+                    &mut conn,
+                    &mut self.metrics,
+                    candidate.reply.protocol(),
+                    miss,
+                );
+                continue;
+            }
             let host_pending = resume.prefix_slot == HOST_RETURN_PENDING_SLOT;
             if !pooled && !host_pending {
                 let ceiling = self.lane_page_ceiling(lives.len());
@@ -1368,6 +1408,25 @@ impl Serving {
                     });
                 }
             }
+            let mut packed_mask = match self.build_admission_mask_lane(
+                candidate.input.native.as_deref(),
+                candidate.input.packed_grammar.take(),
+                candidate.input.reasoning_expected,
+                &candidate.input.token_stops,
+            ) {
+                Ok(mask) => mask,
+                Err(error) => {
+                    self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                    let mut unadmitted = Vec::with_capacity(pending.len() + 1);
+                    unadmitted.push(candidate);
+                    unadmitted.extend(pending);
+                    return Err(WaveAdmissionFailure {
+                        error,
+                        unadmitted,
+                        lives,
+                    });
+                }
+            };
             let WaveCandidate {
                 stamp,
                 session,
@@ -1386,14 +1445,8 @@ impl Serving {
                     .as_ref()
                     .is_some_and(|state| state.window_active());
             let native = input.native.map(|config| {
-                let mut stream = NativeStream::for_admission(
-                    config,
-                    &chunk.id,
-                    input.reasoning_expected,
-                    masked,
-                    &self.eos,
-                    &input.token_stops,
-                );
+                let mut stream = NativeStream::new(config, &chunk.id);
+                stream.mask = packed_mask.take();
                 if arm_provenance {
                     stream.arm_provenance();
                 }
@@ -1439,6 +1492,7 @@ impl Serving {
                 grammar: input.grammar,
                 tool: input.tool,
                 native,
+                packed_mask,
                 reasoning_expected: input.reasoning_expected,
                 logprob_answer_started: !input.reasoning_expected,
                 streaming: input.streaming,
@@ -1607,6 +1661,7 @@ mod cold_pioneer_tests {
             continuous_usage_stats: false,
             logprobs: None,
             grammar: None,
+            packed_grammar: None,
             tool: false,
             native: None,
             reasoning_expected: false,
@@ -1621,6 +1676,7 @@ mod cold_pioneer_tests {
             exact_end_ok,
             test: TestControls::default(),
             cache_salt: None,
+            prefix_requirement: PrefixRequirement::default(),
             n: 1,
         }
     }

@@ -395,14 +395,46 @@ impl ReferenceRouter {
             && self.free_pages[rank] >= estimated_pages
     }
 
+    fn large_cache_skew_limit(&self, base_skew: usize, cached_pages: usize) -> usize {
+        if self.max_skew == 0 || cached_pages < LARGE_CACHE_MIN_PAGES {
+            return base_skew;
+        }
+        let bonus = cached_pages / LARGE_CACHE_PAGES_PER_SKEW_LANE;
+        base_skew
+            .max(self.max_skew)
+            .saturating_add(bonus)
+            .min(self.max_lanes_per_rank)
+    }
+
+    fn large_cache_extra_slack(&self, allow_slack: bool, cached_pages: usize) -> usize {
+        if !allow_slack || self.affinity_slack == 0 || cached_pages < LARGE_CACHE_MIN_PAGES {
+            return 0;
+        }
+        (cached_pages / LARGE_CACHE_PAGES_PER_SLACK_LANE)
+            .min(self.max_lanes_per_rank / 2)
+            .min(LARGE_CACHE_MAX_EXTRA_SLACK)
+    }
+
     fn has_affinity_capacity(
         &self,
         rank: usize,
         estimated_pages: usize,
         allow_slack: bool,
     ) -> bool {
+        self.has_affinity_capacity_with_extra_slack(rank, estimated_pages, allow_slack, 0)
+    }
+
+    fn has_affinity_capacity_with_extra_slack(
+        &self,
+        rank: usize,
+        estimated_pages: usize,
+        allow_slack: bool,
+        extra_slack: usize,
+    ) -> bool {
         let cap = if allow_slack {
-            self.max_lanes_per_rank.saturating_add(self.affinity_slack)
+            self.max_lanes_per_rank
+                .saturating_add(self.affinity_slack)
+                .saturating_add(extra_slack)
         } else {
             self.max_lanes_per_rank
         };
@@ -631,9 +663,10 @@ impl ReferenceRouter {
                 let batch_dup_blocked = batch_dup
                     && any_below_bucket_all
                     && self.active_lanes[preferred] >= target_bucket;
-                if !batch_dup_blocked
-                    && self.active_lanes[preferred] <= min_active.saturating_add(narrow_skew)
-                {
+                let within_narrow_skew = self.active_lanes[preferred]
+                    <= min_active
+                        .saturating_add(self.large_cache_skew_limit(narrow_skew, estimated_pages));
+                if !batch_dup_blocked && within_narrow_skew {
                     self.active_lanes[preferred] += 1;
                     self.increment_active_hash(prefix_hash);
                     self.stats.total_assignments += 1;
@@ -836,7 +869,13 @@ impl ReferenceRouter {
         if min_active == usize::MAX {
             if effective_allow_slack {
                 if let Some(a) = affinity {
-                    if self.has_affinity_capacity(a.home, estimated_pages, true) {
+                    let extra_slack = self.large_cache_extra_slack(true, estimated_pages);
+                    if self.has_affinity_capacity_with_extra_slack(
+                        a.home,
+                        estimated_pages,
+                        true,
+                        extra_slack,
+                    ) {
                         for r in 0..world {
                             if self.free_pages[r] >= estimated_pages {
                                 min_active = min_active.min(self.active_lanes[r]);
@@ -947,9 +986,17 @@ impl ReferenceRouter {
                 && self.active_lanes[alt] <= skew_limit
                 && !is_binding(alt, self.active_lanes[alt])
                 && !(batch_dup && any_below_bucket && self.active_lanes[alt] >= target_bucket);
-            let home_has_cap =
-                self.has_affinity_capacity(preferred, estimated_pages, effective_allow_slack);
-            let home_within_skew = home_has_cap && self.active_lanes[preferred] <= skew_limit;
+            let home_extra_slack =
+                self.large_cache_extra_slack(effective_allow_slack, estimated_pages);
+            let home_skew_limit = min_active
+                .saturating_add(self.large_cache_skew_limit(self.max_skew, estimated_pages));
+            let home_has_cap = self.has_affinity_capacity_with_extra_slack(
+                preferred,
+                estimated_pages,
+                effective_allow_slack,
+                home_extra_slack,
+            );
+            let home_within_skew = home_has_cap && self.active_lanes[preferred] <= home_skew_limit;
             let batch_dup_over_bucket =
                 batch_dup && any_below_bucket && self.active_lanes[preferred] >= target_bucket;
             let bucket_redirect = home_within_skew
@@ -1201,10 +1248,18 @@ fn dp_rank_assigner_differential_parity_matches_reference() {
         ref_r.set_affinity_slack(slack);
         let mut leased = Vec::new();
         for step in 0..1_500u64 {
+            let next_pages = |rng: &mut dyn FnMut() -> u64| -> usize {
+                let r = rng();
+                if r.is_multiple_of(5) {
+                    (r % 1_800 + 256) as usize
+                } else {
+                    (r % 200 + 1) as usize
+                }
+            };
             match next_u64() % 12 {
                 0..=2 => {
                     let key = (next_u64() % 5 != 0).then(|| next_u64() % 180);
-                    let pages = (next_u64() % 200 + 1) as usize;
+                    let pages = next_pages(&mut next_u64);
                     let allow_slack = next_u64() % 2 == 0;
                     let a = opt.assign_with_slack(key, pages, allow_slack);
                     let b = ref_r.assign_inner::<false>(key, pages, allow_slack, false);
@@ -1219,7 +1274,7 @@ fn dp_rank_assigner_differential_parity_matches_reference() {
                     let mut bids_a: Vec<_> = (0..n)
                         .map(|_| {
                             let key = (next_u64() % 4 != 0).then(|| next_u64() % 180);
-                            bid(key, (next_u64() % 200 + 1) as usize)
+                            bid(key, next_pages(&mut next_u64))
                         })
                         .collect();
                     let mut bids_b = bids_a.clone();
@@ -1241,7 +1296,7 @@ fn dp_rank_assigner_differential_parity_matches_reference() {
                 }
                 5 => {
                     let key = (next_u64() % 4 != 0).then(|| next_u64() % 180);
-                    let pages = (next_u64() % 200 + 1) as usize;
+                    let pages = next_pages(&mut next_u64);
                     let a = opt.assign_narrow_balanced(key, pages);
                     let b = ref_r.assign_narrow_inner::<false>(key, pages, false);
                     assert_eq!(a, b, "narrow mismatch step={step}");

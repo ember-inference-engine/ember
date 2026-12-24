@@ -975,6 +975,112 @@ fn dp_ep_settle_retires_spec_lane_at_context_limit_instead_of_looping() {
 }
 
 #[test]
+fn wide_transfer_credit_excludes_idle_anchor_even_without_ring_mutation() {
+    use crate::serve::continuations::PinBasis;
+    use crate::serve::snapshot_overflow::SnapshotOverflow;
+    use crate::serve::tests::{pooled_hit_serving, store_pooled_entry};
+
+    for span in [1, 1024, 1025] {
+        let mut serving = pooled_hit_serving(16, 9 + span);
+        serving.slot_lo = 10;
+        if span > 1 {
+            serving.overflow = Some(SnapshotOverflow::new(2, 2, 4096, &[], 64).unwrap());
+        }
+        drop(store_pooled_entry(
+            &mut serving,
+            vec![7; 32],
+            10,
+            32,
+            4,
+            crate::prefix_cache::StateArm::Dense,
+        ));
+        let count = |s: &Serving| s.count_wide_rebalance_available_tx_rows(&[], None);
+        assert_eq!(count(&serving), span as usize);
+        let chain = serving.cached[0].chain.as_ref().unwrap();
+        let key = (chain.domain(), *chain.hashes().last().unwrap());
+        serving
+            .continuations
+            .create_or_append(
+                &serde_json::json!({
+                    "name": "wide-tx",
+                    "messages": [{"role": "user", "content": "prefix"}],
+                    "pinned": true,
+                }),
+                None,
+                "",
+                "",
+                serving.cache_now_ms(),
+                |_, _, _, _, _| PinBasis {
+                    token_count: 32,
+                    pin_keys: vec![key],
+                },
+            )
+            .unwrap();
+        assert_eq!(count(&serving), span as usize - 1);
+        serving.reserved_snapshots.insert(10);
+        assert_eq!(count(&serving), span as usize - 1);
+        serving
+            .continuations
+            .delete("wide-tx", "", serving.cache_now_ms())
+            .unwrap();
+        assert_eq!(count(&serving), span as usize - 1);
+        serving.reserved_snapshots.remove(&10);
+        assert_eq!(count(&serving), span as usize);
+    }
+}
+
+#[test]
+fn router_idle_pages_follow_pin_replacement_and_reader_release() {
+    use crate::serve::tests::{pooled_hit_serving, store_pooled_entry};
+    let mut serving = pooled_hit_serving(16, 16);
+    for (slot, span) in [(2, 32), (1, 64)] {
+        drop(store_pooled_entry(
+            &mut serving,
+            vec![slot as u32; span],
+            slot,
+            span,
+            8,
+            crate::prefix_cache::StateArm::Dense,
+        ));
+    }
+    let pin = |idx: usize| {
+        let chain = serving.cached[idx].chain.as_ref().unwrap();
+        Arc::new(std::collections::HashSet::from([(
+            chain.domain(),
+            *chain.hashes().last().unwrap(),
+        )]))
+    };
+    let mut memo = IdlePrefixPages::default();
+    assert_eq!(memo.get(&serving.cached, None), 6);
+    let first = pin(0);
+    assert_eq!(memo.get(&serving.cached, Some(Arc::clone(&first))), 2);
+    assert_eq!(memo.get(&serving.cached, Some(first)), 2);
+    assert_eq!(memo.get(&serving.cached, Some(pin(1))), 4);
+    assert_eq!(memo.get(&serving.cached, None), 6);
+    let key = memo.ring;
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, 16);
+    serving
+        .cached
+        .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| {
+            e.last_active_ms += 1
+        });
+    assert_eq!(memo.get(&serving.cached, None), 6);
+    assert_eq!(memo.ring, key);
+    serving
+        .cached
+        .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| e.claim_reader());
+    assert_eq!(memo.get(&serving.cached, None), 2);
+    serving
+        .cached
+        .mutate_metadata_at(0, &mut serving.resident_chain_index, |e| {
+            e.release_reader();
+        });
+    assert_eq!(memo.get(&serving.cached, None), 6);
+}
+
+#[test]
 fn reclaimable_idle_prefix_pages_excludes_in_use_and_live_subtree_ancestors() {
     let pool = ember_core::PagePool::new(64);
     let mk_entry = |slot: i64, parent: Option<i64>, pages: usize, in_use: bool| {
@@ -1000,10 +1106,16 @@ fn reclaimable_idle_prefix_pages_excludes_in_use_and_live_subtree_ancestors() {
     ring.push_back(mk_entry(2, Some(1), 5, true));
     ring.push_back(mk_entry(3, None, 8, false));
     ring.push_back(mk_entry(4, Some(3), 6, false));
-    assert_eq!(reclaimable_idle_prefix_pages(&ring), 14);
+    assert_eq!(
+        super::super::cache::idle_cached_reclaimable_pages_fast(&ring),
+        14
+    );
     // Once Child A releases `in_use`, all 29 pages become reclaimable.
     ring[1].in_use = false;
-    assert_eq!(reclaimable_idle_prefix_pages(&ring), 29);
+    assert_eq!(
+        super::super::cache::idle_cached_reclaimable_pages_fast(&ring),
+        29
+    );
 }
 
 #[test]
@@ -1051,8 +1163,14 @@ fn reclaimable_idle_prefix_pages_matches_legacy_oracle_on_duplicates_chains_and_
     ring.push_back(mk(11, Some(10), 6, false));
     ring.push_back(mk(12, Some(11), 2, true));
     ring.push_back(mk(20, Some(999), 8, false));
-    assert_eq!(reclaimable_idle_prefix_pages(&ring), legacy_oracle(&ring));
-    assert_eq!(reclaimable_idle_prefix_pages(&ring), 8);
+    assert_eq!(
+        super::super::cache::idle_cached_reclaimable_pages_fast(&ring),
+        legacy_oracle(&ring)
+    );
+    assert_eq!(
+        super::super::cache::idle_cached_reclaimable_pages_fast(&ring),
+        8
+    );
 
     // Case 2: 512-entry mixed chain ring with periodic pinned leaves.
     let mut big = std::collections::VecDeque::with_capacity(512);
@@ -1061,7 +1179,10 @@ fn reclaimable_idle_prefix_pages_matches_legacy_oracle_on_duplicates_chains_and_
         let in_use = i % 16 == 15;
         big.push_back(mk(i, parent, 2, in_use));
     }
-    assert_eq!(reclaimable_idle_prefix_pages(&big), legacy_oracle(&big));
+    assert_eq!(
+        super::super::cache::idle_cached_reclaimable_pages_fast(&big),
+        legacy_oracle(&big)
+    );
 }
 
 #[test]

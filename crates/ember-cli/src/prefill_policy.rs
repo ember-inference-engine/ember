@@ -74,7 +74,8 @@ pub(crate) fn is_piped_prefill(name: &str) -> bool {
 /// Whether a prefill graph name denotes a multi-request packed cohort rung
 /// (`packed_prefill{B}x{P}`, `terminal_packed_prefill{B}x{P}`,
 /// `packed-prefill-b{B}-w{W}-p{P}`, `packed-terminal-prefill-b{B}-w{W}-p{P}`,
-/// and their `-no-mtp` twins).
+/// wide-only `coexec_packed_terminal_prefill-b{B}-w{W}-p{P}`, and `-no-mtp`
+/// twins).
 ///
 /// Packed cohort graphs enforce a tighter per-request query ceiling
 /// (`packed_prefill_max_query_tokens`, e.g. 1,024 on a `32x4096` graph, or
@@ -88,28 +89,39 @@ pub(crate) fn is_packed_prefill(name: &str) -> bool {
         || name.starts_with("terminal_packed_prefill")
         || name.starts_with("packed-prefill")
         || name.starts_with("packed-terminal-prefill")
+        || is_coexec_packed_terminal_prefill(name)
 }
 
-/// Whether a prefill graph name denotes a wide DP-EP co-execution prefill graph
-/// (`coexec_prefill{T}` or `coexec_prefill{T}-no-mtp`, `recipes#196`).
-///
-/// Co-execution prefill graphs run 20 live YOCO encoder layers plus 20 zero-live
-/// EP-helper decoder layers (`FullMainOnly`, single EP strip `ep_num_strips == 1`
-/// on base wire codecs) with `sample = false`. They are non-terminal chunks that
-/// never enter single-lane sampling ladders, logprobs, or grammar contracts, and
-/// are selected exclusively by DP-EP heterogeneous co-execution alongside
-/// sibling `Decode` / `SpecWidthOne` / `SplitVerify` ranks.
+/// Wide-only single-strip packed terminal co-execution capture
+/// (`coexec_packed_terminal_prefill-b{B}-w{W}-p{P}[-no-mtp]`, `recipes#92`),
+/// overlapping multi-prompt terminal prefill with sibling decode/verify ranks.
+#[must_use]
+pub(crate) fn is_coexec_packed_terminal_prefill(name: &str) -> bool {
+    ember_core::payload2::parse_coexec_packed_terminal_prefill(name).is_some()
+}
+
+/// Both wide DP-EP co-execution families are alternate captures, never
+/// ordinary ladder candidates. `coexec_prefill` runs encoder rows and
+/// zero-live decoder helpers without sampling. `coexec_terminal_prefill`
+/// completes and samples the entire final window alongside decoding ranks.
 #[must_use]
 pub(crate) fn is_coexec_prefill(name: &str) -> bool {
     coexec_prefill_capacity(name).is_some()
 }
 
-/// Token capacity `T` of a wide DP-EP co-execution prefill graph
-/// (`coexec_prefill{T}` or `coexec_prefill{T}-no-mtp`), or `None` for any
-/// other graph name (including `narrow-coexec_prefill*`).
+/// A sampling terminal co-execution capture, never a splittable encoder rung.
+#[must_use]
+pub(crate) fn is_coexec_terminal_prefill(name: &str) -> bool {
+    ember_core::contract::coexec_terminal_prefill_capacity(name).is_some()
+}
+
+/// Token capacity of either wide co-execution prefill family, including its
+/// `-no-mtp` twin. Neither family has a narrow spelling.
 #[must_use]
 pub(crate) fn coexec_prefill_capacity(name: &str) -> Option<usize> {
-    let rest = name.strip_prefix("coexec_prefill")?;
+    let Some(rest) = name.strip_prefix("coexec_prefill") else {
+        return ember_core::contract::coexec_terminal_prefill_capacity(name);
+    };
     let rest = rest.strip_suffix("-no-mtp").unwrap_or(rest);
     if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -118,21 +130,36 @@ pub(crate) fn coexec_prefill_capacity(name: &str) -> Option<usize> {
     (cap > 0).then_some(cap)
 }
 
+const COEXEC_CP2_PREFILL: &str = "coexec_cp2_prefill";
+
+/// Global token capacity of a signed wide CP4 closing rung. Use the same
+/// spelling and capacity limits as package admission, including `-no-mtp`.
+#[must_use]
+pub(crate) fn cp4_terminal_prefill_capacity(name: &str) -> Option<usize> {
+    ember_core::payload2::cp4_terminal_prefill_capacity(name)
+}
+
 /// Context-parallel group size and total chunk token capacity `(cp_group, T)`
-/// for a wide DP-EP context-parallel prefill graph (`cp4_prefill{T}[-no-mtp]`
-/// or `cp2_prefill{T}[-no-mtp]`, `Refs #2334`), or `None` for any other graph
-/// name (including `narrow-cp*`).
-///
-/// Context-parallel prefill graphs run non-terminal YOCO encoder layers plus
-/// the layer-20 KV boundary (`sample = false`, `kind = "prefill"`) across a
-/// `cp_group`-rank subgroup (`4` for `CP4-EP4`, `2` for `DP2-CP2-EP4`) while
-/// sharing 4-rank EP4 MoE and committing identical KV pages across the group.
-/// They never enter single-lane sampling ladders, logprobs, or terminal chunks.
+/// for `cp{2,4}_prefill{T}`, `coexec_cp2_prefill{T}`, `cp4_terminal_prefill{T}`,
+/// and their `-no-mtp` twins. All share the same rank-local Zig-Zag Engram
+/// sharding layout, though only non-sampling prefixes enter prefix elections.
 #[must_use]
 pub(crate) fn cp_prefill_spec(name: &str) -> Option<(usize, usize)> {
+    cp_encoder_prefill_spec(name)
+        .or_else(|| cp4_terminal_prefill_capacity(name).map(|capacity| (4, capacity)))
+}
+
+/// Non-sampling CP prefix candidates: `cp4_prefill{T}`, `cp2_prefill{T}`, and
+/// `coexec_cp2_prefill{T}` (plus `-no-mtp` twins). A prefix election must leave
+/// the closing sample to the terminal selector even when its capacity matches.
+#[must_use]
+pub(crate) fn cp_encoder_prefill_spec(name: &str) -> Option<(usize, usize)> {
     let (cp_group, rest) = if let Some(r) = name.strip_prefix("cp4_prefill") {
         (4usize, r)
-    } else if let Some(r) = name.strip_prefix("cp2_prefill") {
+    } else if let Some(r) = name
+        .strip_prefix("cp2_prefill")
+        .or_else(|| name.strip_prefix(COEXEC_CP2_PREFILL))
+    {
         (2usize, r)
     } else {
         return None;
@@ -144,6 +171,12 @@ pub(crate) fn cp_prefill_spec(name: &str) -> Option<(usize, usize)> {
     let cap = rest.parse::<usize>().ok()?;
     let align = 2 * cp_group;
     (cap > 0 && cap.is_multiple_of(align)).then_some((cp_group, cap))
+}
+
+/// Single-strip CP2 prefix for a pair running alongside sibling decode ranks.
+#[must_use]
+pub(crate) fn is_coexec_cp2_prefill(name: &str) -> bool {
+    name.starts_with(COEXEC_CP2_PREFILL) && cp_prefill_spec(name).is_some()
 }
 
 /// Whether `name` denotes a wide `CP4-EP4` or `DP2-CP2-EP4` prefill graph.
@@ -170,22 +203,28 @@ pub(crate) fn is_cp_decode(name: &str) -> bool {
 #[cfg(test)]
 #[must_use]
 pub(crate) fn cp4_prefill_capacity(name: &str) -> Option<usize> {
-    cp_prefill_spec(name).and_then(|(g, cap)| (g == 4).then_some(cap))
+    cp_encoder_prefill_spec(name).and_then(|(g, cap)| (g == 4).then_some(cap))
 }
 
-/// Token capacity `T` of a wide `cp2_prefill{T}[-no-mtp]` graph.
+/// Capacity of an ordinary CP2 wave, excluding single-strip co-execution.
 #[must_use]
 pub(crate) fn cp2_prefill_capacity(name: &str) -> Option<usize> {
-    cp_prefill_spec(name).and_then(|(g, cap)| (g == 2).then_some(cap))
+    cp_encoder_prefill_spec(name)
+        .and_then(|(g, cap)| (g == 2 && !name.starts_with(COEXEC_CP2_PREFILL)).then_some(cap))
 }
 
-/// Whether a prefill graph name denotes a terminal (`FullMainOnly`) prefill
-/// graph (`terminal_prefill*`, `terminal_packed_prefill*`,
-/// `packed-terminal-prefill*`, and their `narrow-*` dual-catalog twins).
+/// Whether a prefill graph name denotes a terminal (`FullMainOnly`) prefill:
+/// ordinary and packed graphs, their `narrow-*` twins, wide-only
+/// `coexec_terminal_prefill` / `coexec_packed_terminal_prefill`, or a wide CP4
+/// terminal.
 #[must_use]
 pub(crate) fn is_terminal_prefill(name: &str) -> bool {
     let logical = ember_core::strip_narrow_graph_prefix(name).unwrap_or(name);
-    logical.starts_with("terminal_") || logical.starts_with("packed-terminal-prefill")
+    logical.starts_with("terminal_")
+        || logical.starts_with("packed-terminal-prefill")
+        || is_coexec_terminal_prefill(name)
+        || is_coexec_packed_terminal_prefill(name)
+        || cp4_terminal_prefill_capacity(name).is_some()
 }
 
 thread_local! {
@@ -722,6 +761,62 @@ mod tests {
     }
 
     #[test]
+    fn cp4_terminal_shards_but_never_enters_encoder_or_serial_buckets() {
+        for (name, capacity) in [
+            ("cp4_terminal_prefill2048", 2048),
+            ("cp4_terminal_prefill4096", 4096),
+            ("cp4_terminal_prefill2048-no-mtp", 2048),
+            ("cp4_terminal_prefill4096-no-mtp", 4096),
+        ] {
+            assert_eq!(cp_prefill_spec(name), Some((4, capacity)), "{name}");
+            assert!(is_terminal_prefill(name), "{name}");
+            assert_eq!(cp_encoder_prefill_spec(name), None, "{name}");
+            assert_eq!(prefill_rung_tail(name), None, "{name}");
+        }
+        for name in [
+            "cp2_terminal_prefill2048",
+            "narrow-cp4_terminal_prefill4096",
+            "cp4_terminal_prefill02048",
+            "cp4_terminal_prefill8192",
+            "cp4_terminal_prefill2048-pipe",
+            "cp4_terminal_prefill4096-no-mtp-no-mtp",
+        ] {
+            assert_eq!(cp_prefill_spec(name), None, "{name}");
+            assert!(!is_terminal_prefill(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn coexec_terminal_prefill_is_wide_only_and_matches_exact_capture_names() {
+        for width in [256, 512, 1024] {
+            for suffix in ["", "-no-mtp"] {
+                let name = format!("coexec_terminal_prefill{width}{suffix}");
+                assert_eq!(coexec_prefill_capacity(&name), Some(width));
+                assert!(is_coexec_prefill(&name));
+                assert!(is_coexec_terminal_prefill(&name));
+                assert!(is_terminal_prefill(&name));
+            }
+        }
+        for name in [
+            "narrow-coexec_terminal_prefill256",
+            "coexec_terminal_prefill",
+            "coexec_terminal_prefill0",
+            "coexec_terminal_prefill0256",
+            "coexec_terminal_prefill128",
+            "coexec_terminal_prefill2048",
+            "coexec_terminal_prefill512-no-mtp-no-mtp",
+            "coexec_terminal_prefill1024-pipe",
+        ] {
+            assert_eq!(coexec_prefill_capacity(name), None, "{name}");
+            assert!(!is_coexec_prefill(name), "{name}");
+            assert!(!is_coexec_terminal_prefill(name), "{name}");
+            assert!(!is_terminal_prefill(name), "{name}");
+        }
+        assert!(!is_coexec_terminal_prefill("terminal_prefill256"));
+        assert!(!is_coexec_terminal_prefill("coexec_prefill512"));
+    }
+
+    #[test]
     fn is_terminal_prefill_matches_wide_and_narrow_legacy_and_compact_spellings() {
         for terminal in [
             "terminal_prefill128",
@@ -792,6 +887,14 @@ mod tests {
             ("cp2_prefill4096", Some((2, 4096))),
             ("cp2_prefill8192", Some((2, 8192))),
             ("cp2_prefill8192-no-mtp", Some((2, 8192))),
+            ("coexec_cp2_prefill1028", Some((2, 1028))),
+            ("coexec_cp2_prefill2048-no-mtp", Some((2, 2048))),
+            ("coexec_cp2_prefill2046", None),
+            ("coexec_cp2_prefill0", None),
+            ("coexec_cp2_prefill02048", None),
+            ("coexec_cp2_prefill2048-no-mtp-no-mtp", None),
+            ("narrow-coexec_cp2_prefill2048", None),
+            ("coexec_cp4_prefill2048", None),
             ("narrow-cp4_prefill16384", None),
             ("narrow-cp2_prefill8192", None),
             ("cp4_prefill", None),
@@ -809,9 +912,18 @@ mod tests {
                 spec.and_then(|(g, cap)| (g == 4).then_some(cap)),
                 "cp4_cap({name})"
             );
+            let paired = matches!(
+                name,
+                "coexec_cp2_prefill1028" | "coexec_cp2_prefill2048-no-mtp"
+            );
+            assert_eq!(is_coexec_cp2_prefill(name), paired, "paired({name})");
+            if paired {
+                assert!(!is_coexec_prefill(name));
+                assert!(prefill_rung_tail(name).is_none());
+            }
             assert_eq!(
                 cp2_prefill_capacity(name),
-                spec.and_then(|(g, cap)| (g == 2).then_some(cap)),
+                spec.and_then(|(g, cap)| (g == 2 && !paired).then_some(cap)),
                 "cp2_cap({name})"
             );
             assert!(

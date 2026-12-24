@@ -20,7 +20,9 @@ pub(crate) use provenance::{MtpStepProvenance, ProvenanceMode, TokenProvenanceLo
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 /// The request log's schema. `/2` adds the failure join: the bundle file name,
 /// what the client was sent on a failed tool frame, and the frame-marker count
@@ -58,6 +60,15 @@ pub(crate) const MAX_CAPTURE_BODY_BYTES: u64 = 64 << 20;
 /// cap: a failure is the turn a replay is most needed for, so it is captured
 /// even after general capture has stopped.
 pub(crate) const FAILURE_CAPTURE_BYTES: u64 = 32 << 20;
+
+/// Bound outstanding captures, including producers copying bodies and the writer.
+const CAPTURE_QUEUE_DEPTH: usize = 8;
+
+/// Maximum raw body bytes allowed to sit in the background capture queue at
+/// once. Matches the largest single body eligible for capture
+/// (`MAX_CAPTURE_BODY_BYTES`), so one full-size render can be queued without
+/// letting many large bodies accumulate off the request path.
+const CAPTURE_MAX_QUEUED_BODY_BYTES: usize = MAX_CAPTURE_BODY_BYTES as usize;
 
 /// Shared file handles: log rotation, byte budgets and capture sequence
 /// numbers must have one owner even when different ranks serve the requests.
@@ -346,17 +357,144 @@ struct CaptureState {
     failure_budget_warned: bool,
 }
 
+/// One captured body handed from a request worker to the background writer.
+struct CaptureJob {
+    body: Vec<u8>,
+    model: String,
+    fallback_max_tokens: u64,
+    session: Option<String>,
+    captured_at_ms: u64,
+    _reservation: CaptureReservation,
+}
+
+#[derive(Default)]
+struct Outstanding {
+    jobs: usize,
+    bytes: usize,
+    disabled: bool,
+    #[cfg(test)]
+    on_wait: Option<Sender<()>>,
+}
+
+#[derive(Default)]
+struct CaptureBudget {
+    outstanding: Mutex<Outstanding>,
+    changed: Condvar,
+}
+
+impl CaptureBudget {
+    // Reserve before copying, not after sending: concurrent producers must
+    // share the same memory bound as the writer and queued jobs.
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<CaptureReservation> {
+        let mut used = self.outstanding.lock().unwrap();
+        while !used.disabled
+            && (used.jobs == CAPTURE_QUEUE_DEPTH
+                || bytes > CAPTURE_MAX_QUEUED_BODY_BYTES - used.bytes)
+        {
+            #[cfg(test)]
+            if let Some(observer) = used.on_wait.take() {
+                let _ = observer.send(());
+            }
+            used = self.changed.wait(used).unwrap();
+        }
+        if used.disabled {
+            return None;
+        }
+        used.jobs += 1;
+        used.bytes += bytes;
+        Some(CaptureReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+struct CaptureReservation {
+    budget: Arc<CaptureBudget>,
+    bytes: usize,
+}
+
+impl Drop for CaptureReservation {
+    fn drop(&mut self) {
+        let mut used = self.budget.outstanding.lock().unwrap();
+        used.jobs -= 1;
+        used.bytes -= self.bytes;
+        // Different-sized waiters can fit; waking only one can strand the rest.
+        self.budget.changed.notify_all();
+    }
+}
+
+struct CaptureWorker {
+    sender: Option<Sender<CaptureJob>>,
+    join: Option<JoinHandle<()>>,
+    budget: Arc<CaptureBudget>,
+}
+
+impl CaptureWorker {
+    fn spawn(
+        dir: PathBuf,
+        cap_bytes: u64,
+        host: String,
+        state: Arc<Mutex<CaptureState>>,
+    ) -> Result<Self> {
+        // Every message owns a reservation, so no second capacity wait is needed.
+        let (sender, receiver) = mpsc::channel::<CaptureJob>();
+        let budget = Arc::new(CaptureBudget::default());
+        let writer_budget = Arc::clone(&budget);
+        let join = std::thread::Builder::new()
+            .name("ember-capture".to_string())
+            .spawn(move || {
+                for job in receiver {
+                    write_queued_capture(&dir, cap_bytes, &host, &state, &job);
+                    if state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .disabled
+                    {
+                        writer_budget.outstanding.lock().unwrap().disabled = true;
+                        break;
+                    }
+                }
+            })
+            .context("spawning request capture worker")?;
+        Ok(Self {
+            sender: Some(sender),
+            join: Some(join),
+            budget,
+        })
+    }
+}
+
+impl Drop for CaptureWorker {
+    fn drop(&mut self) {
+        // Disconnect first; the writer drains the FIFO before exiting.
+        self.sender.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// The opt-in replayable request-body capture (`--capture-dir DIR`).
-#[derive(Debug)]
 pub(crate) struct RequestCapture {
     dir: PathBuf,
-    cap_bytes: u64,
     max_body_bytes: u64,
-    /// Whether ordinary request bodies are captured. A collector created only
-    /// for failure bundles keeps this false.
-    general: bool,
     host: String,
-    state: Mutex<CaptureState>,
+    state: Arc<Mutex<CaptureState>>,
+    /// Background writer for general capture; `None` for failure-only
+    /// collectors, whose bundles are rare and returned by name synchronously.
+    worker: Option<CaptureWorker>,
+}
+
+impl std::fmt::Debug for RequestCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestCapture")
+            .field("dir", &self.dir)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("general", &self.worker.is_some())
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The request-side facts capture needs, borrowed from the dispatcher.
@@ -373,6 +511,10 @@ pub(crate) struct CaptureRequest<'a> {
 
 impl RequestCapture {
     pub(crate) fn open(dir: &Path, cap_bytes: u64) -> Result<Self> {
+        Self::open_inner(dir, cap_bytes, true)
+    }
+
+    fn open_inner(dir: &Path, cap_bytes: u64, general: bool) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating capture directory {}", dir.display()))?;
@@ -385,20 +527,31 @@ impl RequestCapture {
         let (seq, written) = scan_existing_captures(dir, "capture-")?;
         let (failure_seq, failure_written) = scan_existing_captures(dir, "failure-")?;
         let disabled = cap_bytes > 0 && written >= cap_bytes;
+        let host = hostname();
+        let state = Arc::new(Mutex::new(CaptureState {
+            written,
+            seq,
+            disabled,
+            failure_written,
+            failure_seq,
+            failure_budget_warned: false,
+        }));
+        let worker = if general && !disabled {
+            Some(CaptureWorker::spawn(
+                dir.to_path_buf(),
+                cap_bytes,
+                host.clone(),
+                Arc::clone(&state),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
-            cap_bytes,
             max_body_bytes: MAX_CAPTURE_BODY_BYTES,
-            general: true,
-            host: hostname(),
-            state: Mutex::new(CaptureState {
-                written,
-                seq,
-                disabled,
-                failure_written,
-                failure_seq,
-                failure_budget_warned: false,
-            }),
+            host,
+            state,
+            worker,
         })
     }
 
@@ -406,9 +559,20 @@ impl RequestCapture {
     /// creates one beside the log, so a native tool parse failure still leaves
     /// a replayable body and completion without the general capture flag.
     pub(crate) fn failures_only(dir: &Path) -> Result<Self> {
-        let mut capture = Self::open(dir, CAPTURE_DEFAULT_BYTES)?;
-        capture.general = false;
-        Ok(capture)
+        Self::open_inner(dir, CAPTURE_DEFAULT_BYTES, false)
+    }
+
+    /// Wait until every general capture accepted before this call has been
+    /// encoded and written (or skipped by the worker). Failure bundles are
+    /// synchronous and need no flush. The installed world can outlive all ranks.
+    pub(crate) fn flush(&self) {
+        if let Some(worker) = &self.worker {
+            let budget = &worker.budget;
+            let mut used = budget.outstanding.lock().unwrap();
+            while used.jobs != 0 {
+                used = budget.changed.wait(used).unwrap();
+            }
+        }
     }
 
     /// Capture one request body, if it is a replayable OpenAI chat request.
@@ -418,9 +582,9 @@ impl RequestCapture {
     /// capture is an observation, and refusing a served request because its
     /// copy could not be written would be a behaviour change.
     pub(crate) fn capture(&self, request: CaptureRequest<'_>) {
-        if !self.general {
+        let Some(worker) = &self.worker else {
             return;
-        }
+        };
         if !matches!(request.method, "POST" | "post") {
             return;
         }
@@ -430,86 +594,99 @@ impl RequestCapture {
         }
         // Bound raw uncompressed work before JSON parsing and gzip encoding so
         // an oversized body never stalls the serve path.
-        if self.max_body_bytes > 0 && request.body.len() as u64 > self.max_body_bytes {
+        if request.body.len() as u64 > self.max_body_bytes {
             return;
         }
-        {
-            let state = match self.state.lock() {
+        let captured_at_ms = now_ms();
+        let Some(reservation) = worker.budget.reserve(request.body.len()) else {
+            return;
+        };
+        let job = CaptureJob {
+            _reservation: reservation,
+            captured_at_ms,
+            body: request.body.to_vec(),
+            model: request.model.to_string(),
+            fallback_max_tokens: request.fallback_max_tokens,
+            session: crate::serve_log::session_header(request.headers).map(str::to_owned),
+        };
+        // Only Drop takes the sender. A disconnected writer has stopped capture.
+        let _ = worker.sender.as_ref().unwrap().send(job);
+    }
+}
+
+/// Worker-side half of general capture: unchanged parse/validate/trace/cap
+/// semantics, run off the serving threads and serialized by `CaptureState`.
+fn write_queued_capture(
+    dir: &Path,
+    cap_bytes: u64,
+    host: &str,
+    state: &Mutex<CaptureState>,
+    job: &CaptureJob,
+) {
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&job.body) else {
+        return;
+    };
+    let max_tokens = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(job.fallback_max_tokens);
+    let messages = match body
+        .as_object_mut()
+        .and_then(|object| object.remove("messages"))
+    {
+        Some(serde_json::Value::Array(messages)) if !messages.is_empty() => messages,
+        _ => return,
+    };
+    let trace = replay_trace_parts(
+        host,
+        &job.model,
+        max_tokens,
+        messages,
+        take_trace_request(&mut body),
+        job.session.as_deref(),
+        job.captured_at_ms,
+    );
+    let encoded = match encode_trace_gz(&trace) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            let mut state = match state.lock() {
                 Ok(state) => state,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if state.disabled || (self.cap_bytes > 0 && state.written >= self.cap_bytes) {
-                return;
-            }
-        }
-        let Ok(body) = serde_json::from_slice::<serde_json::Value>(request.body) else {
-            return;
-        };
-        let Some(messages) = body
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .filter(|m| !m.is_empty())
-        else {
-            return;
-        };
-        let max_tokens = body
-            .get("max_tokens")
-            .or_else(|| body.get("max_completion_tokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(request.fallback_max_tokens);
-        let session = crate::serve_log::session_header(request.headers);
-        let trace = replay_trace(
-            &self.host,
-            request.model,
-            max_tokens,
-            messages,
-            &body,
-            session,
-        );
-        let encoded = match encode_trace_gz(&trace) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                let mut state = match self.state.lock() {
-                    Ok(state) => state,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                state.disabled = true;
-                crate::serve_log::err(format_args!(
-                    "[  warn  ] Capture.  disabled: encode: {error:#}"
-                ));
-                return;
-            }
-        };
-        let written_bytes = encoded.len() as u64;
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if state.disabled {
-            return;
-        }
-        if self.cap_bytes > 0 && state.written.saturating_add(written_bytes) > self.cap_bytes {
             state.disabled = true;
             crate::serve_log::err(format_args!(
-                "[  warn  ] Capture.  byte cap {} reached; request capture stops",
-                self.cap_bytes
+                "[  warn  ] Capture.  disabled: encode: {error:#}"
             ));
             return;
         }
-        let seq = state.seq + 1;
-        let name = format!("capture-{seq:06}.json.gz");
-        let path = self.dir.join(&name);
-        if let Err(error) = write_encoded_trace(&path, &encoded) {
-            state.disabled = true;
-            crate::serve_log::err(format_args!(
-                "[  warn  ] Capture.  disabled: write {}: {error:#}",
-                path.display()
-            ));
-            return;
-        }
-        state.seq = seq;
-        state.written = state.written.saturating_add(written_bytes);
+    };
+    let written_bytes = encoded.len() as u64;
+    let mut state = match state.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if cap_bytes > 0 && state.written.saturating_add(written_bytes) > cap_bytes {
+        state.disabled = true;
+        crate::serve_log::err(format_args!(
+            "[  warn  ] Capture.  byte cap {cap_bytes} reached; request capture stops"
+        ));
+        return;
     }
+    let seq = state.seq + 1;
+    let name = format!("capture-{seq:06}.json.gz");
+    let path = dir.join(&name);
+    if let Err(error) = write_encoded_trace(&path, &encoded) {
+        state.disabled = true;
+        crate::serve_log::err(format_args!(
+            "[  warn  ] Capture.  disabled: write {}: {error:#}",
+            path.display()
+        ));
+        return;
+    }
+    state.seq = seq;
+    state.written = state.written.saturating_add(written_bytes);
+    state.disabled = cap_bytes > 0 && state.written >= cap_bytes;
 }
 
 impl RequestCapture {
@@ -626,6 +803,30 @@ impl RequestCapture {
 /// understands, never per-request sampling (the replay owns that). `turns` has
 /// one turn because Ember sees one request at a time; a recorder in front
 /// still groups several captured requests into a session trace.
+const TRACE_KEYS: [&str; 7] = [
+    "tools",
+    "thinking",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "parallel_tool_calls",
+    "tool_choice",
+    "response_format",
+];
+
+/// Move the replayable request controls out of a parsed body without cloning
+/// large prompt/tool values.
+fn take_trace_request(body: &mut serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut request = serde_json::Map::new();
+    if let Some(object) = body.as_object_mut() {
+        for key in TRACE_KEYS {
+            if let Some(value) = object.remove(key) {
+                request.insert(key.to_string(), value);
+            }
+        }
+    }
+    request
+}
+
 fn replay_trace(
     host: &str,
     model: &str,
@@ -634,46 +835,72 @@ fn replay_trace(
     body: &serde_json::Value,
     session: Option<&str>,
 ) -> serde_json::Value {
-    const TRACE_KEYS: [&str; 7] = [
-        "tools",
-        "thinking",
-        "reasoning_effort",
-        "chat_template_kwargs",
-        "parallel_tool_calls",
-        "tool_choice",
-        "response_format",
-    ];
     let mut request = serde_json::Map::new();
     for key in TRACE_KEYS {
         if let Some(value) = body.get(key) {
             request.insert(key.to_string(), value.clone());
         }
     }
-    serde_json::json!({
-        "schema": "ember-agent-replay/1",
-        "id": format!("capture-{}", now_ms()),
-        "api": "openai-chat",
-        "source": {
-            "harness": "ember-capture",
-            "provider": "ember",
-            "model": model,
-            "host": host,
-            "session": session,
-            "captured_at_ms": now_ms(),
-        },
-        "request": request,
-        "turns": [{
-            "messages": messages,
-            "max_tokens": max_tokens,
-        }],
-    })
+    replay_trace_parts(
+        host,
+        model,
+        max_tokens,
+        messages.to_vec(),
+        request,
+        session,
+        now_ms(),
+    )
+}
+
+fn replay_trace_parts(
+    host: &str,
+    model: &str,
+    max_tokens: u64,
+    messages: Vec<serde_json::Value>,
+    request: serde_json::Map<String, serde_json::Value>,
+    session: Option<&str>,
+    captured_at_ms: u64,
+) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    let mut source = Map::new();
+    source.insert("harness".to_string(), Value::from("ember-capture"));
+    source.insert("provider".to_string(), Value::from("ember"));
+    source.insert("model".to_string(), Value::from(model));
+    source.insert("host".to_string(), Value::from(host));
+    source.insert(
+        "session".to_string(),
+        session.map_or(Value::Null, Value::from),
+    );
+    source.insert("captured_at_ms".to_string(), Value::from(captured_at_ms));
+    let mut turn = Map::new();
+    turn.insert("messages".to_string(), Value::Array(messages));
+    turn.insert("max_tokens".to_string(), Value::from(max_tokens));
+    let mut root = Map::new();
+    root.insert("schema".to_string(), Value::from("ember-agent-replay/1"));
+    root.insert(
+        "id".to_string(),
+        Value::from(format!("capture-{captured_at_ms}")),
+    );
+    root.insert("api".to_string(), Value::from("openai-chat"));
+    root.insert("source".to_string(), Value::Object(source));
+    root.insert("request".to_string(), Value::Object(request));
+    root.insert("turns".to_string(), Value::Array(vec![Value::Object(turn)]));
+    Value::Object(root)
 }
 
 fn encode_trace_gz(trace: &serde_json::Value) -> Result<Vec<u8>> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    serde_json::to_writer(&mut encoder, trace).context("encoding capture trace")?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    // Coalesce small JSON writes without materializing a second complete trace.
+    {
+        let mut buffer = std::io::BufWriter::with_capacity(32 * 1024, &mut encoder);
+        serde_json::to_writer(&mut buffer, trace).context("encoding capture trace")?;
+        buffer
+            .into_inner()
+            .map_err(|e| e.into_error())
+            .context("compressing capture trace")?;
+    }
     encoder.finish().context("finishing capture trace")
 }
 
@@ -884,6 +1111,7 @@ mod tests {
                 fallback_max_tokens: 16,
             });
         }
+        capture.flush();
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 2);
         assert!(!capture.state.lock().unwrap().disabled);
         let reopened = RequestCapture::open(&dir, 0).expect("reopen unlimited");
@@ -913,6 +1141,7 @@ mod tests {
             model: "replay-model",
             fallback_max_tokens: 99,
         });
+        capture.flush();
         let files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .expect("capture dir")
             .map(|entry| entry.expect("entry").path())
@@ -951,6 +1180,7 @@ mod tests {
             model: "replay-model",
             fallback_max_tokens: 1,
         });
+        capture.flush();
         let disk_bytes: u64 = std::fs::read_dir(&dir)
             .expect("capture dir")
             .map(|entry| entry.expect("entry").metadata().expect("meta").len())
@@ -986,6 +1216,7 @@ mod tests {
             model: "replay-model",
             fallback_max_tokens: 1,
         });
+        capture.flush();
         let files = std::fs::read_dir(&dir).expect("capture dir").count();
         assert_eq!(files, 2, "the compressed cap refuses the oversized file");
         assert!(capture.state.lock().unwrap().disabled);
@@ -1154,6 +1385,7 @@ mod tests {
             model: "replay-model",
             fallback_max_tokens: 1,
         });
+        capture.flush();
         let first_bytes = capture.state.lock().unwrap().written;
         assert!(first_bytes > 0);
 
@@ -1229,6 +1461,205 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn capture_waits_for_body_and_job_capacity_without_losing_the_request() {
+        let dir = temp_dir("backpressure");
+        let capture = RequestCapture::open(&dir, 0).unwrap();
+        let budget = &capture.worker.as_ref().unwrap().budget;
+        for (jobs, bytes) in [(1, CAPTURE_MAX_QUEUED_BODY_BYTES), (CAPTURE_QUEUE_DEPTH, 1)] {
+            let held: Vec<_> = (0..jobs).map(|_| budget.reserve(bytes).unwrap()).collect();
+            let (tx, rx) = mpsc::channel();
+            budget.outstanding.lock().unwrap().on_wait = Some(tx);
+            std::thread::scope(|scope| {
+                let producer = scope.spawn(|| {
+                    capture.capture(CaptureRequest {
+                        method: "POST",
+                        path: "/v1/chat/completions",
+                        body: br#"{"messages":[{"role":"user","content":"waiting"}]}"#,
+                        headers: "",
+                        model: "replay-model",
+                        fallback_max_tokens: 7,
+                    });
+                });
+                let waited = rx.recv_timeout(std::time::Duration::from_secs(30));
+                drop(held);
+                producer.join().unwrap();
+                waited.expect("producer waited for capacity");
+            });
+            capture.flush();
+        }
+        for seq in 1..=2 {
+            let file = std::fs::File::open(dir.join(format!("capture-{seq:06}.json.gz"))).unwrap();
+            let trace: serde_json::Value =
+                serde_json::from_reader(flate2::read::GzDecoder::new(file)).unwrap();
+            assert_eq!(trace["turns"][0]["messages"][0]["content"], "waiting");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn buffered_fast_gzip_preserves_large_and_escaped_replay_fields() {
+        let trace = serde_json::json!({
+            "schema": "ember-agent-replay/1",
+            "turns": [{"messages": [{"role": "user", "content": "capture \u{2603}\n\"".repeat(8192)}]}],
+        });
+        let encoded = encode_trace_gz(&trace).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(encoded.as_slice());
+        let decoded: serde_json::Value = serde_json::from_reader(&mut decoder).unwrap();
+        assert_eq!(decoded, trace);
+    }
+
+    #[test]
+    fn capture_worker_preserves_order_and_replays_concurrent_bodies() {
+        let dir = temp_dir("worker-concurrent");
+        let capture = Arc::new(RequestCapture::open(&dir, 0).expect("open capture"));
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let capture = Arc::clone(&capture);
+            threads.push(std::thread::spawn(move || {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "messages": [{"role": "user", "content": format!("worker-{index}")}],
+                    "max_tokens": index + 1,
+                }))
+                .expect("body");
+                capture.capture(CaptureRequest {
+                    method: "POST",
+                    path: "/v1/chat/completions",
+                    body: &body,
+                    headers: &format!("X-Agent-Replay-Session: sess-{index}\r\n"),
+                    model: "replay-model",
+                    fallback_max_tokens: 99,
+                });
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("capture thread");
+        }
+        capture.flush();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("capture dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 8, "every queued capture is written once");
+        for (index, path) in files.iter().enumerate() {
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("capture-{:06}.json.gz", index + 1)
+            );
+            let file = std::fs::File::open(path).expect("trace file");
+            let mut decoder = flate2::read::GzDecoder::new(file);
+            let trace: serde_json::Value =
+                serde_json::from_reader(&mut decoder).expect("gzip JSON trace");
+            assert_eq!(trace["schema"], "ember-agent-replay/1");
+            assert_eq!(trace["turns"][0]["messages"].as_array().unwrap().len(), 1);
+            let session = trace["source"]["session"].as_str().expect("session");
+            let expected = session.strip_prefix("sess-").expect("session prefix");
+            let max_tokens: u64 = expected.parse::<u64>().expect("session index") + 1;
+            assert_eq!(trace["turns"][0]["max_tokens"], max_tokens);
+        }
+        assert_eq!(capture.state.lock().unwrap().seq, 8);
+        assert_eq!(
+            capture
+                .worker
+                .as_ref()
+                .unwrap()
+                .budget
+                .outstanding
+                .lock()
+                .unwrap()
+                .bytes,
+            0
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn capture_worker_drop_drains_queued_captures_and_skips_invalid_bodies() {
+        let dir = temp_dir("worker-drop-drain");
+        {
+            let capture = RequestCapture::open(&dir, 0).expect("open capture");
+            for body in [
+                b"not json".as_slice(),
+                b"{\"messages\":[]}".as_slice(),
+                br#"{"messages":[{"role":"user","content":"drain"}]}"#.as_slice(),
+            ] {
+                capture.capture(CaptureRequest {
+                    method: "POST",
+                    path: "/v1/chat/completions",
+                    body,
+                    headers: "",
+                    model: "replay-model",
+                    fallback_max_tokens: 3,
+                });
+            }
+            // No explicit flush: dropping the collector must drain the worker.
+        }
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("capture dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(files.len(), 1, "only the valid body is written: {files:?}");
+        assert_eq!(
+            files[0].file_name().unwrap().to_str().unwrap(),
+            "capture-000001.json.gz"
+        );
+        let file = std::fs::File::open(&files[0]).expect("trace file");
+        let mut decoder = flate2::read::GzDecoder::new(file);
+        let trace: serde_json::Value = serde_json::from_reader(&mut decoder).expect("trace");
+        assert_eq!(trace["turns"][0]["messages"][0]["content"], "drain");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn capture_worker_preserves_sequential_enqueue_order() {
+        let dir = temp_dir("worker-sequential");
+        let capture = RequestCapture::open(&dir, 0).expect("open capture");
+        let count = 3 * CAPTURE_QUEUE_DEPTH;
+        for index in 0..count {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "messages": [{"role": "user", "content": format!("seq-{index}")}],
+                "max_tokens": 10 + index,
+            }))
+            .expect("body");
+            let headers = format!("X-Agent-Replay-Session: seq-{index}\r\n");
+            capture.capture(CaptureRequest {
+                method: "POST",
+                path: "/v1/chat/completions",
+                body: &body,
+                headers: &headers,
+                model: "replay-model",
+                fallback_max_tokens: 99,
+            });
+        }
+        capture.flush();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("capture dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), count, "backlog must not drop valid captures");
+        for (index, path) in files.iter().enumerate() {
+            let index = index as u64;
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("capture-{:06}.json.gz", index + 1)
+            );
+            let file = std::fs::File::open(path).expect("trace file");
+            let mut decoder = flate2::read::GzDecoder::new(file);
+            let trace: serde_json::Value =
+                serde_json::from_reader(&mut decoder).expect("gzip JSON trace");
+            assert_eq!(
+                trace["turns"][0]["messages"][0]["content"],
+                format!("seq-{index}"),
+                "FIFO order must match the enqueue order"
+            );
+            assert_eq!(trace["source"]["session"], format!("seq-{index}"));
+            assert_eq!(trace["turns"][0]["max_tokens"], 10 + index);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

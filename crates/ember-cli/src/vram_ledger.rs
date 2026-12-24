@@ -652,4 +652,25 @@ mod tests {
             "{line}"
         );
     }
+
+    #[test]
+    fn pre_cache_trim_reports_only_observed_free_memory_not_pool_slack() {
+        let before = ember_cuda::GraphMemStats {
+            used_current: 64 << 20,
+            used_high: 64 << 20,
+            reserved_current: 192 << 20,
+            reserved_high: 192 << 20,
+        };
+        let after = ember_cuda::GraphMemStats {
+            reserved_current: 96 << 20,
+            ..before
+        };
+        let mut stats = [before, after].into_iter();
+        let mut free = [1024 << 20, 1056 << 20].into_iter();
+        let outcome = probe_and_trim_graph_pool(|| free.next(), || stats.next(), || true);
+        assert_eq!(outcome.trimmed_pool_bytes, 96 << 20);
+        assert_eq!(outcome.reclaimed_vram_bytes, 32 << 20);
+        assert_eq!(outcome.free_after, Some(1056 << 20));
+        assert_eq!(outcome.graph_pool, Some(after));
+    }
 }

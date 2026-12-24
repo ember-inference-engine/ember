@@ -1456,7 +1456,7 @@ impl SoundTable {
         );
         self.entries.push_front(Entry {
             identity: PrefixIdentity {
-                tokens: prompt.tokens[..advertised].to_vec(),
+                tokens: prompt.tokens[..advertised].into(),
                 render: prompt.render,
                 images: prompt.images.clone(),
                 page_tokens: prompt.page_tokens,

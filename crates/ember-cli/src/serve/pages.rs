@@ -514,6 +514,7 @@ impl Serving {
             &mut released,
         );
         self.forget_wide_p2p_hydrated_sources(&released);
+        self.session_owners.forget_entries(&released);
         self.retire_p2p_pinned_entries(&released);
         self.intercept_phase1_source_entries(&mut released);
         drop(released);
@@ -547,6 +548,7 @@ impl Serving {
         // never collides with stale `DualModeWorldState` metadata while its old
         // KV pages stay pinned for peer BAR1 reads.
         self.forget_wide_p2p_hydrated_sources(&entries);
+        self.session_owners.forget_entries(&entries);
         self.retire_p2p_pinned_entries(&entries);
         let replies = entries.iter().filter(|entry| entry.is_reply()).count();
         if replies > 0 {
@@ -645,6 +647,7 @@ impl Serving {
         // accounting BEFORE deferring KV page reclamation into
         // `phase1_source_hold`.
         self.forget_wide_p2p_hydrated_sources(&entries);
+        self.session_owners.forget_entries(&entries);
         self.retire_p2p_pinned_entries(&entries);
         let replies = entries.iter().filter(|entry| entry.is_reply()).count();
         if replies > 0 {
@@ -2756,7 +2759,14 @@ impl SnapshotRing<'_> {
         live_windows_for(self.page_tokens, lives)
     }
 
-    fn alloc_where(&mut self, usable: impl FnMut(i64) -> bool) -> Option<i64> {
+    fn alloc_where(
+        &mut self,
+        mut predicate: impl FnMut(i64) -> bool,
+        pinned_slots: Option<&crate::serve::cache::SlotSet>,
+    ) -> Option<i64> {
+        let usable = |slot: i64| -> bool {
+            !pinned_slots.is_some_and(|protected| protected.contains(&slot)) && predicate(slot)
+        };
         allocate_snapshot_slot_where_releasing(
             self.slot_lo,
             self.slot_hi,
@@ -2769,7 +2779,13 @@ impl SnapshotRing<'_> {
         )
     }
 
-    fn alloc_with_window_iter<I>(&mut self, windows: I, page_base: i64, total: usize) -> Option<i64>
+    fn alloc_with_window_iter<I>(
+        &mut self,
+        windows: I,
+        page_base: i64,
+        total: usize,
+        pinned_slots: Option<&crate::serve::cache::SlotSet>,
+    ) -> Option<i64>
     where
         I: Iterator<Item = (i64, usize, i64)> + Clone,
     {
@@ -2813,12 +2829,15 @@ impl SnapshotRing<'_> {
                 scratch_ref.resident.rebuild_from(self.cached);
                 let live_spans = &scratch_ref.live_spans;
                 let occupied = &scratch_ref.resident;
-                let got = self.alloc_where(|slot| {
-                    let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
-                        return true;
-                    };
-                    !occupied.overlaps_alias(&alias) && !spans_overlap_alias(live_spans, &alias)
-                });
+                let got = self.alloc_where(
+                    |slot| {
+                        let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
+                            return true;
+                        };
+                        !occupied.overlaps_alias(&alias) && !spans_overlap_alias(live_spans, &alias)
+                    },
+                    pinned_slots,
+                );
                 scratch_ref.maybe_shrink();
                 got
             })
@@ -2849,12 +2868,15 @@ impl SnapshotRing<'_> {
         // occupancy is built once; each candidate row then asks O(log R + log W)
         // range questions instead of walking every entry page and wave pair.
         let occupied = ResidentPages::build(self.cached);
-        self.alloc_where(|slot| {
-            let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
-                return true;
-            };
-            !occupied.overlaps_alias(&alias) && !spans_overlap_alias(&live_spans, &alias)
-        })
+        self.alloc_where(
+            |slot| {
+                let Some(alias) = snapshot_alias_at(row_lo, aliases, slot) else {
+                    return true;
+                };
+                !occupied.overlaps_alias(&alias) && !spans_overlap_alias(&live_spans, &alias)
+            },
+            pinned_slots,
+        )
     }
 
     #[cfg(test)]
@@ -2864,7 +2886,7 @@ impl SnapshotRing<'_> {
         page_base: i64,
         total: usize,
     ) -> Option<i64> {
-        self.alloc_with_window_iter(windows.iter().copied(), page_base, total)
+        self.alloc_with_window_iter(windows.iter().copied(), page_base, total, None)
     }
 
     /// Choose a row safe for the candidate and every admitted lane. Returns the
@@ -2875,12 +2897,13 @@ impl SnapshotRing<'_> {
         ids: &[u32],
         budget: u32,
         page_base: i64,
+        pinned_slots: Option<&crate::serve::cache::SlotSet>,
     ) -> (Option<i64>, usize) {
         let before = self.cached.len();
         let slot = if self.snapshot_pages.iter().all(|alias| alias.is_empty()) {
             // Dedicated rows share no bytes with KV. Row reservations, pins and
             // reclamation still apply; only the alias predicate is vacuous.
-            self.alloc_where(|_| true)
+            self.alloc_where(|_| true, pinned_slots)
         } else {
             let total = page_count_for(self.page_tokens, ids.len(), budget);
             let page_tokens = self.page_tokens;
@@ -2890,12 +2913,17 @@ impl SnapshotRing<'_> {
                     .map(|lane| live_window_for_lane(page_tokens, lane)),
                 page_base,
                 total,
+                pinned_slots,
             )
         };
         (slot, before.saturating_sub(self.cached.len()))
     }
 
-    fn is_full_dense<const WORDS: usize>(&self, span: usize) -> bool {
+    fn is_full_dense<const WORDS: usize>(
+        &self,
+        span: usize,
+        pins: Option<&crate::serve::cache::SlotSet>,
+    ) -> bool {
         let mut blocked = [0u64; WORDS];
         for &slot in self.reserved_snapshots.range(self.slot_lo..=self.slot_hi) {
             let off = (slot - self.slot_lo) as usize;
@@ -2903,7 +2931,10 @@ impl SnapshotRing<'_> {
         }
         let (s0, s1) = self.cached.as_slices();
         for entry in s0.iter().chain(s1.iter()) {
-            if entry.in_use && entry.slot >= self.slot_lo && entry.slot <= self.slot_hi {
+            if (entry.in_use || pins.is_some_and(|set| set.contains(&entry.slot)))
+                && entry.slot >= self.slot_lo
+                && entry.slot <= self.slot_hi
+            {
                 let off = (entry.slot - self.slot_lo) as usize;
                 blocked[off >> 6] |= 1u64 << (off & 63);
             }
@@ -2930,7 +2961,7 @@ impl SnapshotRing<'_> {
     /// restore. A row held by an unpinned cached entry is reclaimable, so it is
     /// not "full": if such a row cannot serve this request it is an alias
     /// conflict, and the request falls back to a scratch row rather than a 503.
-    pub(crate) fn is_full(&self) -> bool {
+    pub(crate) fn is_full(&self, pins: Option<&crate::serve::cache::SlotSet>) -> bool {
         if !self.has_ring() {
             return false;
         }
@@ -2951,13 +2982,13 @@ impl SnapshotRing<'_> {
                 return false;
             }
             if span <= 1_024 {
-                return self.is_full_dense::<16>(span);
+                return self.is_full_dense::<16>(span, pins);
             }
             if span <= 4_096 {
-                return self.is_full_dense::<64>(span);
+                return self.is_full_dense::<64>(span, pins);
             }
             if span <= crate::serve::cache::DENSE_SLOT_LIMIT {
-                return self.is_full_dense::<{ crate::serve::cache::DENSE_WORDS }>(span);
+                return self.is_full_dense::<{ crate::serve::cache::DENSE_WORDS }>(span, pins);
             }
         }
         let in_use = crate::serve::cache::SlotPresence::from_in_use(self.cached);
@@ -2965,6 +2996,7 @@ impl SnapshotRing<'_> {
         (self.slot_lo..=self.slot_hi).all(|slot| {
             self.reserved_snapshots.contains(&slot)
                 || in_use.contains(slot)
+                || pins.is_some_and(|set| set.contains(&slot))
                 || children.contains(slot)
         })
     }
@@ -2985,15 +3017,16 @@ impl SnapshotRing<'_> {
         ids: &[u32],
         budget: u32,
         page_base: i64,
+        pinned_slots: Option<&crate::serve::cache::SlotSet>,
     ) -> (Option<i64>, usize) {
         let scratch = scratch_snapshot_row(self.max_batch, lane);
         if !self.has_ring() {
             return (Some(scratch), 0);
         }
-        let (slot, invalidated) = self.alloc_for(lives, ids, budget, page_base);
+        let (slot, invalidated) = self.alloc_for(lives, ids, budget, page_base, pinned_slots);
         if slot.is_some() {
             (slot, invalidated)
-        } else if self.is_full() {
+        } else if self.is_full(pinned_slots) {
             (None, invalidated)
         } else {
             (Some(scratch), invalidated)

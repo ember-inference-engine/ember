@@ -336,8 +336,14 @@ impl Serving {
     /// Number of KV pool pages currently held by idle (unpinned, no pinned
     /// descendant) `SessionCache` entries that [`Self::evict_idle_prefixes_until`]
     /// can immediately reclaim on demand.
+    ///
+    /// Explicitly pinned Brain Anchors (`#2658`) and their ancestor chain are
+    /// excluded: eviction is forbidden from dropping them, so they are not
+    /// reclaimable headroom for Wide P2P / CP warm hydration or admission.
     pub(crate) fn idle_cached_reclaimable_pages(&self) -> usize {
-        idle_cached_reclaimable_pages_fast(&self.cached)
+        let now_ms = self.cache_now_ms();
+        let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
+        idle_cached_reclaimable_pages_with_pinned_anchors(&self.cached, pinned_anchors.as_deref())
     }
 
     /// On a Two-Tier Host-NUMA VMM pool, reclaim unpinned physical VRAM pages
@@ -413,6 +419,7 @@ impl Serving {
         }
         let mut evicted = 0;
         let now_ms = self.cache_now_ms();
+        let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
         while let Some(free) = self.kv_pool.as_ref().map(PagePool::free_pages) {
             let Some(need) = want_free.checked_sub(free).filter(|&n| n > 0) else {
                 break;
@@ -421,7 +428,8 @@ impl Serving {
             let evict_ctx = EvictionContext::new(
                 &preparked_buf[..preparked_len],
                 Some(&self.host_tier.prefix_hits),
-            );
+            )
+            .with_pinned_anchors(pinned_anchors.as_deref());
             match take_idle_victims_for_pages_with(&mut self.cached, need, now_ms, &evict_ctx) {
                 Some(mut removed) => {
                     if removed.is_empty() {
@@ -499,11 +507,13 @@ impl Serving {
             return Vec::new();
         };
         let now_ms = self.cache_now_ms();
+        let pinned_anchors = self.continuations.snapshot_pinned_anchors(now_ms);
         let (preparked_buf, preparked_len) = self.host_tier.preparked_seqs();
         let evict_ctx = EvictionContext::new(
             &preparked_buf[..preparked_len],
             Some(&self.host_tier.prefix_hits),
-        );
+        )
+        .with_pinned_anchors(pinned_anchors.as_deref());
         let Some(mut removed) = take_idle_host_vmm_victims_for_pages_with(
             &mut self.cached,
             need_host_vmm_pages,

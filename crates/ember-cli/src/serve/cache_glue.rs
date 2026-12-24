@@ -24,6 +24,18 @@ impl Serving {
         u64::try_from(self.cache_epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Continuation TTL clock for one HTTP request: honors the world-front
+    /// `X-Ember-Continuation-Clock-Ms` stamp when running inside a multi-rank
+    /// world so all ranks agree across TTL boundaries, and always uses the
+    /// local cache clock on standalone single-rank servers.
+    pub(super) fn continuation_now_ms(&self, headers: &str) -> u64 {
+        crate::rank_group::continuation_clock::effective_continuation_now_ms(
+            self.world,
+            headers,
+            self.cache_now_ms(),
+        )
+    }
+
     /// Build the block-chain index view over the resident entries.
     ///
     /// The `cached` deque remains the single owner of entries, pages and LRU
@@ -205,6 +217,81 @@ impl Serving {
         dense_structural: bool,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> bool {
+        self.prefix_store_inner(
+            ids,
+            None,
+            cache_boundary,
+            session_boundary,
+            reasoning_expected,
+            snapshot_slot,
+            page_base,
+            pages,
+            lease,
+            page_count,
+            arm,
+            images,
+            audio,
+            dense_structural,
+            cache_salt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_store_with_dense_and_salt_shared(
+        &mut self,
+        ids: &std::sync::Arc<Vec<u32>>,
+        cache_boundary: usize,
+        session_boundary: usize,
+        reasoning_expected: bool,
+        snapshot_slot: i64,
+        page_base: i64,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        page_count: usize,
+        arm: StateArm,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
+        self.prefix_store_inner(
+            ids.as_slice(),
+            Some(ids),
+            cache_boundary,
+            session_boundary,
+            reasoning_expected,
+            snapshot_slot,
+            page_base,
+            pages,
+            lease,
+            page_count,
+            arm,
+            images,
+            audio,
+            dense_structural,
+            cache_salt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefix_store_inner(
+        &mut self,
+        ids: &[u32],
+        ids_arc: Option<&std::sync::Arc<Vec<u32>>>,
+        cache_boundary: usize,
+        session_boundary: usize,
+        reasoning_expected: bool,
+        snapshot_slot: i64,
+        page_base: i64,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        page_count: usize,
+        arm: StateArm,
+        images: &[ember_core::VisionInputs],
+        audio: bool,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
         #[cfg(test)]
         crate::serve::sim4::trace_store(
             ids.len(),
@@ -352,14 +439,30 @@ impl Serving {
         } else {
             stored_tokens
         };
-        let Some(key) = store_key_with_salt(
-            boot,
-            store_ids,
-            reasoning_expected,
-            &self.render,
-            usable,
-            cache_salt,
-        ) else {
+        // Under `--session-cache`, `stored_tokens` is always `&ids[..usable]`,
+        // so when the caller supplied `ids_arc` (`Live::ids` / `ChatInput::ids`)
+        // `store_key_with_salt_shared` slices the exact same prefix with zero
+        // copy (bounded by `PrefixTokens::from_arc_prefix`'s 2x slack guard).
+        let key_opt = if let Some(arc) = ids_arc {
+            store_key_with_salt_shared(
+                boot,
+                arc,
+                reasoning_expected,
+                &self.render,
+                usable,
+                cache_salt,
+            )
+        } else {
+            store_key_with_salt(
+                boot,
+                store_ids,
+                reasoning_expected,
+                &self.render,
+                usable,
+                cache_salt,
+            )
+        };
+        let Some(key) = key_opt else {
             return self.suppress_session_store(snapshot_slot, "key");
         };
         // Each entry owns disjoint ids and a snapshot row. The row's previous
@@ -486,6 +589,7 @@ impl Serving {
                 &mut self.cached,
                 self.page_tokens,
                 boot.capacity_pages,
+                Some(&self.continuations),
                 now_ms,
                 key,
                 snapshot_slot,
@@ -533,6 +637,7 @@ impl Serving {
                 &mut self.cached,
                 self.page_tokens,
                 boot.capacity_pages,
+                Some(&self.continuations),
                 now_ms,
                 key,
                 snapshot_slot,
@@ -734,6 +839,81 @@ impl Serving {
         dense_structural: bool,
         cache_salt: Option<crate::prefix_cache::CacheSalt>,
     ) -> bool {
+        self.prefix_finish_hit_session_inner(
+            ticket,
+            prefix_len,
+            prefix_slot,
+            snapshot_slot,
+            ids,
+            None,
+            cache_boundary,
+            session_boundary,
+            pages,
+            lease,
+            reasoning_expected,
+            has_media,
+            arm,
+            dense_structural,
+            cache_salt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefix_finish_hit_session_with_dense_and_salt_shared(
+        &mut self,
+        ticket: Option<Ticket>,
+        prefix_len: usize,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+        ids: &std::sync::Arc<Vec<u32>>,
+        cache_boundary: usize,
+        session_boundary: usize,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        reasoning_expected: bool,
+        has_media: bool,
+        arm: StateArm,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
+        self.prefix_finish_hit_session_inner(
+            ticket,
+            prefix_len,
+            prefix_slot,
+            snapshot_slot,
+            ids.as_slice(),
+            Some(ids),
+            cache_boundary,
+            session_boundary,
+            pages,
+            lease,
+            reasoning_expected,
+            has_media,
+            arm,
+            dense_structural,
+            cache_salt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefix_finish_hit_session_inner(
+        &mut self,
+        ticket: Option<Ticket>,
+        prefix_len: usize,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+        ids: &[u32],
+        ids_arc: Option<&std::sync::Arc<Vec<u32>>>,
+        cache_boundary: usize,
+        session_boundary: usize,
+        pages: &[i32],
+        lease: Option<&mut ember_core::PageLease>,
+        reasoning_expected: bool,
+        has_media: bool,
+        arm: StateArm,
+        dense_structural: bool,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> bool {
         // Defence in depth: a media request cannot admit a text prefix, but the
         // extension must not become a second store path if that rule is ever
         // bypassed. The session key has no image/audio identity. An MTP hit
@@ -795,7 +975,16 @@ impl Serving {
                             // chain hit always takes a fresh row and adds a
                             // child below.
                             self.retire_parked_slot_for_eviction_blocking(prefix_slot);
-                            let key = boot.key_with_salt(ids[..span].to_vec(), render, cache_salt);
+                            let tokens = ids_arc.map_or_else(
+                                || crate::prefix_cache::PrefixTokens::from(&ids[..span]),
+                                |arc| {
+                                    crate::prefix_cache::PrefixTokens::from_arc_prefix(
+                                        std::sync::Arc::clone(arc),
+                                        span,
+                                    )
+                                },
+                            );
+                            let key = boot.key_with_salt_tokens(tokens, render, cache_salt);
                             let out = extend_prefix_in_place_with_dense(
                                 &mut self.cached,
                                 self.page_tokens,
@@ -854,11 +1043,21 @@ impl Serving {
                                 // its own span.
                                 match pages.get(..stored_pages) {
                                     Some(span_pages) => {
-                                        let key = boot.key_with_salt(
-                                            ids[..span].to_vec(),
-                                            render,
-                                            cache_salt,
+                                        let tokens = ids_arc.map_or_else(
+                                            || {
+                                                crate::prefix_cache::PrefixTokens::from(
+                                                    &ids[..span],
+                                                )
+                                            },
+                                            |arc| {
+                                                crate::prefix_cache::PrefixTokens::from_arc_prefix(
+                                                    std::sync::Arc::clone(arc),
+                                                    span,
+                                                )
+                                            },
                                         );
+                                        let key =
+                                            boot.key_with_salt_tokens(tokens, render, cache_salt);
                                         // Admission already hashed the exact prompt for
                                         // this rank. If the render is gone or busy, or
                                         // this is a floor checkpoint, extend the parent
@@ -874,6 +1073,7 @@ impl Serving {
                                             &mut self.cached,
                                             self.page_tokens,
                                             boot.capacity_pages,
+                                            Some(&self.continuations),
                                             now_ms,
                                             key,
                                             snapshot_slot,
@@ -992,6 +1192,7 @@ impl Serving {
                 snapshot_slot,
                 CHECKPOINTS_PER_CONVERSATION,
                 now_ms,
+                Some(&self.continuations),
                 &mut released,
                 &mut self.prefix_hook,
             );
@@ -1892,6 +2093,7 @@ mod row5_visibility_tests {
             &mut r1.cached,
             PAGE_TOKENS,
             boot.capacity_pages,
+            Some(&r1.continuations),
             1,
             leaf_key,
             7,
@@ -1963,5 +2165,204 @@ mod row5_visibility_tests {
             .expect("acquire healthy head")
             .expect("healthy shared-head ancestor (Rank 0) must NOT be falsely quarantined");
         assert_eq!(head_still_live.pin.checkpoint_id(), head_cid);
+    }
+
+    #[test]
+    fn session_cache_shared_stores_reuse_live_ids_arc_and_enforce_slack_bound() {
+        use std::sync::Arc;
+
+        let mut serving = crate::serve::tests::pooled_hit_serving(4, 32);
+        serving.session_cache = true;
+        let pool = serving.kv_pool.as_ref().expect("kv pool").clone();
+
+        // 1. Cold miss store under `--session-cache` (`stored_tokens` non-empty):
+        //    8 tokens (2 whole pages) stored from a 9-token prompt Arc (1 suffix token).
+        let root_ids = Arc::new((100u32..109).collect::<Vec<u32>>());
+        let mut lease1 = pool.lease(3).expect("lease 3 pages");
+        let pages1: Vec<i32> = lease1.pages().iter().map(|&p| p as i32).collect();
+        let stored_root = serving.prefix_store_with_dense_and_salt_shared(
+            &root_ids,
+            8,
+            8,
+            false,
+            1,
+            0,
+            &pages1,
+            Some(&mut lease1),
+            pages1.len(),
+            StateArm::Dense,
+            &[],
+            false,
+            false,
+            None,
+        );
+        assert!(stored_root, "cold session-cache store must succeed");
+        let root_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 1)
+            .expect("root checkpoint resident");
+        assert_eq!(root_entry.key.prefix.tokens.as_slice(), &root_ids[..8]);
+        assert!(
+            root_entry.key.prefix.tokens.shares_arc(&root_ids),
+            "cold --session-cache store must share Live::ids Arc with zero copy"
+        );
+
+        // 2. Hit extension under `--session-cache` (`prefix_finish_hit_session_with_dense_and_salt_shared`):
+        //    12 tokens (3 whole pages) stored from a 13-token prompt Arc extending slot 1 -> slot 2.
+        //    Both leaf and chained ancestor share the extended Arc backing buffer.
+        let mut child_vec = Vec::with_capacity(13);
+        child_vec.extend_from_slice(&root_ids[..8]);
+        child_vec.extend(108u32..113);
+        let child_ids = Arc::new(child_vec);
+        let mut suffix_lease = pool.lease(2).expect("lease 2 suffix pages");
+        let mut pages2 = pages1[..2].to_vec();
+        pages2.extend(suffix_lease.pages().iter().map(|&p| p as i32));
+        serving
+            .cached
+            .iter_mut()
+            .find(|e| e.slot == 1)
+            .unwrap()
+            .claim_reader();
+        let extended = serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+            None,
+            8,
+            1,
+            2,
+            &child_ids,
+            12,
+            12,
+            &pages2,
+            Some(&mut suffix_lease),
+            false,
+            false,
+            StateArm::Dense,
+            false,
+            None,
+        );
+        assert!(extended, "hit extension under --session-cache must succeed");
+        let leaf_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 2)
+            .expect("leaf checkpoint resident");
+        let ancestor_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 1)
+            .expect("ancestor checkpoint still resident");
+        assert_eq!(leaf_entry.key.prefix.tokens.as_slice(), &child_ids[..12]);
+        assert!(
+            leaf_entry.key.prefix.tokens.shares_arc(&child_ids),
+            "hit extension under --session-cache must share Live::ids Arc with zero copy"
+        );
+        assert!(
+            ancestor_entry.key.prefix.tokens.shares_arc(&root_ids)
+                && !ancestor_entry.key.prefix.tokens.shares_arc(&child_ids),
+            "chain root must stay on its own tight Arc rather than pinning a child leaf buffer"
+        );
+
+        // 2b. Second hit extension (slot 2 -> slot 3): 16 tokens from a 17-token
+        //     prompt Arc. Now interior ancestor slot 2 (`parent == Some(1)`) rebinds
+        //     onto `grandchild_ids`, while root slot 1 stays decoupled.
+        let mut grandchild_vec = Vec::with_capacity(17);
+        grandchild_vec.extend_from_slice(&child_ids[..12]);
+        grandchild_vec.extend(112u32..117);
+        let grandchild_ids = Arc::new(grandchild_vec);
+        let mut suffix_lease3 = pool.lease(2).expect("lease 2 suffix pages");
+        let mut pages3 = pages2[..3].to_vec();
+        pages3.extend(suffix_lease3.pages().iter().map(|&p| p as i32));
+        serving
+            .cached
+            .iter_mut()
+            .find(|e| e.slot == 2)
+            .unwrap()
+            .claim_reader();
+        let extended2 = serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+            None,
+            12,
+            2,
+            3,
+            &grandchild_ids,
+            16,
+            16,
+            &pages3,
+            Some(&mut suffix_lease3),
+            false,
+            false,
+            StateArm::Dense,
+            false,
+            None,
+        );
+        assert!(
+            extended2,
+            "second hit extension under --session-cache must succeed"
+        );
+        let grandchild_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 3)
+            .expect("grandchild checkpoint resident");
+        let interior_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 2)
+            .expect("interior checkpoint still resident");
+        let root_after = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 1)
+            .expect("root checkpoint still resident");
+        assert!(
+            grandchild_entry
+                .key
+                .prefix
+                .tokens
+                .shares_arc(&grandchild_ids),
+            "grandchild leaf must share its Live::ids Arc with zero copy"
+        );
+        assert!(
+            interior_entry.key.prefix.tokens.shares_arc(&grandchild_ids),
+            "non-root interior ancestor must rebind onto the shared grandchild Arc"
+        );
+        assert!(
+            !root_after.key.prefix.tokens.shares_arc(&grandchild_ids),
+            "chain root must remain decoupled from grandchild leaf buffer"
+        );
+
+        // 3. Oversized slack (> 2x capacity vs usable span): must NOT pin the
+        //    oversized backing Vec under `--session-cache`.
+        let mut slack_vec = Vec::with_capacity(64);
+        slack_vec.extend(500u32..564);
+        let slack_ids = Arc::new(slack_vec);
+        let mut lease4 = pool.lease(3).expect("lease 3 pages");
+        let pages4: Vec<i32> = lease4.pages().iter().map(|&p| p as i32).collect();
+        let stored_slack = serving.prefix_store_with_dense_and_salt_shared(
+            &slack_ids,
+            8,
+            8,
+            false,
+            4,
+            0,
+            &pages4,
+            Some(&mut lease4),
+            pages4.len(),
+            StateArm::Dense,
+            &[],
+            false,
+            false,
+            None,
+        );
+        assert!(stored_slack, "slack-bounded store must still succeed");
+        let slack_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == 4)
+            .expect("slack checkpoint resident");
+        assert_eq!(slack_entry.key.prefix.tokens.as_slice(), &slack_ids[..8]);
+        assert!(
+            !slack_entry.key.prefix.tokens.shares_arc(&slack_ids),
+            "slack > 2x must copy into a tight buffer rather than pinning an oversized Arc"
+        );
     }
 }

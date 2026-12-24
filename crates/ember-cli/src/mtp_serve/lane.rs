@@ -120,9 +120,9 @@ impl ServingLane {
         }
         if record.status == 0 || record.status == 3 || record.error != 0 {
             bail!(
-                "admission did not complete: status {} error {}",
+                "admission did not complete: status {} {}",
                 record.status,
-                record.error
+                ember_core::completion::format_record_error(record.error)
             );
         }
         if record.consumed != prompt_tokens as i64 || record.generated != 1 {

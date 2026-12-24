@@ -111,8 +111,7 @@ fn proof_buffer_va(plan: &ember_core::LoadPlan, name: &str) -> Result<u64, Surfa
 /// Whether the producer writes a generation (and so a logprob row) from this
 /// graph: `GraphOperation` 5/6, and the complete prefills — 14
 /// (`TERMINAL_PREFILL`) and every 4 that is not a terminal export's
-/// encoder-only twin (`contract_stage::is_ladder_prefill`). The class comes
-/// from the signed model contract, never from graph names.
+/// encoder-only twin. CP4 closing samples require the same writer proof.
 fn is_sampling_graph(
     graphs: &[ember_core::GraphContract],
     graph: &ember_core::GraphContract,
@@ -120,7 +119,7 @@ fn is_sampling_graph(
     match graph.kind {
         5 | 6 => true,
         4 | ember_core::contract::TERMINAL_PREFILL => {
-            crate::contract_stage::is_ladder_prefill(graphs, graph)
+            crate::contract_stage::is_sampling_prefill(graphs, graph)
         }
         _ => false,
     }

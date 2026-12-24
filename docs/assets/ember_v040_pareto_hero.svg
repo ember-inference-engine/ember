@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b101b"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="emberFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#f97316" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" rx="14" fill="url(#bg)"/>
+  <text x="56" y="50" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="27" font-weight="700">Ember v0.4.0 — Zero-Latency-Tax Elastic Parallelism (C1 → C1024)</text>
+  <text x="56" y="78" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="14.5">DeepSeek-V4.1-Flash · 4× NVIDIA RTX PRO 6000 Blackwell (96 GB, PCIe Gen4 ×16 Direct Root Ports, No Switch, No NVLink)</text>
+  <g font-family="Inter, -apple-system, Segoe UI, sans-serif" font-size="13">
+    <line x1="56" y1="103" x2="82" y2="103" stroke="#94a3b8" stroke-width="2.5" stroke-dasharray="3,4"/>
+    <text x="90" y="108" fill="#cbd5e1">Pure DP4-EP4 (450 W)</text>
+    <line x1="262" y1="103" x2="288" y2="103" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="6,4"/>
+    <text x="296" y="108" fill="#bae6fd">Pure TP4 (450 W, KV wall)</text>
+    <line x1="490" y1="103" x2="516" y2="103" stroke="#eab308" stroke-width="2.2"/>
+    <text x="524" y="108" fill="#fef08a">Ember v0.3.0 (325 W)</text>
+    <line x1="696" y1="103" x2="722" y2="103" stroke="#f97316" stroke-width="3.5"/>
+    <circle cx="709" cy="103" r="4" fill="#f97316"/>
+    <text x="730" y="108" fill="#fed7aa" font-weight="600">Ember v0.4.0 (325 W · 180M Two-Tier KV + k4 Shadow)</text>
+  </g>
+  <rect x="96" y="126" width="471.6" height="346" fill="#38bdf8" fill-opacity="0.05"/>
+  <line x1="567.6" y1="126" x2="567.6" y2="472" stroke="#475569" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="331.8" y="146" text-anchor="middle" fill="#7dd3fc" font-family="Inter, sans-serif" font-size="12" font-weight="600">NARROW MODE (TP4-Attn + EP4-Local MoE)</text>
+  <text x="855.8" y="146" text-anchor="middle" fill="#fdba74" font-family="Inter, sans-serif" font-size="12" font-weight="600">WIDE MODE (DP4-Attn + EP4-MoE · 4× Disjoint KV · 0.00 ms Widen · k4 Shadow)</text>
+  <line x1="96" y1="472.0" x2="1144" y2="472.0" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="476.0" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">0</text>
+  <line x1="96" y1="428.8" x2="1144" y2="428.8" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="432.8" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">2,000</text>
+  <line x1="96" y1="385.5" x2="1144" y2="385.5" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="389.5" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">4,000</text>
+  <line x1="96" y1="342.2" x2="1144" y2="342.2" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="346.2" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">6,000</text>
+  <line x1="96" y1="299.0" x2="1144" y2="299.0" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="303.0" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">8,000</text>
+  <line x1="96" y1="255.8" x2="1144" y2="255.8" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="259.8" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">10,000</text>
+  <line x1="96" y1="212.5" x2="1144" y2="212.5" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="216.5" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">12,000</text>
+  <line x1="96" y1="169.2" x2="1144" y2="169.2" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="173.2" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">14,000</text>
+  <line x1="96" y1="126.0" x2="1144" y2="126.0" stroke="#1e293b" stroke-width="1"/>
+  <text x="84" y="130.0" text-anchor="end" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12">16,000</text>
+  <line x1="96.0" y1="126" x2="96.0" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="96.0" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C1</text>
+  <line x1="305.6" y1="126" x2="305.6" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="305.6" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C4</text>
+  <line x1="410.4" y1="126" x2="410.4" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="410.4" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C8</text>
+  <line x1="515.2" y1="126" x2="515.2" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="515.2" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C16</text>
+  <line x1="620.0" y1="126" x2="620.0" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="620.0" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C32</text>
+  <line x1="724.8" y1="126" x2="724.8" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="724.8" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C64</text>
+  <line x1="829.6" y1="126" x2="829.6" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="829.6" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C128</text>
+  <line x1="934.4" y1="126" x2="934.4" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="934.4" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C256</text>
+  <line x1="1039.2" y1="126" x2="1039.2" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="1039.2" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C512</text>
+  <line x1="1144.0" y1="126" x2="1144.0" y2="472" stroke="#1e293b" stroke-width="1" stroke-opacity="0.5"/>
+  <text x="1144.0" y="494" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="12">C1024</text>
+  <text x="28" y="299.0" transform="rotate(-90 28 299.0)" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="13" font-weight="600">Aggregate Output Throughput (tok/s)</text>
+  <text x="620.0" y="516" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="13" font-weight="600">Concurrent Multi-Turn Agent Streams (log₂ scale · --traces real --strict · 0 failed turns)</text>
+  <polygon points="96.0,472.0 96.0,459.3 305.6,446.1 410.4,439.5 515.2,430.0 620.0,410.4 724.8,374.2 829.6,323.9 934.4,265.2 1039.2,219.1 1144.0,162.8 1144.0,472.0" fill="url(#emberFill)"/>
+  <polyline fill="none" stroke="#94a3b8" stroke-width="2.3" stroke-dasharray="3,4" points="96.0,467.2 305.6,459.4 410.4,451.6 515.2,439.4 620.0,424.6 724.8,386.5 829.6,325.1 934.4,321.1"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="6,4" points="96.0,461.8 305.6,448.5 410.4,439.3 515.2,428.7 620.0,417.5 724.8,390.4 829.6,383.3"/>
+  <polyline fill="none" stroke="#eab308" stroke-width="2.0" stroke-opacity="0.75" points="96.0,461.3 305.6,448.3 410.4,440.4 515.2,430.1 620.0,410.5 724.8,375.5 829.6,327.4 934.4,271.5 1039.2,204.6 1144.0,170.7"/>
+  <polyline fill="none" stroke="#f97316" stroke-width="3.6" points="96.0,459.3 305.6,446.1 410.4,439.5 515.2,430.0 620.0,410.4 724.8,374.2 829.6,323.9 934.4,265.2 1039.2,219.1 1144.0,162.8"/>
+  <circle cx="829.6" cy="383.3" r="5" fill="#38bdf8"/>
+  <text x="839.6" y="387.3" fill="#7dd3fc" font-family="JetBrains Mono, monospace" font-size="12">TP4 KV wall (4,101 @ 450W)</text>
+  <circle cx="934.4" cy="321.1" r="4.5" fill="#94a3b8"/>
+  <text x="944.4" y="325.1" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="11.5">Static DP4-EP4 (6,980)</text>
+  <circle cx="96.0" cy="459.3" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="96.0" y="445.3" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">589</text>
+  <circle cx="305.6" cy="446.1" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="305.6" y="432.1" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">1,196</text>
+  <circle cx="410.4" cy="439.5" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <circle cx="515.2" cy="430.0" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <circle cx="620.0" cy="410.4" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="620.0" y="396.4" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">2,849</text>
+  <circle cx="724.8" cy="374.2" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="710.8" y="360.2" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">4,525</text>
+  <circle cx="829.6" cy="323.9" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="811.6" y="309.9" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">6,847</text>
+  <circle cx="934.4" cy="265.2" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="918.4" y="251.2" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">9,564</text>
+  <circle cx="1039.2" cy="219.1" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="1067.2" y="239.1" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">11,697</text>
+  <circle cx="1144.0" cy="162.8" r="5.2" fill="#f97316" stroke="#0b101b" stroke-width="1.6"/>
+  <text x="1120.0" y="148.8" text-anchor="middle" fill="#fff7ed" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="700">14,300</text>
+  <rect x="56" y="532" width="258" height="74" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="72" y="564" fill="#fb923c" font-family="JetBrains Mono, monospace" font-size="19.5" font-weight="700">589 → 14,300 tok/s</text>
+  <text x="72" y="588" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="12">Real agent C1–C1024 (603 G6 · 325W)</text>
+  <rect x="332" y="532" width="258" height="74" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="348" y="564" fill="#fb923c" font-family="JetBrains Mono, monospace" font-size="19.5" font-weight="700">51.2k tok/s (2.51 s)</text>
+  <text x="348" y="588" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="12">128k cold CP4 prefill · 100% NIAH</text>
+  <rect x="608" y="532" width="258" height="74" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="624" y="564" fill="#fb923c" font-family="JetBrains Mono, monospace" font-size="19.5" font-weight="700">180M Two-Tier KV</text>
+  <text x="624" y="588" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="12">40.3M GDDR7 + 139.7M Host-NUMA</text>
+  <rect x="884" y="532" width="258" height="74" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="900" y="564" fill="#fb923c" font-family="JetBrains Mono, monospace" font-size="19.5" font-weight="700">0 Python · 100% Open</text>
+  <text x="900" y="588" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="12">Rust binary + 3 SM120a export forks</text>
+</svg>

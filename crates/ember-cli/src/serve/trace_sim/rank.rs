@@ -1182,6 +1182,7 @@ fn build_sim_serving(
         },
         cached: CachedRing::new(),
         resident_chain_index: ResidentChainIndex::default(),
+        session_owners: SessionOwnershipIndex::new(),
         peer_block_cache: crate::dual_mode::peer_block_cache::DualModePeerBlockCache::default(),
         dual_mode_digests: crate::dual_mode::digest_cache::DualModeDigestCache::default(),
         slot_lo,
@@ -1216,6 +1217,7 @@ fn build_sim_serving(
         api_keys: None,
         cors_origins: Vec::new(),
         files: Arc::new(files::FileStore::default()),
+        continuations: Arc::new(continuations::ContinuationStore::default()),
         prefix_cache: true,
         session_cache: true,
         mtp: true,
@@ -1571,11 +1573,16 @@ impl SimRank {
 
     /// Ancestor-aware idle prefix KV pages that `evict_idle_prefixes_until` can
     /// reclaim immediately without displacing any `in_use` entry or any ancestor
-    /// pinned along an `in_use` child's `ChainLink::parent` chain (delegates
-    /// directly to production
-    /// [`crate::serve::dp_ep_wave::reclaimable_idle_prefix_pages`]).
+    /// pinned along a reader or continuation anchor's parent chain.
     pub(crate) fn reclaimable_idle_prefix_pages(&self) -> usize {
-        crate::serve::dp_ep_wave::reclaimable_idle_prefix_pages(&self.serving.cached)
+        let pins = self
+            .serving
+            .continuations
+            .snapshot_pinned_anchors(self.serving.cache_now_ms());
+        crate::serve::cache::idle_cached_reclaimable_pages_with_pinned_anchors(
+            &self.serving.cached,
+            pins.as_deref(),
+        )
     }
 
     /// Live KV pool capacity (`PagePool::capacity()`), falling back to the boot-time

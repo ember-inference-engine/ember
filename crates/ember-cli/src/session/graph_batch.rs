@@ -366,7 +366,8 @@ pub(crate) fn stream_payload2_graphs_prebuilt<'a>(
                 }
             };
             let active = !cancel.load(Ordering::Acquire) && !crate::serve::shutdown::requested();
-            if active {
+            let has_unmapped = audit.as_ref().is_some_and(|a| a.unmapped_count() > 0);
+            if active && !has_unmapped {
                 let name = names[idx];
                 let counts = compact.counts();
                 let template_fits = match preinst_budget {

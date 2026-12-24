@@ -17,7 +17,7 @@
 //!    MLA KV source layers (`[2, 8, 14, 20]`) + 4 decoder DSA index layers
 //!    (`[24, 28, 32, 36]`) = `890 B/tok` (`10.43 MiB` P2P gather for `(3/4)`
 //!    remote peers + `132 KiB` SWA-128 halos = `10.56 MiB`, `<0.41 ms` on
-//!    Super's `27.0–28.1 GB/s` PCIe Gen4).
+//!    the reference host's `27.0–28.1 GB/s` PCIe Gen4).
 //! 3. **Exact `0.00%` Zig-Zag causal FLOP balance:** For any subgroup degree
 //!    `C ∈ {2, 4}`, partitioning a chunk into `2C` equal sub-chunks and
 //!    assigning local rank `r` the symmetric pair `(r, 2C - 1 - r)` gives every
@@ -359,7 +359,7 @@ impl CpEpContract {
 pub(crate) enum CpGraphKind {
     /// Non-terminal 20-layer encoder chunk (`cp{C}_prefill{T}[-no-mtp]`, `sample=false`).
     EncoderPrefill,
-    /// Terminal 40-layer prefill chunk (`cp{C}_terminal_prefill{T}[-no-mtp]`, `sample=true`).
+    /// Terminal 40-layer prefill chunk (`cp4_terminal_prefill{T}[-no-mtp]`, `sample=true`).
     TerminalPrefill,
     /// Sharded-KV ultra-long DSA decode step (`cp{C}_decode{B}[-no-mtp]`).
     ShardedKvDecode,
@@ -392,7 +392,7 @@ impl CpGraphSpec {
 }
 
 /// Parse an additive CP-EP graph name (`cp4_prefill16384`, `cp2_prefill8192`,
-/// `cp2_terminal_prefill8192-no-mtp`, `cp4_decode1`) matching `c133384` §3.
+/// `cp4_terminal_prefill2048-no-mtp`, `cp4_decode1`).
 ///
 /// Explicitly returns `None` for all existing Wide (`prefill*`, `terminal_prefill*`,
 /// `coexec_prefill*`) and Narrow (`narrow-*`) graph names so CP-EP graphs stay
@@ -403,6 +403,14 @@ pub(crate) fn parse_cp_graph_name(name: &str) -> Option<CpGraphSpec> {
         Some(base) => (base, true),
         None => (name, false),
     };
+    if let Some(capacity) = crate::prefill_policy::cp4_terminal_prefill_capacity(name) {
+        return Some(CpGraphSpec {
+            cp_degree: 4,
+            kind: CpGraphKind::TerminalPrefill,
+            capacity,
+            no_mtp,
+        });
+    }
     let rest = stem.strip_prefix("cp")?;
     let sep = rest.find('_')?;
     let deg_str = &rest[..sep];
@@ -417,9 +425,7 @@ pub(crate) fn parse_cp_graph_name(name: &str) -> Option<CpGraphSpec> {
         return None;
     }
     let tail = &rest[sep + 1..];
-    let (kind, cap_str) = if let Some(c) = tail.strip_prefix("terminal_prefill") {
-        (CpGraphKind::TerminalPrefill, c)
-    } else if let Some(c) = tail.strip_prefix("prefill") {
+    let (kind, cap_str) = if let Some(c) = tail.strip_prefix("prefill") {
         (CpGraphKind::EncoderPrefill, c)
     } else if let Some(c) = tail.strip_prefix("decode") {
         (CpGraphKind::ShardedKvDecode, c)
@@ -436,10 +442,7 @@ pub(crate) fn parse_cp_graph_name(name: &str) -> Option<CpGraphSpec> {
     if capacity == 0 {
         return None;
     }
-    if matches!(
-        kind,
-        CpGraphKind::EncoderPrefill | CpGraphKind::TerminalPrefill
-    ) && !capacity.is_multiple_of(cp_degree.saturating_mul(2))
+    if kind == CpGraphKind::EncoderPrefill && !capacity.is_multiple_of(cp_degree.saturating_mul(2))
     {
         return None;
     }
@@ -1999,17 +2002,22 @@ mod tests {
         );
         assert_eq!(g4.local_tokens_per_rank(), 4_096);
 
-        let g2 = parse_cp_graph_name("cp2_terminal_prefill8192-no-mtp").expect("cp2_terminal");
-        assert_eq!(
-            g2,
-            CpGraphSpec {
-                cp_degree: 2,
-                kind: CpGraphKind::TerminalPrefill,
-                capacity: 8_192,
-                no_mtp: true,
-            }
-        );
-        assert_eq!(g2.local_tokens_per_rank(), 4_096);
+        for (name, capacity, no_mtp) in [
+            ("cp4_terminal_prefill2048", 2048, false),
+            ("cp4_terminal_prefill4096-no-mtp", 4096, true),
+        ] {
+            let terminal = parse_cp_graph_name(name).expect("CP4 terminal");
+            assert_eq!(
+                terminal,
+                CpGraphSpec {
+                    cp_degree: 4,
+                    kind: CpGraphKind::TerminalPrefill,
+                    capacity,
+                    no_mtp,
+                }
+            );
+            assert_eq!(terminal.local_tokens_per_rank(), capacity / 4);
+        }
 
         assert_eq!(
             parse_cp_graph_name("cp4_decode1"),
@@ -2035,6 +2043,9 @@ mod tests {
             "cp4_prefill4",     // divisible by 4, not by 2 * cp_degree = 8
             "cp2_prefill2",     // divisible by 2, not by 2 * cp_degree = 4
             "cp4_prefill0",
+            "cp2_terminal_prefill8192-no-mtp",
+            "cp4_terminal_prefill8192",
+            "narrow-cp4_terminal_prefill2048",
         ] {
             assert_eq!(parse_cp_graph_name(legacy), None, "must not match {legacy}");
         }

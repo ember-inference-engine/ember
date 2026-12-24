@@ -958,6 +958,24 @@ impl Backing {
         matches!(self, Backing::Mapped { .. })
     }
 
+    /// Whether this plane is backed by `DirectReader` (`O_DIRECT` with buffered
+    /// auto-fallback), eligible for block-coalesced `io_uring` / parallel batched
+    /// row gathers.
+    pub(super) fn is_direct(&self) -> bool {
+        matches!(self, Backing::Direct { .. })
+    }
+
+    /// Mutable access to the underlying `DirectReader` and plane byte extent
+    /// `(reader, file_base, plane_len)` when this backing is `Backing::Direct`.
+    pub(super) fn as_direct_mut(
+        &mut self,
+    ) -> Option<(&mut crate::direct_io::DirectReader, u64, u64)> {
+        match self {
+            Backing::Direct { reader, base, len } => Some((reader, *base, *len)),
+            _ => None,
+        }
+    }
+
     /// Enter a foreground gather guard when this plane is an unpopulated
     /// `mmap`, pausing concurrent `EngramResidentWarm` chunks until dropped.
     pub(super) fn enter_foreground(&self) -> Option<ForegroundGatherGuard> {

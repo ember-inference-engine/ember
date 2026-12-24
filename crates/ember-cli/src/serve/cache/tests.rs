@@ -3347,3 +3347,127 @@ fn gdsf_eviction_prefers_offload_backed_and_low_density_leaves_in_dense_and_spar
         );
     }
 }
+
+#[test]
+fn chain_insert_shares_token_backing_across_ancestors_without_pinning_shared_head() {
+    use std::sync::Arc;
+
+    const PAGE: usize = 128;
+    let boot = test_boot(0x77, PAGE as u32);
+    let render = ember_core::RenderOptions::default();
+    let pool = Arc::new(ember_core::PagePool::new(4096));
+    let mut cached = std::collections::VecDeque::new();
+    let mut next_seq = 0u64;
+    let mut hook = crate::serve::ServingPrefixHook::default();
+    let mut released = Vec::new();
+
+    // Shared 45-page (5,760-token) system head on slot 1.
+    let full_tokens: Vec<u32> = (1..=40_960u32).collect();
+    let head_pages = 45usize;
+    let head_span = head_pages * PAGE;
+    let mut head_lease = pool.lease(head_pages).expect("head lease");
+    let head_pids: Vec<i32> = head_lease.pages().iter().map(|&p| p as i32).collect();
+    let head_key =
+        store_key_with_salt(&boot, &full_tokens, false, &render, head_span, None).expect("head");
+    assert!(matches!(
+        insert_checkpoint_releasing(
+            &mut cached,
+            PAGE,
+            Some(4096),
+            1_000,
+            head_key,
+            1,
+            None,
+            0,
+            head_pids.clone(),
+            Some(&mut head_lease),
+            0,
+            head_pages,
+            StateArm::Speculative,
+            CHECKPOINTS_PER_CONVERSATION,
+            &mut next_seq,
+            &mut hook,
+            &mut released,
+        ),
+        StoreOutcome::Stored
+    ));
+
+    // Attach 5 extending turns (`20,480 -> 40,960` tokens, all within 2x of the
+    // final turn), with the final turn built via `store_key_with_salt_shared`
+    // over an `Arc<Vec<u32>>` simulating `Live::ids` from `PromptTokenCache`.
+    let turn_pages = [160usize, 200, 240, 280, 320];
+    let mut parent_slot = 1i64;
+    let mut composed_pids = head_pids;
+    let final_arc = Arc::new(full_tokens.clone());
+
+    for (idx, &total_pages) in turn_pages.iter().enumerate() {
+        let owned = total_pages - composed_pids.len();
+        let mut lease = pool.lease(owned).expect("turn lease");
+        composed_pids.extend(lease.pages().iter().map(|&p| p as i32));
+        let span = total_pages * PAGE;
+        let slot = (idx + 2) as i64;
+        let key = if idx + 1 == turn_pages.len() {
+            store_key_with_salt_shared(&boot, &final_arc, false, &render, span, None)
+                .expect("shared leaf key")
+        } else {
+            store_key_with_salt(&boot, &full_tokens, false, &render, span, None).expect("turn key")
+        };
+        assert!(matches!(
+            insert_checkpoint_releasing(
+                &mut cached,
+                PAGE,
+                Some(4096),
+                2_000 + idx as u64 * 100,
+                key,
+                slot,
+                Some(parent_slot),
+                0,
+                composed_pids.clone(),
+                Some(&mut lease),
+                0,
+                total_pages,
+                StateArm::Speculative,
+                CHECKPOINTS_PER_CONVERSATION,
+                &mut next_seq,
+                &mut hook,
+                &mut released,
+            ),
+            StoreOutcome::Stored
+        ));
+        parent_slot = slot;
+    }
+
+    let head = cached.iter().find(|e| e.slot == 1).expect("head");
+    let leaf = cached.iter().find(|e| e.slot == 6).expect("leaf");
+    assert!(
+        leaf.key.prefix.tokens.shares_arc(&final_arc),
+        "store_key_with_salt_shared must share Live::ids Arc with zero copy"
+    );
+    assert!(
+        !head
+            .key
+            .prefix
+            .tokens
+            .shares_backing_with(&leaf.key.prefix.tokens),
+        "5,760-token shared head must never pin the 40,960-token child buffer"
+    );
+    assert!(head.key.prefix.tokens.backing_capacity() <= head_span * 2);
+
+    // Every non-head turn (`slot 2..=6`, spans `20,480..=40,960`) must share the
+    // exact same single `Arc<Vec<u32>>` backing allocation while preserving
+    // exact per-checkpoint spans and token contents.
+    for (idx, &total_pages) in turn_pages.iter().enumerate() {
+        let slot = (idx + 2) as i64;
+        let entry = cached.iter().find(|e| e.slot == slot).expect("turn entry");
+        let expected_span = total_pages * PAGE;
+        assert_eq!(entry.key.span(), expected_span);
+        assert_eq!(
+            entry.key.prefix.tokens.as_slice(),
+            &full_tokens[..expected_span]
+        );
+        assert!(
+            entry.key.prefix.tokens.shares_arc(&final_arc),
+            "turn slot {slot} ({expected_span} tokens) must share the single leaf Arc"
+        );
+    }
+}

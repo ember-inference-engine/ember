@@ -907,6 +907,21 @@ mod tests {
     }
 
     #[test]
+    fn export2_declared_32_snapshot_ring_is_neither_widened_nor_capped() {
+        // A signed snapshots=32 count above an ABI-6 eight-row execution block
+        // (batch 32 -> live rows 1..=256) maps exactly rows 257..=288. The
+        // automatic 33-row virtual target does not widen it (physical backing
+        // has only 32 rows) and does not cap it away (it is already 32).
+        assert_eq!(
+            auto_snapshot_rows_cap_with_host_overflow(32, 0, 32, Some(8), true, 2_560),
+            0
+        );
+        let (lo, hi) = snapshot_ring_for_boot(true, 32, 32, Some(8)).unwrap();
+        assert_eq!((lo, hi), (257, 288));
+        assert_eq!(hi - lo + 1, 32);
+    }
+
+    #[test]
     fn virtual_ring_reply_rows_allowed_fails_closed_when_reply_continue_is_disabled() {
         assert!(virtual_ring_reply_rows_allowed(
             false, true, true, true, true, true, true, true, true

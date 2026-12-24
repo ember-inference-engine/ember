@@ -182,6 +182,7 @@ type DigestMap<V> = HashMap<BlockDigest, V, BuildHasherDefault<BlockDigestHasher
 /// Internal non-cryptographic single-`BlockDigest` set (same contract as [`DigestMap`]).
 type DigestSet = HashSet<BlockDigest, BuildHasherDefault<BlockDigestHasher>>;
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxFastHasher>>;
+type SyncKey = (CachedEntrySig, Option<PeerStateRowSource>);
 
 /// Domain used by dual-mode block digests across all ranks and tests.
 const DUAL_MODE_DIGEST_DOMAIN: [u8; 32] = [0u8; 32];
@@ -707,7 +708,18 @@ pub(crate) struct DualModeDigestCache {
     synced_epoch: u64,
     synced_overflow_epoch: u64,
     synced_target: Option<(usize, usize)>,
-    synced_ids: FastMap<(CachedEntrySig, Option<PeerStateRowSource>), u64>,
+    synced_ids: FastMap<SyncKey, u64>,
+    /// One head per slot. Aliases link backwards in a shared allocation;
+    /// removing a head detaches the entire chain until the next sync.
+    synced_slots: FastMap<i64, usize>,
+    synced_links: Vec<(SyncKey, Option<usize>)>,
+    /// Live winner -> superseded IDs with identical checkpoint history.
+    /// Empty until the store reports an actual deduplication.
+    superseded: FastMap<u64, Vec<u64>>,
+    /// Raw deque start and compact digest start of a proven pure append.
+    tail_append: Option<(usize, usize)>,
+    /// Publication inputs not represented by the token/page signature.
+    synced_policy: Option<(bool, usize, Option<u32>)>,
     /// Optional exclusive upper bound on GDDR7 VRAM physical page IDs when a
     /// Two-Tier Host-NUMA VMM KV pool is active (`None` on pure-VRAM boots).
     /// Pages `>= limit` live in local Host-NUMA VMM and are excluded from
@@ -758,6 +770,11 @@ impl Default for DualModeDigestCache {
             synced_overflow_epoch: 0,
             synced_target: None,
             synced_ids: FastMap::default(),
+            synced_slots: FastMap::default(),
+            synced_links: Vec::new(),
+            superseded: FastMap::default(),
+            tail_append: None,
+            synced_policy: None,
             vram_page_limit: None,
             vmm_migration_epoch: 0,
             force_prune_parked: false,
@@ -806,7 +823,7 @@ impl DualModeDigestCache {
             // VRAM eligibility of every resident checkpoint at once; drop all
             // cached chains and parked sync IDs to rebuild and prune from scratch.
             self.cached_entries.clear();
-            self.synced_ids.clear();
+            self.clear_synced_ids();
             self.force_prune_parked = true;
         }
         // When only `vmm_migration_epoch` advances, token digests (`cached_entries`)
@@ -843,19 +860,7 @@ impl DualModeDigestCache {
             return;
         }
         let before = self.synced_ids.len();
-        if slots.len() <= 8 {
-            self.synced_ids
-                .retain(|(sig, _), _| !slots.contains(&sig.slot));
-        } else if slots.windows(2).all(|w| w[0] <= w[1]) {
-            self.synced_ids
-                .retain(|(sig, _), _| slots.binary_search(&sig.slot).is_err());
-        } else {
-            let mut sorted = slots.to_vec();
-            sorted.sort_unstable();
-            sorted.dedup();
-            self.synced_ids
-                .retain(|(sig, _), _| sorted.binary_search(&sig.slot).is_err());
-        }
+        self.remove_synced_slots(slots, |_| {});
         self.synced_epoch = 0;
         if self.synced_ids.len() < before {
             self.force_prune_parked = true;
@@ -880,25 +885,7 @@ impl DualModeDigestCache {
             "retire_synced_demoted_slots requires sorted_slots"
         );
         let mut removed_non_snapshot_ids = Vec::new();
-        if !sorted_slots.is_empty() && !self.synced_ids.is_empty() {
-            let matches_slot = |slot: i64| -> bool {
-                if sorted_slots.len() <= 8 {
-                    sorted_slots.contains(&slot)
-                } else {
-                    sorted_slots.binary_search(&slot).is_ok()
-                }
-            };
-            self.synced_ids.retain(|(sig, source), &mut cid| {
-                if matches_slot(sig.slot) {
-                    if source.is_none() {
-                        removed_non_snapshot_ids.push(cid);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        self.remove_synced_slots(sorted_slots, |id| removed_non_snapshot_ids.push(id));
         if self.vram_page_limit == vram_page_limit && self.vmm_migration_epoch == epoch_before {
             self.vmm_migration_epoch = epoch_after;
         }
@@ -980,6 +967,7 @@ impl DualModeDigestCache {
     ) -> bool {
         let page_tokens = page_tokens.max(1);
         let page_tokens_changed = self.cached_page_tokens != page_tokens;
+        self.tail_append = None;
 
         let track_delta = !page_tokens_changed
             && !self.index_needs_full_rebuild
@@ -1041,6 +1029,11 @@ impl DualModeDigestCache {
             // with zero HashMap/Vec rebuild.
             if let Some(first_new) = first_mismatch {
                 if prefix_len == old_len {
+                    // `iter` has consumed first_new but not the rest of the raw
+                    // suffix. A moved prefix still needs a full publication.
+                    if !in_place_sig_updated {
+                        self.tail_append = Some((cached.len() - iter.len() - 1, old_len));
+                    }
                     let mut added_or_moved_entries = Vec::new();
                     let mut parent_lookup = LazyParentSlotLookup::new();
                     for entry in
@@ -1950,11 +1943,44 @@ impl DualModeDigestCache {
     /// the local `cached` queue did not change (e.g. after retiring a slot
     /// from `DualModeWorldState` prior to an aborted mutation).
     pub(crate) fn force_resync_parked(&mut self) {
-        self.synced_ids.clear();
+        self.clear_synced_ids();
         self.synced_epoch = 0;
         self.synced_overflow_epoch = 0;
         self.synced_target = None;
         self.force_prune_parked = true;
+    }
+
+    /// Drop all parked-checkpoint sync IDs and their slot index together.
+    #[inline]
+    fn clear_synced_ids(&mut self) {
+        self.synced_ids.clear();
+        self.superseded.clear();
+        self.synced_slots.clear();
+        self.synced_links.clear();
+    }
+
+    pub(super) fn needs_parked_prune(&self) -> bool {
+        self.force_prune_parked
+    }
+
+    fn remove_synced_slots(&mut self, slots: &[i64], mut non_snapshot: impl FnMut(u64)) {
+        for slot in slots {
+            let mut head = self.synced_slots.remove(slot);
+            while let Some(index) = head {
+                let (key, next) = &self.synced_links[index];
+                let id = self
+                    .synced_ids
+                    .remove(key)
+                    .expect("indexed parked checkpoint");
+                if self.superseded.contains_key(&id) {
+                    self.force_prune_parked = true;
+                }
+                if key.1.is_none() {
+                    non_snapshot(id);
+                }
+                head = *next;
+            }
+        }
     }
 
     /// Filtered variant of parked-checkpoint sync used by tests and physical-only
@@ -2063,35 +2089,51 @@ impl DualModeDigestCache {
         resolve_snapshot_source: impl Fn(i64) -> SnapshotPublishDisposition,
     ) {
         let page_tokens = page_tokens.max(1);
-        match ring_key {
-            Some(key) => {
-                let _ = self.refresh_entries_versioned(cached, key, page_tokens);
-            }
-            None => {
-                let _ = self.refresh_entries(cached, page_tokens);
-            }
-        }
+        let predecessor = self.cached_epoch;
+        let refreshed = match ring_key {
+            Some(key) => self.refresh_entries_versioned(cached, key, page_tokens),
+            None => self.refresh_entries(cached, page_tokens),
+        };
         let target = (rank, std::ptr::from_ref(dm) as usize);
-        if self.synced_target == Some(target)
-            && self.synced_epoch == self.cached_epoch
+        let target_changed = self.synced_target != Some(target);
+        let policy = (require_speculative_arm, page_tokens, self.vram_page_limit);
+        let reusable = !target_changed
+            && !self.force_prune_parked
+            && self.synced_policy == Some(policy)
             && self.synced_overflow_epoch == overflow_settled_epoch
-        {
+            && self.synced_epoch != 0;
+        if reusable && self.synced_epoch == self.cached_epoch {
             return;
         }
-        let target_changed = self.synced_target != Some(target);
         if target_changed {
-            self.synced_ids.clear();
+            self.clear_synced_ids();
             self.synced_target = Some(target);
         }
 
-        let mut next_synced: FastMap<(CachedEntrySig, Option<PeerStateRowSource>), u64> =
+        // Only this refresh may certify an append. An intervening unpublished
+        // refresh, even a same-length rotation, invalidates the old baseline.
+        let tail = self
+            .tail_append
+            .filter(|_| refreshed && reusable && self.synced_epoch == predecessor);
+        let (raw_start, mut idx) = tail.unwrap_or_default();
+        let mut replacement = tail.is_none().then(|| {
+            self.synced_slots.clear();
+            self.synced_links.clear();
             FastMap::with_capacity_and_hasher(
                 self.cached_entries.len(),
                 BuildHasherDefault::default(),
-            );
+            )
+        });
+        let mut record = |ids: &mut FastMap<SyncKey, u64>, key: SyncKey, id: u64| {
+            if ids.insert(key, id).is_none() {
+                let previous = self
+                    .synced_slots
+                    .insert(key.0.slot, self.synced_links.len());
+                self.synced_links.push((key, previous));
+            }
+        };
         let mut newly_registered = 0usize;
-        let mut idx = 0usize;
-        for entry in cached {
+        for entry in cached.range(raw_start..) {
             if !digest_eligible(entry) {
                 continue;
             }
@@ -2132,7 +2174,9 @@ impl DualModeDigestCache {
             }
             let sync_key = (sig, snapshot_source);
             if let Some(&checkpoint_id) = self.synced_ids.get(&sync_key) {
-                next_synced.insert(sync_key, checkpoint_id);
+                if let Some(ids) = replacement.as_mut() {
+                    record(ids, sync_key, checkpoint_id);
+                }
                 continue;
             }
             // Validate page-ID bounds and `vram_page_limit` BEFORE allocating
@@ -2179,7 +2223,7 @@ impl DualModeDigestCache {
                     .map(|i| (entry.page_base + i as i64) as u32)
                     .collect()
             };
-            let checkpoint_id = dm.register_parked_checkpoint_with_source(
+            let (checkpoint_id, replaced) = dm.register_parked_checkpoint_with_source(
                 rank,
                 span,
                 hashes.to_vec(),
@@ -2188,26 +2232,64 @@ impl DualModeDigestCache {
                 snapshot_row,
                 snapshot_source,
             );
-            next_synced.insert(sync_key, checkpoint_id);
+            if let Some(old) = replaced {
+                let mut aliases = self.superseded.remove(&old).unwrap_or_default();
+                aliases.push(old);
+                self.superseded.insert(checkpoint_id, aliases);
+            }
+            record(
+                replacement.as_mut().unwrap_or(&mut self.synced_ids),
+                sync_key,
+                checkpoint_id,
+            );
             newly_registered += 1;
             #[cfg(test)]
             {
                 self.parked_sync_calls = self.parked_sync_calls.saturating_add(1);
             }
         }
-        // Prune previously registered entries on this rank whenever an entry
-        // disappeared/relocated/poisoned or on first sync against a new target,
-        // using compact `u64` checkpoint IDs instead of cloning every entry's
-        // digests and tail tokens. Keep empty-cache synthetic tests intact when
-        // nothing was ever synced and `cached` is empty.
-        let any_removed =
-            self.synced_ids.len().saturating_add(newly_registered) != next_synced.len();
-        if any_removed || self.force_prune_parked || (target_changed && !cached.is_empty()) {
-            let live_ids: HashSet<u64> = next_synced.values().copied().collect();
-            dm.retain_rank_parked_checkpoint_ids(rank, &live_ids);
+        debug_assert_eq!(idx, self.cached_entries.len());
+        if let Some(next_synced) = replacement {
+            // A pure append never removes an ID. Full passes also prune
+            // relocated entries and explicitly invalidated slots.
+            let any_removed =
+                self.synced_ids.len().saturating_add(newly_registered) != next_synced.len();
+            if any_removed || self.force_prune_parked || (target_changed && !cached.is_empty()) {
+                let live_ids: HashSet<u64> = next_synced.values().copied().collect();
+                dm.retain_rank_parked_checkpoint_ids(rank, &live_ids);
+                // If the winner disappeared, its surviving aliases refer to
+                // retired IDs. Recover them in ring order with any arrivals
+                // from this pass, so an older alias cannot displace a newly
+                // published equal-history source after external retirement.
+                let mut stale = HashSet::new();
+                self.superseded.retain(|winner, aliases| {
+                    aliases.retain(|id| live_ids.contains(id));
+                    if !live_ids.contains(winner) {
+                        stale.extend(aliases.iter().copied());
+                        return false;
+                    }
+                    !aliases.is_empty()
+                });
+                if !stale.is_empty() {
+                    self.synced_ids
+                        .retain(|key, id| !stale.contains(id) && next_synced.contains_key(key));
+                    self.force_prune_parked = true;
+                    return self.sync_parked_checkpoints_with_sources_inner(
+                        rank,
+                        cached,
+                        ring_key,
+                        page_tokens,
+                        dm,
+                        require_speculative_arm,
+                        overflow_settled_epoch,
+                        resolve_snapshot_source,
+                    );
+                }
+            }
+            self.force_prune_parked = false;
+            self.synced_ids = next_synced;
         }
-        self.force_prune_parked = false;
-        self.synced_ids = next_synced;
+        self.synced_policy = Some(policy);
         self.synced_epoch = self.cached_epoch;
         self.synced_overflow_epoch = overflow_settled_epoch;
     }
@@ -2543,9 +2625,36 @@ impl DualModeDigestCache {
         !self.lanes.is_empty()
     }
 
+    /// Number of per-lane digest entries currently cached.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     /// Prune retired lanes so per-lane digest state stays bounded by live concurrency.
     pub(crate) fn retain_lanes(&mut self, active_ids: &BTreeSet<u64>) {
         self.lanes.retain(|id, _| active_ids.contains(id));
+    }
+
+    /// Prune retired lanes against a slice of live `lane_id`s without allocating
+    /// a `BTreeSet` for typical rank batches (`<= 64` lanes).
+    pub(crate) fn retain_live_slice(&mut self, active_ids: &[u64]) -> usize {
+        if self.lanes.is_empty() {
+            return 0;
+        }
+        let before = self.lanes.len();
+        if active_ids.is_empty() {
+            self.lanes.clear();
+            return before;
+        }
+        if active_ids.len() <= 64 {
+            self.lanes.retain(|id, _| active_ids.contains(id));
+        } else {
+            let active_set: BTreeSet<u64> = active_ids.iter().copied().collect();
+            self.lanes.retain(|id, _| active_set.contains(id));
+        }
+        before - self.lanes.len()
     }
 
     /// Clear all per-lane digest state when retiring a `DualModeEpochState` so
@@ -2614,7 +2723,7 @@ mod tests {
 
     fn make_identity(tokens: Vec<u32>) -> PackageIdentity {
         PackageIdentity::new(PrefixIdentity {
-            tokens,
+            tokens: tokens.into(),
             render: RenderIdentity {
                 style: 0,
                 thinking: false,
@@ -3042,7 +3151,7 @@ mod tests {
 
         // 3. In-place extension of an interior entry (non-tail edit).
         let mid_idx = 2usize;
-        let mut ext_toks = cached[mid_idx].key.prefix.tokens.clone();
+        let mut ext_toks = cached[mid_idx].key.prefix.tokens.to_vec();
         ext_toks.extend(77_000..77_032u32);
         cached[mid_idx].key = make_identity(ext_toks);
         cached[mid_idx].pages.extend([9_001, 9_002]);
@@ -3561,7 +3670,7 @@ mod tests {
                     // In-place extension or page mutation.
                     if !cached.is_empty() {
                         let idx = (next_u64() as usize) % cached.len();
-                        let mut toks = cached[idx].key.prefix.tokens.clone();
+                        let mut toks = cached[idx].key.prefix.tokens.to_vec();
                         let salt = (next_u64() % 200) as u32;
                         toks.extend((0..16u32).map(|k| 80_000 + salt * 32 + k));
                         cached[idx].key = make_identity(toks);
@@ -3708,7 +3817,7 @@ mod tests {
         // Batch tail append of 4 linked children (K = 4 > 1 exercises LazyParentSlotLookup
         // in Fast Path 1, including a grandchild chained off a newly appended sibling).
         let mut prev_slot = 64i64;
-        let mut prev_toks = cached.back().unwrap().key.prefix.tokens.clone();
+        let mut prev_toks = cached.back().unwrap().key.prefix.tokens.to_vec();
         for step in 0..4i64 {
             let mut child_toks = prev_toks.clone();
             for k in 0..(2 * page_tokens) as u32 {

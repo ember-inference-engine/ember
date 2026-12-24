@@ -468,9 +468,9 @@ impl Serving {
         //    `primary_boundary` entry instead of dropping `secondary_slot` or
         //    publishing `primary_slot` under `secondary_boundary`.
         if lane.resume.prefix_len == 0 && spec.primary_boundary >= page_tokens {
-            let Some(key) = store_key_with_salt(
+            let Some(key) = store_key_with_salt_shared(
                 boot,
-                &lane.ids[..spec.primary_boundary],
+                &lane.ids,
                 lane.reasoning_expected,
                 &self.render,
                 spec.primary_boundary,
@@ -573,7 +573,7 @@ impl Serving {
             .then(std::time::Instant::now);
 
         let primary_ok = if lane.resume.prefix_len == 0 {
-            let stored = self.prefix_store_with_dense_and_salt(
+            let stored = self.prefix_store_with_dense_and_salt_shared(
                 &lane.ids,
                 spec.primary_boundary,
                 spec.primary_boundary,
@@ -594,7 +594,7 @@ impl Serving {
             }
             stored
         } else {
-            self.prefix_finish_hit_session_with_dense_and_salt(
+            self.prefix_finish_hit_session_with_dense_and_salt_shared(
                 lane.prefix_ticket.take(),
                 lane.resume.prefix_len,
                 lane.resume.prefix_slot,
@@ -629,7 +629,7 @@ impl Serving {
                 self.reserved_snapshots.remove(&spec.primary_slot);
                 self.strict_release_alias(spec.primary_slot);
                 self.cache_events.last_store_suppressed = None;
-                let secondary_only_ok = self.prefix_store_with_dense_and_salt(
+                let secondary_only_ok = self.prefix_store_with_dense_and_salt_shared(
                     &lane.ids,
                     spec.secondary_boundary,
                     spec.secondary_boundary,
@@ -656,6 +656,11 @@ impl Serving {
                 );
                 if secondary_only_ok {
                     lane.cache_boundary = spec.secondary_boundary;
+                    self.note_session_slot(
+                        lane.session.as_deref(),
+                        lane.cache_salt,
+                        spec.secondary_slot,
+                    );
                     self.stamp_snapshot_writer(
                         spec.secondary_slot,
                         lane.slot,
@@ -787,6 +792,7 @@ impl Serving {
             );
         }
 
+        self.note_session_slot(lane.session.as_deref(), lane.cache_salt, spec.primary_slot);
         self.stamp_snapshot_writer(spec.primary_slot, lane.slot, lane.resume.generation);
         // Pin `primary_slot` while extending it into `secondary_slot`;
         // `prefix_finish_hit_session_with_dense_and_salt` releases that pin
@@ -796,7 +802,7 @@ impl Serving {
             &mut self.resident_chain_index,
             CachedPrefix::claim_reader,
         );
-        let secondary_ok = self.prefix_finish_hit_session_with_dense_and_salt(
+        let secondary_ok = self.prefix_finish_hit_session_with_dense_and_salt_shared(
             None,
             spec.primary_boundary,
             spec.primary_slot,
@@ -814,6 +820,11 @@ impl Serving {
         );
         if secondary_ok {
             lane.cache_boundary = spec.secondary_boundary;
+            self.note_session_slot(
+                lane.session.as_deref(),
+                lane.cache_salt,
+                spec.secondary_slot,
+            );
             self.stamp_snapshot_writer(spec.secondary_slot, lane.slot, lane.resume.generation);
             self.note_trailing_anchor_committed(
                 spec.secondary_slot,

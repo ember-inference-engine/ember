@@ -226,13 +226,17 @@ impl EpStripPolicy {
         }
     }
 
-    /// Graph-aware strip count: wide `coexec_prefill{T}` graphs (`recipes#196`)
-    /// always execute 1 EP strip (`FullMainOnly`, base wire codecs) even on
-    /// `--dp-ep-prefill-tbo` packages where `ep_max_local_tokens < T`, provided
+    /// Graph-aware strip count: signed co-execution prefill families
+    /// (`coexec_prefill*`, `coexec_terminal_prefill*`, and
+    /// `coexec_packed_terminal_prefill-*`) always execute 1 EP strip
+    /// (`FullMainOnly`, base wire codecs) even on `--dp-ep-prefill-tbo`
+    /// packages where `ep_max_local_tokens < T`, provided
     /// `0 < T <= ep_coexec_prefill_max_tokens`.
     #[inline]
     pub(super) fn prefill_strips_for_graph(self, graph: &str, capacity: usize) -> Option<u8> {
-        if crate::prefill_policy::is_coexec_prefill(graph) {
+        if crate::prefill_policy::is_coexec_prefill(graph)
+            || crate::prefill_policy::is_coexec_packed_terminal_prefill(graph)
+        {
             return (self.ep_coexec_prefill_max_tokens > 0
                 && capacity > 0
                 && capacity <= self.ep_coexec_prefill_max_tokens)
@@ -252,7 +256,10 @@ impl EpStripPolicy {
         complete: bool,
     ) -> Option<PrefillStripSig> {
         let encoder = self.prefill_strips_for_graph(graph, capacity)?;
-        if !complete || crate::prefill_policy::is_coexec_prefill(graph) {
+        if !complete
+            || crate::prefill_policy::is_coexec_prefill(graph)
+            || crate::prefill_policy::is_coexec_packed_terminal_prefill(graph)
+        {
             return Some(PrefillStripSig {
                 encoder,
                 suffix: if complete { 1 } else { 0 },
@@ -1151,7 +1158,6 @@ const COEXEC_ITL_HEADROOM_DEN: u64 = 4;
 const COEXEC_ITL_JITTER_MARGIN_US: u64 = 15_000;
 const COEXEC_ITL_FLOOR_US: u64 = 30_000;
 const COEXEC_FIXED_OVERHEAD_US: u64 = 12_000;
-pub(super) const COEXEC_CANONICAL_CAPS: [usize; 4] = [512, 1_024, 2_048, 4_096];
 
 /// Number of KV-context length buckets tracked per `coexec_prefill{T}` graph:
 /// - `0`: `< 16k` tokens (short turns / subagent starts; attention cheap)
@@ -1177,16 +1183,29 @@ pub(super) const fn coexec_ctx_bucket(kv_context_tokens: usize) -> usize {
     }
 }
 
-/// Resolve a `coexec_prefill{T}[-no-mtp]` graph name to `(no_mtp_idx, cap_slot, capacity)`.
+/// Distinct timing series for chunks vs sampling terminals, each with and
+/// without MTP. Never interpolate from a different graph family.
 #[inline]
-fn coexec_graph_slot(graph: &str) -> Option<(usize, usize, usize)> {
-    let cap = crate::prefill_policy::coexec_prefill_capacity(graph)?;
-    let cap_idx = COEXEC_CANONICAL_CAPS.iter().position(|&c| c == cap)?;
-    Some((usize::from(graph.ends_with("-no-mtp")), cap_idx, cap))
+fn coexec_series(graph: &str) -> usize {
+    2 * usize::from(crate::prefill_policy::is_coexec_terminal_prefill(graph))
+        + usize::from(graph.ends_with("-no-mtp"))
 }
 
-/// Inline, zero-allocation KV-context-bucketed EMA table for wide
-/// `coexec_prefill{512,1024,2048,4096}[-no-mtp]` durations (`Refs #2516`).
+#[inline]
+fn coexec_graph_slot(graph: &str) -> Option<(usize, usize, usize)> {
+    let series = coexec_series(graph);
+    let (slot, &(cap, _, _)) = COEXEC_LADDERS[series]
+        .iter()
+        .enumerate()
+        .find(|(_, (_, name, _))| *name == graph)?;
+    Some((series, slot, cap))
+}
+
+pub(super) type CoexecContextTable<T> =
+    [[[Option<T>; COEXEC_CTX_BUCKETS]; 4]; COEXEC_LADDERS.len()];
+
+/// Inline, zero-allocation KV-context-bucketed EMA table for both signed
+/// co-execution prefill families.
 ///
 /// Unlike `DpEpGraphDurationTracker::hetero_min_us` (a permanent all-time
 /// minimum that latches to the first fast short-context or partial-fill step
@@ -1197,7 +1216,7 @@ fn coexec_graph_slot(graph: &str) -> Option<(usize, usize, usize)> {
 /// pollution.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CoexecContextEmaTable {
-    ema_us: [[[Option<f64>; COEXEC_CTX_BUCKETS]; 4]; 2],
+    ema_us: CoexecContextTable<f64>,
 }
 
 impl CoexecContextEmaTable {
@@ -1276,8 +1295,8 @@ impl CoexecContextEmaTable {
     }
 
     /// Stack-copied rounded snapshot of all context-bucketed EMA entries.
-    pub(super) fn snapshot(&self) -> [[[Option<u64>; COEXEC_CTX_BUCKETS]; 4]; 2] {
-        let mut out = [[[None; COEXEC_CTX_BUCKETS]; 4]; 2];
+    pub(super) fn snapshot(&self) -> CoexecContextTable<u64> {
+        let mut out = CoexecContextTable::default();
         for (src_nm, dst_nm) in self.ema_us.iter().zip(out.iter_mut()) {
             for (src_cap, dst_cap) in src_nm.iter().zip(dst_nm.iter_mut()) {
                 for (src_b, dst_b) in src_cap.iter().zip(dst_cap.iter_mut()) {
@@ -1294,35 +1313,68 @@ impl CoexecContextEmaTable {
     }
 }
 
-/// Static `(coexec_graph, terminal_graph)` lookup names for `[no_mtp = false, true]`
-/// x `[512, 1024, 2048, 4096]`, avoiding per-wave heap `String` formatting.
-const COEXEC_CANONICAL_NAMES: [[(&str, &str); 4]; 2] = [
-    [
-        ("coexec_prefill512", "terminal_prefill512"),
-        ("coexec_prefill1024", "terminal_prefill1024"),
-        ("coexec_prefill2048", "terminal_prefill2048"),
-        ("coexec_prefill4096", "terminal_prefill4096"),
+/// `(capacity, signed graph, cold-start native fallback)` in ascending order.
+const COEXEC_LADDERS: [&[(usize, &str, &str)]; 4] = [
+    &[
+        (512, "coexec_prefill512", "terminal_prefill512"),
+        (1024, "coexec_prefill1024", "terminal_prefill1024"),
+        (2048, "coexec_prefill2048", "terminal_prefill2048"),
+        (4096, "coexec_prefill4096", "terminal_prefill4096"),
     ],
-    [
-        ("coexec_prefill512-no-mtp", "terminal_prefill512-no-mtp"),
-        ("coexec_prefill1024-no-mtp", "terminal_prefill1024-no-mtp"),
-        ("coexec_prefill2048-no-mtp", "terminal_prefill2048-no-mtp"),
-        ("coexec_prefill4096-no-mtp", "terminal_prefill4096-no-mtp"),
+    &[
+        (
+            512,
+            "coexec_prefill512-no-mtp",
+            "terminal_prefill512-no-mtp",
+        ),
+        (
+            1024,
+            "coexec_prefill1024-no-mtp",
+            "terminal_prefill1024-no-mtp",
+        ),
+        (
+            2048,
+            "coexec_prefill2048-no-mtp",
+            "terminal_prefill2048-no-mtp",
+        ),
+        (
+            4096,
+            "coexec_prefill4096-no-mtp",
+            "terminal_prefill4096-no-mtp",
+        ),
+    ],
+    &[
+        (256, "coexec_terminal_prefill256", "terminal_prefill256"),
+        (512, "coexec_terminal_prefill512", "terminal_prefill512"),
+        (1024, "coexec_terminal_prefill1024", "terminal_prefill1024"),
+    ],
+    &[
+        (
+            256,
+            "coexec_terminal_prefill256-no-mtp",
+            "terminal_prefill256-no-mtp",
+        ),
+        (
+            512,
+            "coexec_terminal_prefill512-no-mtp",
+            "terminal_prefill512-no-mtp",
+        ),
+        (
+            1024,
+            "coexec_terminal_prefill1024-no-mtp",
+            "terminal_prefill1024-no-mtp",
+        ),
     ],
 ];
 
 #[derive(Clone, Copy, Debug, Default)]
 struct CoexecItlPacer {
     itl_ceiling_us: Option<u64>,
-    /// Context-bucketed live EMA durations for `[no_mtp = false, true]` ×
-    /// `[512, 1024, 2048, 4096]` × `[<16k, 16k..48k, 48k..96k, >=96k]`.
-    ctx_us: [[[Option<u64>; COEXEC_CTX_BUCKETS]; 4]; 2],
-    /// Legacy/disk-seeded `coexec_prefill{T}` (or same-cap `terminal_prefill{T}`)
-    /// durations for `[no_mtp = false, true]` × `[512, 1024, 2048, 4096]`.
-    direct_us: [[Option<u64>; 4]; 2],
-    /// Fallback `(anchor_cap, anchor_us)` per `no_mtp` flavor for affine
-    /// cold-start scaling when a smaller/larger bucket has not run yet.
-    anchor: [Option<(usize, u64)>; 2],
+    ctx_us: CoexecContextTable<u64>,
+    /// Legacy/disk-seeded observations per series and rung.
+    direct_us: [[Option<u64>; 4]; COEXEC_LADDERS.len()],
+    /// Widest measured rung per series for affine cold-start scaling.
+    anchor: [Option<(usize, u64)>; COEXEC_LADDERS.len()],
 }
 
 impl CoexecItlPacer {
@@ -1396,16 +1448,16 @@ impl CoexecItlPacer {
             .max(COEXEC_ITL_FLOOR_US);
 
         let ctx_us = guard.coexec_ctx_snapshot();
-        let mut direct_us = [[None; 4]; 2];
-        let mut anchor = [None; 2];
-        for (nm_idx, names) in COEXEC_CANONICAL_NAMES.iter().enumerate() {
-            for (i, &(c_name, t_name)) in names.iter().enumerate() {
+        let mut direct_us = [[None; 4]; COEXEC_LADDERS.len()];
+        let mut anchor = [None; COEXEC_LADDERS.len()];
+        for (series, names) in COEXEC_LADDERS.iter().enumerate() {
+            for (i, &(cap, c_name, t_name)) in names.iter().enumerate() {
                 let measured = guard
                     .duration_us(c_name)
                     .or_else(|| guard.duration_us(t_name));
-                direct_us[nm_idx][i] = measured;
+                direct_us[series][i] = measured;
                 if let Some(us) = measured {
-                    anchor[nm_idx] = Some((COEXEC_CANONICAL_CAPS[i], us));
+                    anchor[series] = Some((cap, us));
                 }
             }
         }
@@ -1435,13 +1487,13 @@ impl CoexecItlPacer {
         Some(fixed.saturating_add(u64::try_from(scaled_var).unwrap_or(u64::MAX)))
     }
 
-    /// Nearest measured capacity anchor in one `(nm_idx, bucket)` slice (breaking
+    /// Nearest measured capacity anchor in one `(series, bucket)` slice (breaking
     /// ties toward the wider capacity for stability).
     #[inline]
-    fn bucket_anchor(&self, nm_idx: usize, bucket: usize, capacity: usize) -> Option<(usize, u64)> {
+    fn bucket_anchor(&self, series: usize, bucket: usize, capacity: usize) -> Option<(usize, u64)> {
         let mut best: Option<(usize, usize, u64)> = None;
-        for (i, &cap) in COEXEC_CANONICAL_CAPS.iter().enumerate() {
-            if let Some(us) = self.ctx_us[nm_idx][i][bucket] {
+        for (i, &(cap, _, _)) in COEXEC_LADDERS[series].iter().enumerate() {
+            if let Some(us) = self.ctx_us[series][i][bucket] {
                 let dist = cap.abs_diff(capacity);
                 let better = match best {
                     None => true,
@@ -1464,8 +1516,7 @@ impl CoexecItlPacer {
         tokens: usize,
         kv_context_tokens: usize,
     ) -> Option<u64> {
-        let nm_idx = usize::from(graph.ends_with("-no-mtp"));
-        let cap_slot = COEXEC_CANONICAL_CAPS.iter().position(|&c| c == capacity);
+        let (series, slot, _) = coexec_graph_slot(graph)?;
         let bucket = coexec_ctx_bucket(kv_context_tokens);
 
         // 1. Exact KV-context bucket EMA, then affine anchor within the same
@@ -1473,30 +1524,26 @@ impl CoexecItlPacer {
         //    slow deep-context bucket never falsely throttles a short prompt
         //    while an unmeasured deep bucket probes once and calibrates fast.
         for b in (0..=bucket).rev() {
-            if let Some(slot) = cap_slot {
-                if let Some(us) = self.ctx_us[nm_idx][slot][b] {
-                    return Some(us);
-                }
+            if let Some(us) = self.ctx_us[series][slot][b] {
+                return Some(us);
             }
-            if let Some((anchor_cap, anchor_us)) = self.bucket_anchor(nm_idx, b, capacity) {
+            if let Some((anchor_cap, anchor_us)) = self.bucket_anchor(series, b, capacity) {
                 return Self::scale_from_anchor(anchor_cap, anchor_us, capacity, tokens);
             }
         }
 
         // 2. Legacy / disk-seeded fallback (`homog_ema_us` / `hetero_min_us` /
         //    `terminal_prefill{T}`) before any context-bucketed sample lands.
-        if let Some(slot) = cap_slot {
-            if let Some(us) = self.direct_us[nm_idx][slot] {
-                return Some(us);
-            }
+        if let Some(us) = self.direct_us[series][slot] {
+            return Some(us);
         }
-        let (anchor_cap, anchor_us) = self.anchor[nm_idx]?;
+        let (anchor_cap, anchor_us) = self.anchor[series]?;
         Self::scale_from_anchor(anchor_cap, anchor_us, capacity, tokens)
     }
 
     /// Isochronous pacing sort key (higher is better):
-    /// - Starved candidates or uncalibrated boots return a neutral key so
-    ///   existing `hetero_capacity_order` decides untouched.
+    /// - With no pacing signal, prefer finishing a signed terminal tail to
+    ///   splitting off a prefix. Keep the existing chunk order otherwise.
     /// - Isochronous fits (`est_us <= itl_ceiling_us`) strictly outrank
     ///   overflowing buckets, preferring the widest fitting chunk (`tokens`).
     /// - When every bucket exceeds `itl_ceiling_us`, prefers the fastest /
@@ -1510,14 +1557,21 @@ impl CoexecItlPacer {
         kv_context_tokens: usize,
         starved: bool,
     ) -> (bool, usize, u64, usize) {
+        let unpaced = || {
+            if crate::prefill_policy::is_coexec_terminal_prefill(graph) {
+                (true, tokens, 0, 0)
+            } else {
+                (false, 0, 0, 0)
+            }
+        };
         if starved {
-            return (false, 0, 0, 0);
+            return unpaced();
         }
         let Some(ceiling) = self.itl_ceiling_us else {
-            return (false, 0, 0, 0);
+            return unpaced();
         };
         let Some(est_us) = self.estimate_us(graph, capacity, tokens, kv_context_tokens) else {
-            return (false, 0, 0, 0);
+            return unpaced();
         };
         if est_us <= ceiling {
             (true, tokens.max(1), 0, capacity)
@@ -1547,7 +1601,8 @@ fn best_coexec_offer(
         .iter()
         .enumerate()
         .filter(|(_, c)| {
-            crate::prefill_policy::is_coexec_prefill(&c.graph)
+            c.complete
+                && crate::prefill_policy::is_coexec_prefill(&c.graph)
                 && strip_policy.prefill_strips_for_graph(&c.graph, c.capacity) == Some(1)
                 && c.tokens.max(1) <= max_tokens
         })
@@ -1649,7 +1704,8 @@ pub(super) fn try_decide_coexec_prefill(
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    crate::prefill_policy::is_coexec_prefill(&c.graph)
+                    c.complete
+                        && crate::prefill_policy::is_coexec_prefill(&c.graph)
                         && strip_policy.prefill_strips_for_graph(&c.graph, c.capacity) == Some(1)
                         && c.tokens.max(1) <= max_trigger_toks
                 })
@@ -1896,6 +1952,107 @@ pub(super) fn try_decide_coexec_prefill(
     Some((coexec_elected, Some(decision)))
 }
 
+/// Replace a non-single-strip packed prefill wave (e.g. 2-strip TBO
+/// `packed-terminal-prefill-b2-w2048-p4096`) with a signed single-strip
+/// `coexec_packed_terminal_prefill-*` (`recipes#92`) when at least one
+/// `ZeroLive` sibling rank can overlap single-strip decode / split-verify
+/// within `hetero_cap` and `ep_coexec_prefill_max_tokens`.
+pub(super) fn try_decide_coexec_packed_prefill(
+    reports: &[DpEpRankStepReport],
+    enc_live: &[usize],
+    generation: u64,
+    world_step: u64,
+    hetero_cap: usize,
+    strip_policy: EpStripPolicy,
+) -> Option<(
+    crate::dp_ep_schedule::ElectedDpEpPrefill,
+    Option<DpEpStepDecision>,
+)> {
+    if hetero_cap == 0 || strip_policy.ep_coexec_prefill_max_tokens == 0 {
+        return None;
+    }
+    let world = reports.len();
+    let (trigger_rank, winner_graph, _win_cap, trigger_toks, min_sibling_decode) = reports
+        .iter()
+        .enumerate()
+        .filter_map(|(rank, r)| {
+            let min_sib = reports
+                .iter()
+                .enumerate()
+                .filter(|&(other, _)| {
+                    other != rank && enc_live.get(other).copied().unwrap_or(0) == 0
+                })
+                .map(|(_, o)| rank_single_strip_decode_demand(o, strip_policy))
+                .filter(|&d| d > 0)
+                .min()?;
+            let max_trigger_toks = hetero_cap.checked_sub(min_sib)?;
+            if max_trigger_toks == 0 {
+                return None;
+            }
+            let was_enc_owner = enc_live.get(rank).copied().unwrap_or(0) > 0;
+            r.packed_prefill_candidates
+                .iter()
+                .filter(|c| {
+                    crate::prefill_policy::is_coexec_packed_terminal_prefill(&c.graph)
+                        && strip_policy.prefill_strips_for_graph(&c.graph, c.capacity) == Some(1)
+                        && c.tokens > 0
+                        && c.tokens <= max_trigger_toks
+                })
+                .map(|c| {
+                    (
+                        (
+                            was_enc_owner,
+                            c.tokens,
+                            c.capacity,
+                            std::cmp::Reverse(rank),
+                            c.graph.as_str(),
+                        ),
+                        (rank, c.graph.clone(), c.capacity, c.tokens, min_sib),
+                    )
+                })
+                .max_by(|a, b| a.0.cmp(&b.0))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, chosen)| chosen)?;
+
+    let mut packed_live_tokens = vec![0usize; world];
+    packed_live_tokens[trigger_rank] = trigger_toks;
+    let mut used = trigger_toks;
+    // Keep other original prefill owners offering the same co-exec packed graph
+    // whenever leaving room for at least one sibling decoder.
+    let budget_for_owners = hetero_cap.saturating_sub(min_sibling_decode);
+    for (rank, r) in reports.iter().enumerate() {
+        if rank == trigger_rank || enc_live.get(rank).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        if let Some(c) = r
+            .packed_prefill_candidates
+            .iter()
+            .find(|c| c.graph == winner_graph && c.tokens > 0)
+        {
+            if used.saturating_add(c.tokens) <= budget_for_owners {
+                packed_live_tokens[rank] = c.tokens;
+                used = used.saturating_add(c.tokens);
+            }
+        }
+    }
+
+    let decision = try_decide_hetero_packed_prefill(
+        reports,
+        generation,
+        world_step,
+        &winner_graph,
+        &packed_live_tokens,
+        hetero_cap,
+        strip_policy,
+    )?;
+    let elected = crate::dp_ep_schedule::ElectedDpEpPrefill::Packed {
+        graph: winner_graph,
+        local_live_tokens: packed_live_tokens,
+    };
+    Some((elected, Some(decision)))
+}
+
 /// Minimum fleet decode-ready lanes (`spec_lanes + decode_lanes`) at which a
 /// severe (`>= 4x`) `coexec_prefill` token collapse on a mixed two-strip TBO
 /// rank (`4096 -> 512/1024`) yields to native W4A4-MX TBO prefill + low-occupancy
@@ -1984,9 +2141,12 @@ pub(super) fn should_accept_coexec_prefill(
                     enc_owner_coexec_tokens = enc_owner_coexec_tokens.saturating_add(rank_live);
                 }
                 if crate::prefill_policy::is_coexec_prefill(g) {
-                    if reports
-                        .get(rank)
-                        .is_some_and(|r| r.decode_lanes > 0 || r.spec_lanes > 0)
+                    // Sampling terminals finish the turn without introducing
+                    // the mandatory mixed-rank yield of a prefix chunk.
+                    if !crate::prefill_policy::is_coexec_terminal_prefill(g)
+                        && reports
+                            .get(rank)
+                            .is_some_and(|r| r.decode_lanes > 0 || r.spec_lanes > 0)
                     {
                         any_coexec_rank_has_local_decode = true;
                     }
@@ -2093,6 +2253,179 @@ mod wide_prefill_work_efficiency_tests {
                 r.coexec_prefill_candidate_waits.push(0);
             }
         }
+    }
+
+    fn terminal_rank(capacity: usize, tokens: usize, suffix: &str) -> DpEpRankStepReport {
+        let mut r = mk_export1_tbo_rank(None, 0);
+        r.prefill_candidates.push(DpEpPrefillCandidate {
+            graph: format!("terminal_prefill1024{suffix}"),
+            capacity: 1024,
+            tokens,
+            complete: true,
+            native: true,
+        });
+        r.coexec_prefill_candidates.push(DpEpPrefillCandidate {
+            graph: format!("coexec_terminal_prefill{capacity}{suffix}"),
+            capacity,
+            tokens,
+            complete: true,
+            native: true,
+        });
+        r
+    }
+
+    #[test]
+    fn sim4_coexec_terminal_prefill_finishes_one_to_three_owners_beside_decode() {
+        for (cap, tokens) in [(256, 129), (512, 391), (1024, 961)] {
+            for suffix in ["", "-no-mtp"] {
+                for owners in 1..=3 {
+                    let reports = std::array::from_fn::<_, 4, _>(|rank| {
+                        let mut r = if rank < owners {
+                            let mut r = terminal_rank(cap, tokens, suffix);
+                            if cap == 1024 {
+                                // A cheaper prefix is available but leaves another turn.
+                                r.coexec_prefill_candidates.push(DpEpPrefillCandidate {
+                                    graph: format!("coexec_prefill512{suffix}"),
+                                    capacity: 512,
+                                    tokens: 512,
+                                    complete: true,
+                                    native: true,
+                                });
+                            }
+                            r
+                        } else {
+                            mk_export1_tbo_rank(None, 4)
+                        };
+                        r.ep_hetero_recv_tokens = owners * tokens + (4 - owners) * 4;
+                        r
+                    });
+                    let d = decide_dp_ep_step(&reports);
+                    assert_eq!(d.kind, DpEpStepKind::HeteroMain);
+                    for rank in 0..owners {
+                        assert_eq!(
+                            d.per_rank_actions[rank],
+                            DpEpRankAction::Prefill(format!(
+                                "coexec_terminal_prefill{cap}{suffix}"
+                            ))
+                        );
+                        assert_eq!(d.local_live_tokens[rank], tokens);
+                        assert_eq!(d.next_coexec_prefill_streak(rank, 1, true), 0);
+                        assert_eq!(d.next_local_prefill_streak(rank, 1, true), 2);
+                    }
+                    for rank in owners..4 {
+                        assert_eq!(
+                            d.per_rank_actions[rank],
+                            DpEpRankAction::Decode("decode4".into())
+                        );
+                        assert_eq!(d.local_live_tokens[rank], 4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sim4_coexec_terminal_prefill_respects_budget_and_legacy_fallback() {
+        let mut reports = [
+            terminal_rank(1024, 900, ""),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+        ];
+        for r in &mut reports {
+            r.ep_hetero_recv_tokens = 900;
+        }
+        let native = decide_dp_ep_step(&reports);
+        assert_eq!(native.kind, DpEpStepKind::Prefill);
+        assert_eq!(native.graph, "terminal_prefill1024");
+        assert_eq!(native.local_live_tokens, [900, 0, 0, 0]);
+
+        // A separately offered prefix can fit. Never truncate the signed tail.
+        reports[0]
+            .coexec_prefill_candidates
+            .push(DpEpPrefillCandidate {
+                graph: "coexec_prefill512".into(),
+                capacity: 512,
+                tokens: 512,
+                complete: true,
+                native: true,
+            });
+        let prefix = decide_dp_ep_step(&reports);
+        assert_eq!(prefix.local_live_tokens, [512, 1, 1, 1]);
+        assert_eq!(
+            prefix.per_rank_actions[0],
+            DpEpRankAction::Prefill("coexec_prefill512".into())
+        );
+
+        reports[0].coexec_prefill_candidates.remove(0);
+        for r in &mut reports {
+            r.ep_hetero_recv_tokens = 8192;
+        }
+        assert_eq!(
+            decide_dp_ep_step(&reports).per_rank_actions,
+            prefix.per_rank_actions
+        );
+    }
+
+    #[test]
+    fn sim4_coexec_terminal_prefill_preserves_native_overlap_and_mixed_rank_fairness() {
+        let mut reports = [
+            terminal_rank(512, 391, ""),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+        ];
+        let c = &mut reports[0].prefill_candidates[0];
+        c.graph = "terminal_prefill512".into();
+        c.capacity = 512;
+        let native = decide_dp_ep_step(&reports);
+        assert_eq!(
+            native.per_rank_actions[0],
+            DpEpRankAction::Prefill("terminal_prefill512".into())
+        );
+
+        reports[0] = terminal_rank(1024, 800, "");
+        reports[1] = terminal_rank(1024, 900, "");
+        reports[0].decode_lanes = 1;
+        reports[0].decode_graph = Some("decode1".into());
+        reports[0].coexec_prefill_streak = 1;
+        reports[0].local_prefill_streak = 1;
+        let mixed = decide_dp_ep_step(&reports);
+        assert_eq!(mixed.local_live_tokens, [800, 900, 1, 1]);
+        assert_eq!(mixed.next_coexec_prefill_streak(0, 1, true), 0);
+        reports[0].local_prefill_streak = crate::dp_ep_schedule::DP_EP_MAX_PREFILL_STREAK;
+        let due = decide_dp_ep_step(&reports);
+        assert_eq!(due.local_live_tokens, [1, 0, 1, 1]);
+        assert_eq!(
+            due.per_rank_actions[0],
+            DpEpRankAction::Decode("decode1".into())
+        );
+    }
+
+    #[test]
+    fn sim4_coexec_terminal_prefill_needs_a_signed_slab_when_native_is_clamped() {
+        let mut reports = [
+            terminal_rank(1024, 853, ""),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+            mk_export1_tbo_rank(None, 1),
+        ];
+        for r in &mut reports {
+            r.ep_prefill_tbo_min_tokens = 0;
+            r.ep_tbo_hetero_recv_tokens = 0;
+            r.ep_max_local_tokens = 626;
+        }
+        let mixed = decide_dp_ep_step(&reports);
+        assert_eq!(mixed.local_live_tokens, [853, 1, 1, 1]);
+        assert_eq!(
+            mixed.per_rank_actions[0],
+            DpEpRankAction::Prefill("coexec_terminal_prefill1024".into())
+        );
+        // The world is limited by its smallest signed slab.
+        reports[3].ep_coexec_prefill_max_tokens = 512;
+        let native = decide_dp_ep_step(&reports);
+        assert_eq!(native.graph, "terminal_prefill1024");
+        assert_eq!(native.local_live_tokens, [853, 0, 0, 0]);
     }
 
     fn mk_long_ctx_swarm_tracker() -> Arc<Mutex<DpEpGraphDurationTracker>> {
@@ -2941,6 +3274,37 @@ mod coexec_pacing_tests {
     }
 
     #[test]
+    fn coexec_terminal_prefill_costs_do_not_alias_non_sampling_chunks() {
+        let tracker = Arc::new(Mutex::new(DpEpGraphDurationTracker::default()));
+        {
+            let mut g = tracker.lock().unwrap();
+            g.record("decode16", 20_000, true);
+            g.record_coexec_context("coexec_prefill512", 4000, 512, 20_000, None);
+            g.record_coexec_context("coexec_terminal_prefill512", 4000, 400, 41_000, None);
+            g.record_coexec_context("coexec_terminal_prefill256-no-mtp", 4000, 129, 16_000, None);
+            assert_eq!(
+                g.coexec_duration_us("coexec_prefill512", 4000),
+                Some(20_000)
+            );
+            assert_eq!(
+                g.coexec_duration_us("coexec_terminal_prefill512", 4000),
+                Some(41_000)
+            );
+        }
+        let reports = mk_paced_reports(Some(tracker), "decode16", 0);
+        let strip = EpStripPolicy::from_reports(&reports);
+        let pacer = CoexecItlPacer::from_reports(&reports, &[900, 0, 0, 0], strip);
+        assert_eq!(
+            pacer.estimate_us("coexec_terminal_prefill256-no-mtp", 256, 129, 4000),
+            Some(16_000)
+        );
+        assert_eq!(
+            pacer.estimate_us("coexec_terminal_prefill1024", 1024, 1024, 4000),
+            Some(70_000)
+        );
+    }
+
+    #[test]
     fn coexec_context_ema_separates_short_and_long_kv_buckets_and_resists_sibling_pollution() {
         let mut tracker = crate::rank_group::DpEpGraphDurationTracker::default();
 
@@ -3366,5 +3730,147 @@ mod coexec_pacing_tests {
             "single-strip wave must leave spec_lanes>0 rank for SplitVerify while rescuing idle prefill-only rank"
         );
         assert_eq!(dec_single.local_live_tokens, vec![420, 0, 100, 0]);
+    }
+
+    #[test]
+    fn coexec_packed_terminal_prefill_overlaps_decode_and_preserves_homogeneous_tbo() {
+        let coexec_graph = "coexec_packed_terminal_prefill-b2-w2048-p4096";
+        let native_graph = "packed-terminal-prefill-b2-w2048-p4096";
+        let policy = EpStripPolicy {
+            ep_ping_pong: false,
+            ep_max_local_tokens: 1_023,
+            ep_tbo_hetero_recv_tokens: 4_096,
+            ep_prefill_tbo_min_tokens: 1_024,
+            ep_coexec_prefill_max_tokens: 4_096,
+        };
+        assert_eq!(
+            policy.prefill_strips_for_graph(coexec_graph, 4_096),
+            Some(1)
+        );
+        assert_eq!(
+            policy.prefill_strip_sig(coexec_graph, 4_096, true),
+            Some(PrefillStripSig {
+                encoder: 1,
+                suffix: 1,
+            })
+        );
+        let tight_policy = EpStripPolicy {
+            ep_coexec_prefill_max_tokens: 2_048,
+            ..policy
+        };
+        assert_eq!(
+            tight_policy.prefill_strips_for_graph(coexec_graph, 4_096),
+            None,
+            "coexec_packed_terminal_prefill must fail closed above ep_coexec_prefill_max_tokens"
+        );
+
+        let mk_rank = |coexec_max: usize| DpEpRankStepReport {
+            continuous: true,
+            ep_hetero_recv_tokens: 4_096,
+            ep_max_local_tokens: 1_023,
+            ep_prefill_tbo_min_tokens: 1_024,
+            ep_tbo_hetero_recv_tokens: 4_096,
+            ep_coexec_prefill_max_tokens: coexec_max,
+            zero_live_full_main_graph: Some("terminal_prefill256".into()),
+            zero_live_full_main_two_strip_graph: Some("terminal_prefill1024".into()),
+            ..Default::default()
+        };
+
+        // 1. With active sibling decode and signed `coexec_packed_terminal_prefill-*`,
+        //    downgrade 2-strip TBO packed terminal onto 1-strip coexec packed so
+        //    siblings run Decode concurrently.
+        let mut r0 = mk_rank(4_096);
+        r0.packed_prefill = Some(DpEpPackedPrefill {
+            graph: native_graph.into(),
+            batch: 2,
+            capacity: 4_096,
+            tokens: 3_600,
+        });
+        r0.packed_prefill_candidates.push(DpEpPrefillCandidate {
+            graph: coexec_graph.into(),
+            capacity: 4_096,
+            tokens: 3_600,
+            complete: true,
+            native: true,
+        });
+        let mut r1 = mk_rank(4_096);
+        r1.decode_lanes = 16;
+        r1.decode_tokens = 16;
+        r1.decode_graph = Some("decode16".into());
+        let dec = crate::rank_group::decide_dp_ep_prefill_step(
+            &[r0.clone(), r1.clone(), mk_rank(4_096), mk_rank(4_096)],
+            1,
+            5001,
+            None,
+        )
+        .expect("coexec packed hetero decision");
+        assert_eq!(dec.kind, DpEpStepKind::HeteroMain);
+        assert_eq!(
+            dec.per_rank_actions,
+            vec![
+                DpEpRankAction::PackedPrefill(coexec_graph.into()),
+                DpEpRankAction::Decode("decode16".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill256".into()),
+                DpEpRankAction::ZeroLive("terminal_prefill256".into()),
+            ]
+        );
+        assert_eq!(dec.local_live_tokens, vec![3_600, 16, 0, 0]);
+
+        // 2. Without decode partners, keep native 2-strip TBO packed terminal.
+        let dec_no_decode = crate::rank_group::decide_dp_ep_prefill_step(
+            &[r0.clone(), mk_rank(4_096), mk_rank(4_096), mk_rank(4_096)],
+            1,
+            5002,
+            None,
+        )
+        .expect("homogeneous/TBO decision without decode");
+        assert_eq!(
+            dec_no_decode.per_rank_actions[0],
+            DpEpRankAction::PackedPrefill(native_graph.into())
+        );
+
+        // 3. When `ep_coexec_prefill_max_tokens < P`, fail closed: never elect
+        //    `coexec_packed_terminal_prefill-*`; continuous mode defers the
+        //    non-overlapping 2-strip wave to Decode, and a closed wave falls
+        //    back to native 2-strip TBO `packed-terminal-prefill-*`.
+        let mut r0_tight = r0;
+        r0_tight.ep_coexec_prefill_max_tokens = 2_048;
+        let mut r1_tight = r1;
+        r1_tight.ep_coexec_prefill_max_tokens = 2_048;
+        let dec_tight = crate::rank_group::decide_dp_ep_prefill_step(
+            &[
+                r0_tight.clone(),
+                r1_tight.clone(),
+                mk_rank(2_048),
+                mk_rank(2_048),
+            ],
+            1,
+            5003,
+            None,
+        )
+        .expect("fail-closed continuous decision");
+        assert!(
+            dec_tight
+                .per_rank_actions
+                .iter()
+                .all(|a| a.graph() != coexec_graph),
+            "coexec_packed_terminal_prefill must never fire above ep_coexec_prefill_max_tokens"
+        );
+        assert_eq!(dec_tight.kind, DpEpStepKind::HeteroMain);
+        assert_eq!(
+            dec_tight.per_rank_actions[1],
+            DpEpRankAction::Decode("decode16".into())
+        );
+
+        let mut closed = [r0_tight, r1_tight, mk_rank(2_048), mk_rank(2_048)];
+        for r in &mut closed {
+            r.continuous = false;
+        }
+        let dec_tight_closed = crate::rank_group::decide_dp_ep_prefill_step(&closed, 1, 5004, None)
+            .expect("fail-closed TBO decision");
+        assert_eq!(
+            dec_tight_closed.per_rank_actions[0],
+            DpEpRankAction::PackedPrefill(native_graph.into())
+        );
     }
 }

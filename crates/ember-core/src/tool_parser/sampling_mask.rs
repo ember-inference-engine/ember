@@ -4323,4 +4323,40 @@ mod fast_index_tests {
         );
         assert_eq!(p_marker.dsml_value_sa_byte_headroom(&[]), None);
     }
+
+    #[test]
+    fn enforce_declared_tools_masks_disallowed_invoke_names_in_auto_mode() {
+        let mut cfg = ParserConfig::new(super::super::NativeToolFormat::Dsml {
+            tag_separator: " ".into(),
+        });
+        cfg.declared_tools = Some(vec!["read_file".to_string()]);
+        cfg.require_call = false;
+        cfg.selected_tool = None;
+        cfg.enforce_declared_tools = true;
+
+        let mut parser = NativeParser::new_mask_only(Arc::new(cfg.clone()));
+        feed_dsml_text(&mut parser, "<｜DSML｜ calls><｜DSML｜ invoke name=\"");
+        assert!(
+            parser.dsml_allows_piece(b"read_file\"", false),
+            "allowed tool name must pass DSML sampling mask in auto mode"
+        );
+        assert!(
+            !parser.dsml_allows_piece(b"edit_file\"", false),
+            "disallowed tool name must be masked out when enforce_declared_tools is set"
+        );
+        assert!(
+            !parser.dsml_allows_piece(b"bash\"", false),
+            "disallowed tool name must be masked out when enforce_declared_tools is set"
+        );
+
+        // Contrast: plain auto (`enforce_declared_tools = false`) preserves historical
+        // open-invoke behavior so an example invoke can be emitted verbatim as text.
+        cfg.enforce_declared_tools = false;
+        let mut plain_auto = NativeParser::new_mask_only(Arc::new(cfg));
+        feed_dsml_text(&mut plain_auto, "<｜DSML｜ calls><｜DSML｜ invoke name=\"");
+        assert!(
+            plain_auto.dsml_allows_piece(b"edit_file\"", false),
+            "plain auto retains verbatim-text invoke pass-through"
+        );
+    }
 }

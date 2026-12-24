@@ -42,11 +42,13 @@ use super::super::{lane_prefill_selected, PrearmedEngram, Serving};
 use super::cp_warm_hydrate;
 use super::dual_mode_step;
 use super::graph_index::DpEpGraphIndex;
+use super::prefill_select::commit_coexec_subchunk_remainder;
 use super::upcast_engram::{self, NextUpcastRung, UpcastRungSpec};
 use super::{
     is_ep_collective_graph, lane_is_decode_ready, next_prefill_report, Live, PrefillSelectContext,
 };
 use crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
+use crate::prefill_policy::is_coexec_cp2_prefill;
 use crate::rank_group::cp_prefill::{
     CpHelperLeaseKey, CpHelperLeaseTable, CpOwnerChunk, CpOwnerPublish, CpWavePlan,
     CP_HELPER_IDLE_TTL_STEPS, WIDE_ACTIVE_DECODE_CP_MAX_LOCAL_TOKENS,
@@ -184,6 +186,8 @@ pub(super) struct WideCpOwnerSpan {
     pub(super) is_mtp: bool,
     pub(super) prompt_start: usize,
     pub(super) prompt_end: usize,
+    /// Zero for a mixed CP2 strict prefix of the front native rung. The
+    /// staged remainder replaces the front rung only after the pair commits.
     pub(super) consumed_reports: usize,
     pub(super) lane_seq: i64,
     pub(super) execution_rows: u64,
@@ -703,6 +707,28 @@ impl WideCpHelperPool {
     }
 }
 
+/// Avoid a second CachedRing walk when the cold probe and reusable mirrors
+/// already cover the warm offer plus the parked decoders' reserve.
+fn warm_helper_offer(
+    max_pages: usize,
+    decode_reserve: usize,
+    mirrors: usize,
+    probed_pages: usize,
+    probe: impl FnOnce(usize) -> usize,
+) -> usize {
+    let target = max_pages
+        .saturating_add(decode_reserve)
+        .saturating_sub(mirrors);
+    if probed_pages >= target {
+        max_pages
+    } else {
+        probe(target)
+            .saturating_add(mirrors)
+            .saturating_sub(decode_reserve)
+            .min(max_pages)
+    }
+}
+
 /// Available VRAM KV pages on this helper rank, including reclaimable
 /// unpinned follower peer blocks and idle (unpinned, no live subtree)
 /// `SessionCache` prefixes that [`alloc_helper_pages`] can immediately evict.
@@ -733,34 +759,9 @@ fn helper_vram_headroom_pages(
     if raw >= needed {
         return raw;
     }
-    let vram_limit = stats.vram_capacity as u64;
-    let live_subtree = crate::serve::cache::live_subtree_presence(&serving.cached);
-    let mut reclaimable_vram = 0usize;
-    for entry in &serving.cached {
-        if entry.in_use
-            || entry.shared_readers > 0
-            || entry.row_reuse_inflight
-            || live_subtree
-                .as_ref()
-                .is_some_and(|blocked| blocked.contains(entry.slot))
-        {
-            continue;
-        }
-        if let Some(lease) = entry.lease.as_ref() {
-            reclaimable_vram = reclaimable_vram.saturating_add(
-                lease
-                    .pages()
-                    .iter()
-                    .filter(|&&pid| pid < vram_limit)
-                    .count(),
-            );
-            if raw.saturating_add(reclaimable_vram) >= needed {
-                break;
-            }
-        }
-    }
-    raw.saturating_add(reclaimable_vram)
-        .min(stats.vram_capacity)
+    // Mirror the allocator's peer-first, VRAM-only reclaim policy, including
+    // pinned anchors and ancestors of shared readers and row-reuse slots.
+    serving.wide_vram_headroom_up_to(pool, None, needed)
 }
 
 fn alloc_helper_pages(
@@ -798,7 +799,7 @@ fn alloc_helper_pages(
         }
         if free_now() < count {
             if is_vmm {
-                let _ = serving.evict_idle_vram_prefixes_until(count);
+                let _ = serving.reclaim_idle_vram_prefixes_until(count);
             } else {
                 let _ = serving.evict_idle_prefixes_until(count);
             }
@@ -994,6 +995,26 @@ fn resolve_wide_cp_next_cp_lookahead(
         return None;
     }
     let empty_refused = BTreeSet::new();
+    if is_coexec_cp2_prefill(graph) {
+        return graph_index
+            .wide_coexec_cp2_prefills_for(
+                target_no_mtp,
+                (target_cap - 1).min(remaining_after - 1),
+                &empty_refused,
+            )
+            .find_map(|(name, cap)| {
+                let (ns, ne, _) = measure_wide_cp_span_at(
+                    lane,
+                    reports,
+                    next_start_idx,
+                    last_prefill,
+                    cap,
+                    target_no_mtp,
+                    graph_index,
+                )?;
+                (ns == span_end).then(|| (name.to_owned(), ne))
+            });
+    }
     let mut best: Option<(usize, String, usize)> = None;
     graph_index.for_each_non_terminal_cp_prefill_for(
         cp_group,
@@ -1036,7 +1057,7 @@ pub(super) fn resolve_wide_cp_owner_span(
     graph: &str,
     graph_index: &DpEpGraphIndex,
 ) -> Option<WideCpOwnerSpan> {
-    let (cp_group, target_cap) = crate::prefill_policy::cp_prefill_spec(graph)?;
+    let (cp_group, target_cap) = crate::prefill_policy::cp_encoder_prefill_spec(graph)?;
     if target_cap == 0 || lane.done || lane.restore_refused() {
         return None;
     }
@@ -1056,15 +1077,46 @@ pub(super) fn resolve_wide_cp_owner_span(
             return None;
         };
     let first = reports.get(start_idx)?;
+    let first_tokens = first.prompt_end.saturating_sub(first.prompt_start);
+    let split = first_tokens > target_cap && is_coexec_cp2_prefill(graph);
+    // Even when peeling a smaller mixed prefix, prove the entire native
+    // rung is non-terminal, contiguous and followed by a separate tail.
     let (prompt_start, span_end, consumed) = measure_wide_cp_span_at(
         lane,
         reports,
         start_idx,
         last_prefill,
-        target_cap,
+        if split { first_tokens } else { target_cap },
         target_no_mtp,
         graph_index,
     )?;
+    if split {
+        let split_end = prompt_start + target_cap;
+        let repeat = span_end - split_end >= target_cap;
+        return Some(WideCpOwnerSpan {
+            is_mtp,
+            prompt_start,
+            prompt_end: split_end,
+            consumed_reports: 0,
+            lane_seq: first.sequence,
+            execution_rows,
+            next_rung: Some(NextUpcastRung {
+                graph: if repeat {
+                    graph.to_owned()
+                } else {
+                    first.graph.clone()
+                },
+                sequence: first.sequence.saturating_add(1),
+                start: split_end,
+                end: if repeat {
+                    split_end + target_cap
+                } else {
+                    span_end
+                },
+            }),
+            next_cp_lookahead: repeat.then(|| (graph.to_owned(), split_end + target_cap)),
+        });
+    }
     let next_start_idx = start_idx + consumed;
     let next_cp_lookahead = resolve_wide_cp_next_cp_lookahead(
         lane,
@@ -1158,6 +1210,13 @@ fn advance_wide_cp_owner_reports(
     }
 }
 
+#[derive(Default)]
+struct WideCpOffers {
+    candidates: Vec<DpEpPrefillCandidate>,
+    ranks: Vec<(bool, CpOwnerRank)>,
+    warm_needed: Vec<usize>,
+}
+
 impl Serving {
     /// Filter and finalize `report`'s Wide `CP4-EP4` / `DP2-CP2-EP4` candidates,
     /// `cp_prefill_enabled` gate, and per-rank `cp_helper_blocked` guard:
@@ -1188,6 +1247,11 @@ impl Serving {
         report.cp_helper_delta_tokens = None;
         report.cp4_warm_needed_pages.clear();
         report.cp2_warm_needed_pages.clear();
+        if let Some(coexec) = report.coexec_cp2.as_deref_mut() {
+            coexec.candidates.clear();
+            coexec.warm_needed_pages.clear();
+            coexec.graphs.clear();
+        }
         let Some(cp) = world.parallelism().cp_prefill else {
             report.cp_prefill_enabled = false;
             report.cp_helper_blocked = false;
@@ -1196,8 +1260,11 @@ impl Serving {
             return;
         };
         let graph_index = self.dp_ep_graph_index();
-        let has_any_cp_graph =
-            graph_index.has_wide_cp4_prefills() || graph_index.has_wide_cp2_prefills();
+        let has_coexec_cp2 = cp.group_sizes_mask & ember_core::CP_GROUP_BIT_2 != 0
+            && graph_index.has_wide_coexec_cp2_prefills();
+        let has_any_cp_graph = graph_index.has_wide_cp4_prefills()
+            || graph_index.has_wide_cp2_prefills()
+            || has_coexec_cp2;
         if self.deterministic
             || !has_any_cp_graph
             || cp.max_tokens == 0
@@ -1211,6 +1278,28 @@ impl Serving {
             return;
         }
 
+        // A helper may have no prefill lanes at all. Publish its usable
+        // catalog independently of the owner's exact-fit offers.
+        let mut min_coexec_cap = cp.max_tokens;
+        if has_coexec_cp2 {
+            for no_mtp in [false, true] {
+                for (name, cap) in
+                    graph_index.wide_coexec_cp2_prefills_for(no_mtp, cp.max_tokens, refused_upcast)
+                {
+                    min_coexec_cap = min_coexec_cap.min(cap);
+                    report
+                        .coexec_cp2
+                        .get_or_insert_with(Default::default)
+                        .graphs
+                        .push(name.to_owned());
+                }
+            }
+        }
+        let offer_coexec_cp2 = report
+            .coexec_cp2
+            .as_deref()
+            .is_some_and(|c| !c.graphs.is_empty());
+
         let warm_mem = cp_warm_hydrate::serving_warm_cp_memory(self, world, dual_epoch);
         let warm_tx_row_avail = warm_mem.as_deref().is_some_and(|mem| {
             let state_pool_rows = mem.rank_memory(self.rank).map(|m| m.state_pool.rows);
@@ -1222,10 +1311,17 @@ impl Serving {
         } else {
             PrefillSelectContext::closed()
         };
-        let build_for_group = |cp_group: usize| -> (Vec<DpEpPrefillCandidate>, Vec<usize>) {
-            let mut out: Vec<DpEpPrefillCandidate> = Vec::new();
-            let mut best_ranks: Vec<(bool, CpOwnerRank)> = Vec::new();
-            let mut best_warm_needed: Vec<usize> = Vec::new();
+        let cp4 = (cp.group_sizes_mask & ember_core::CP_GROUP_BIT_4) != 0
+            && graph_index.has_wide_cp4_prefills();
+        let cp2_ordinary = (cp.group_sizes_mask & ember_core::CP_GROUP_BIT_2) != 0
+            && graph_index.has_wide_cp2_prefills();
+        let cp2_coexec =
+            (cp.group_sizes_mask & ember_core::CP_GROUP_BIT_2) != 0 && offer_coexec_cp2;
+        let cp2 = cp2_ordinary || cp2_coexec;
+        let mut offers4 = WideCpOffers::default();
+        let mut offers2 = WideCpOffers::default();
+        let mut mixed = WideCpOffers::default();
+        if cp4 || cp2 {
             for (idx, lane) in lives.iter().enumerate() {
                 if lane.done || lane.restore_refused() {
                     continue;
@@ -1245,107 +1341,118 @@ impl Serving {
                     continue;
                 }
                 let remaining = cp_lane_remaining_tokens(lane, rep);
-                let already_mirrored = world.cp_relay.can_run_cp_chunk_at_step(
+                let [mirror4, mirror2] = world.cp_relay.can_run_cp_groups_at_step(
                     self.rank,
                     lane.lane_uid,
                     lane.resume.generation,
                     rep.prompt_start,
-                    cp_group,
+                    [4, 2],
                     Some(last_wide_world_step),
                 );
-                let warm_prefix_ok = if already_mirrored || !warm_tx_row_avail {
-                    false
-                } else {
-                    warm_mem
-                        .as_deref()
-                        .and_then(|mem| {
-                            cp_warm_hydrate::can_owner_warm_hydrate_cp_lane(
-                                self,
-                                mem,
-                                lane,
-                                rep,
-                                cp_group,
+                // Share lane ranking, not mirror eligibility or hydration ROI.
+                // Each output still sees lanes in original slice order.
+                let mut lane_rank = None;
+                for (cp_group, enabled, already_mirrored, out) in [
+                    (4, cp4, mirror4, &mut offers4),
+                    (2, cp2, mirror2, &mut offers2),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
+                    let warm_prefix_ok = if already_mirrored || !warm_tx_row_avail {
+                        false
+                    } else {
+                        warm_mem
+                            .as_deref()
+                            .and_then(|mem| {
+                                cp_warm_hydrate::can_owner_warm_hydrate_cp_lane(
+                                    self,
+                                    mem,
+                                    lane,
+                                    rep,
+                                    cp_group,
+                                    remaining,
+                                    warm_cp_refused,
+                                )
+                            })
+                            .is_some()
+                    };
+                    if !already_mirrored && !warm_prefix_ok {
+                        continue;
+                    }
+                    let rank = (
+                        already_mirrored,
+                        *lane_rank.get_or_insert_with(|| {
+                            cp_owner_lane_rank(
+                                cp_lane_in_progress(lane),
+                                cp_lane_wait(ctx, lane.lane_uid),
+                                lane.active_shared_head_pioneer().is_some(),
                                 remaining,
-                                warm_cp_refused,
+                                lane.lane_uid,
+                                idx,
+                                ctx.continuous,
                             )
-                        })
-                        .is_some()
-                };
-                if !already_mirrored && !warm_prefix_ok {
-                    continue;
-                }
-                let lane_wait = cp_lane_wait(ctx, lane.lane_uid);
-                let rank = (
-                    already_mirrored,
-                    cp_owner_lane_rank(
-                        cp_lane_in_progress(lane),
-                        lane_wait,
-                        lane.active_shared_head_pioneer().is_some(),
-                        remaining,
-                        lane.lane_uid,
-                        idx,
-                        ctx.continuous,
-                    ),
-                );
-                graph_index.for_each_non_terminal_cp_prefill_for(
-                    cp_group,
-                    remaining,
-                    meta.no_mtp,
-                    cp.max_tokens,
-                    refused_upcast,
-                    |target_graph, target_cap| {
-                        if resolve_wide_cp_owner_span(lane, target_graph, &graph_index).is_none() {
-                            return;
-                        }
-                        let needed_pages = if already_mirrored {
-                            0
-                        } else {
-                            rep.prompt_start
-                                .saturating_add(target_cap)
-                                .div_ceil(page_tokens)
-                        };
-                        if let Some(pos) = out.iter().position(|c| c.graph == target_graph) {
-                            if rank > best_ranks[pos] {
-                                out[pos].tokens = target_cap;
-                                best_ranks[pos] = rank;
-                                best_warm_needed[pos] = needed_pages;
+                        }),
+                    );
+                    let offer =
+                        |dst: &mut WideCpOffers, graph: &str, cap: usize, complete: bool| {
+                            let pos = dst.candidates.iter().position(|c| c.graph == graph);
+                            if pos.is_some_and(|i| rank <= dst.ranks[i])
+                                || resolve_wide_cp_owner_span(lane, graph, &graph_index).is_none()
+                            {
+                                return;
                             }
-                        } else {
-                            out.push(DpEpPrefillCandidate {
-                                graph: target_graph.to_owned(),
-                                capacity: target_cap,
-                                tokens: target_cap,
-                                complete: false,
-                                native: true,
-                            });
-                            best_ranks.push(rank);
-                            best_warm_needed.push(needed_pages);
+                            let needed_pages = if already_mirrored {
+                                0
+                            } else {
+                                rep.prompt_start.saturating_add(cap).div_ceil(page_tokens)
+                            };
+                            if let Some(i) = pos {
+                                dst.ranks[i] = rank;
+                                dst.warm_needed[i] = needed_pages;
+                            } else {
+                                dst.candidates.push(DpEpPrefillCandidate {
+                                    graph: graph.to_owned(),
+                                    capacity: cap,
+                                    tokens: cap,
+                                    complete,
+                                    native: true,
+                                });
+                                dst.ranks.push(rank);
+                                dst.warm_needed.push(needed_pages);
+                            }
+                        };
+                    if cp_group == 4 || cp2_ordinary {
+                        graph_index.for_each_non_terminal_cp_prefill_for(
+                            cp_group,
+                            remaining,
+                            meta.no_mtp,
+                            cp.max_tokens,
+                            refused_upcast,
+                            |graph, cap| offer(out, graph, cap, false),
+                        );
+                    }
+                    if cp_group == 2 && cp2_coexec {
+                        for (graph, cap) in graph_index.wide_coexec_cp2_prefills_for(
+                            meta.no_mtp,
+                            cp.max_tokens.min(remaining.saturating_sub(1)),
+                            refused_upcast,
+                        ) {
+                            // FullMainOnly for EP matching; never a sampling rung.
+                            offer(&mut mixed, graph, cap, true);
                         }
-                    },
-                );
+                    }
+                }
             }
-            (out, best_warm_needed)
-        };
-
-        if (cp.group_sizes_mask & ember_core::CP_GROUP_BIT_4) != 0
-            && graph_index.has_wide_cp4_prefills()
-        {
-            let (cands, warm_need) = build_for_group(4);
-            report.cp4_prefill_candidates = cands;
-            report.cp4_warm_needed_pages = warm_need;
-        } else {
-            report.cp4_prefill_candidates = Vec::new();
-            report.cp4_warm_needed_pages.clear();
         }
-        if (cp.group_sizes_mask & ember_core::CP_GROUP_BIT_2) != 0
-            && graph_index.has_wide_cp2_prefills()
-        {
-            let (cands, warm_need) = build_for_group(2);
-            report.cp2_prefill_candidates = cands;
-            report.cp2_warm_needed_pages = warm_need;
-        } else {
-            report.cp2_prefill_candidates = Vec::new();
-            report.cp2_warm_needed_pages.clear();
+        report.cp4_prefill_candidates = offers4.candidates;
+        report.cp4_warm_needed_pages = offers4.warm_needed;
+        report.cp2_prefill_candidates = offers2.candidates;
+        report.cp2_warm_needed_pages = offers2.warm_needed;
+        if !mixed.candidates.is_empty() || report.coexec_cp2.is_some() {
+            let coexec = report.coexec_cp2.get_or_insert_with(Default::default);
+            coexec.candidates = mixed.candidates;
+            coexec.warm_needed_pages = mixed.warm_needed;
         }
 
         // Unconditionally evaluate helper slot & VRAM headroom (including the
@@ -1364,6 +1471,7 @@ impl Serving {
             .count()
             .max(report.decode_lanes.saturating_add(report.spec_lanes));
         let decode_reserve = helper_decode_vram_reserve(active_decode_lanes);
+        let mut probed_pages = 0;
         let has_kv_headroom = match self.kv_pool.as_ref() {
             Some(pool) => {
                 let chunk_tokens = if decode_reserve > 0 {
@@ -1381,6 +1489,7 @@ impl Serving {
                         cp.max_tokens,
                         refused_upcast,
                     )
+                    .min(min_coexec_cap)
                 };
                 // Readiness for the smallest graph does not imply that the
                 // largest offered chunk fits. Bound the election by the actual
@@ -1393,13 +1502,13 @@ impl Serving {
                 let target = max_chunk
                     .div_ceil(page_tokens)
                     .saturating_add(decode_reserve);
-                let pages = helper_vram_headroom_pages(self, pool, target);
-                let delta_tokens = pages
+                probed_pages = helper_vram_headroom_pages(self, pool, target);
+                let delta_tokens = probed_pages
                     .saturating_sub(decode_reserve)
                     .saturating_mul(page_tokens)
                     .saturating_add(helpers.mirror_tail_tokens(page_tokens));
                 report.cp_helper_delta_tokens = Some(delta_tokens);
-                pages >= decode_reserve && delta_tokens >= chunk_tokens
+                probed_pages >= decode_reserve && delta_tokens >= chunk_tokens
             }
             None => true,
         };
@@ -1409,23 +1518,21 @@ impl Serving {
         if helper_ready && warm_mem.is_some() && warm_tx_row_avail {
             report.cp_warm_helper_vram_pages = match self.kv_pool.as_ref() {
                 Some(pool) => {
-                    let max_warm_pages = cp_warm_hydrate::CP_WARM_MAX_PREFIX_TOKENS
-                        .saturating_add(cp.max_tokens)
-                        .div_ceil(page_tokens);
+                    let max_warm_pages =
+                        cp_warm_hydrate::cp_warm_max_hydration_pages(page_tokens, cp.max_tokens);
                     // Existing helper mirror pages are either reused in
                     // place (`CP2 -> CP4` upjump) or released before warm
                     // allocation (`prepare_for_chunk`), so they contribute
                     // to this rank's usable warm-hydration VRAM capacity
                     // while strictly preserving `decode_reserve` for active
                     // parked decoders on this helper rank.
-                    helper_vram_headroom_pages(
-                        self,
-                        pool,
-                        max_warm_pages.saturating_add(decode_reserve),
+                    warm_helper_offer(
+                        max_warm_pages,
+                        decode_reserve,
+                        helpers.active_lease_pages(),
+                        probed_pages,
+                        |target| helper_vram_headroom_pages(self, pool, target),
                     )
-                    .saturating_add(helpers.active_lease_pages())
-                    .saturating_sub(decode_reserve)
-                    .min(max_warm_pages)
                 }
                 None => usize::MAX,
             };
@@ -1441,7 +1548,7 @@ impl Serving {
         graph: &str,
         ctx: PrefillSelectContext<'_>,
     ) -> Option<(usize, WideCpOwnerSpan, bool)> {
-        let (cp_group, _) = crate::prefill_policy::cp_prefill_spec(graph)?;
+        let (cp_group, _) = crate::prefill_policy::cp_encoder_prefill_spec(graph)?;
         let graph_index = self.dp_ep_graph_index();
         let mut best: Option<((bool, CpOwnerRank), usize, WideCpOwnerSpan, bool)> = None;
         for (idx, lane) in lives.iter().enumerate() {
@@ -1732,11 +1839,101 @@ impl Serving {
                 plan.cp_group_size,
                 world_step,
             );
-            advance_wide_cp_owner_reports(lane, graph, &span, cohort_seq, frame, completion_frames);
+            if span.consumed_reports == 0 {
+                let (orig, _) = next_prefill_report(lane).expect("validated CP2 split");
+                let rem_seq = cohort_seq.saturating_add(1);
+                let rem = crate::contract_stage::Report {
+                    graph: orig.graph.clone(),
+                    bytes: 0,
+                    skipped: Vec::new(),
+                    sample: false,
+                    pending_input: false,
+                    prompt_start: span.prompt_end,
+                    prompt_end: orig.prompt_end,
+                    frame: rem_seq.rem_euclid(completion_frames.max(1)) as usize,
+                    sequence: rem_seq,
+                    boundary: None,
+                };
+                let sub = crate::contract_stage::Report {
+                    graph: graph.to_owned(),
+                    bytes: 0,
+                    skipped: Vec::new(),
+                    sample: false,
+                    pending_input: false,
+                    prompt_start: span.prompt_start,
+                    prompt_end: span.prompt_end,
+                    frame,
+                    sequence: cohort_seq,
+                    boundary: None,
+                };
+                commit_coexec_subchunk_remainder(
+                    lane,
+                    span.is_mtp,
+                    sub,
+                    rem,
+                    ember_core::Frame::default(),
+                    0,
+                    0,
+                    rem_seq,
+                    completion_frames,
+                );
+            } else {
+                advance_wide_cp_owner_reports(
+                    lane,
+                    graph,
+                    &span,
+                    cohort_seq,
+                    frame,
+                    completion_frames,
+                );
+            }
             return Ok(());
         }
 
-        if self.engram_full() && self.engram_consumes(graph) {
+        // Prove the restaged native remainder before publishing the chunk.
+        // A failed owner stage or helper vote drops it without changing the lane.
+        let prepared_remainder = if span.consumed_reports == 0 {
+            let (orig, _) = next_prefill_report(lane).expect("validated CP2 split");
+            let Some(prepared) = self.try_prepare_coexec_subchunk_remainder(
+                lane,
+                graph,
+                &orig.graph,
+                &orig.graph,
+                span.is_mtp,
+                false,
+                tokens,
+                orig.prompt_end - orig.prompt_start,
+                span.prompt_end,
+                orig.prompt_end,
+                cohort_seq.saturating_add(1),
+                span.execution_rows,
+                eos_count,
+                refused_upcast,
+            ) else {
+                if let Some(tx_row) = owner_tx_snap_row {
+                    tx_row.release(self);
+                }
+                world.cp_relay.publish_owner_chunk(
+                    world_step,
+                    self.rank,
+                    CpOwnerPublish::FallbackZeroLive,
+                );
+                let _ = world.cp_relay.vote_group_ready(
+                    world_step,
+                    self.rank,
+                    plan.cp_group_size,
+                    self.rank,
+                    false,
+                    timeout,
+                )?;
+                return self.launch_dp_ep_zero_live(graph);
+            };
+            Some(prepared)
+        } else {
+            None
+        };
+
+        if prepared_remainder.is_none() && self.engram_full() && self.engram_consumes(graph) {
             if let Err(error) = self.engram_rows_for(graph) {
                 if let Some(tx_row) = owner_tx_snap_row {
                     tx_row.release(self);
@@ -1939,14 +2136,29 @@ impl Serving {
             plan.cp_group_size,
             world_step,
         );
-        advance_wide_cp_owner_reports(
-            lane,
-            graph,
-            &span,
-            cohort_seq,
-            rung_report.frame,
-            completion_frames,
-        );
+        if let Some((sub_rows, rem_rows, prepared)) = prepared_remainder {
+            let (rem_frame, rem_report) = Self::into_coexec_subchunk_remainder(prepared);
+            commit_coexec_subchunk_remainder(
+                lane,
+                span.is_mtp,
+                rung_report,
+                rem_report,
+                rem_frame,
+                sub_rows,
+                rem_rows,
+                cohort_seq.saturating_add(1),
+                completion_frames,
+            );
+        } else {
+            advance_wide_cp_owner_reports(
+                lane,
+                graph,
+                &span,
+                cohort_seq,
+                rung_report.frame,
+                completion_frames,
+            );
+        }
         Ok(())
     }
 
@@ -2343,6 +2555,23 @@ mod tests {
     use crate::serve::tests::{pair, pending_prefill_ladder, test_live};
     use crate::serve::NetConn;
 
+    #[test]
+    fn warm_helper_mirrors_cover_reserve_before_reprobing() {
+        for (mirrors, cold) in [(73, 0), (72, 0), (70, 2)] {
+            assert_eq!(
+                warm_helper_offer(64, 8, mirrors, cold, |_| panic!("redundant warm probe")),
+                64
+            );
+        }
+        assert_eq!(
+            warm_helper_offer(64, 8, 70, 1, |target| {
+                assert_eq!(target, 2);
+                1
+            }),
+            63
+        );
+    }
+
     fn cp_world() -> Arc<RankWorld> {
         let world = RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(5))
             .expect("4-rank world");
@@ -2499,6 +2728,188 @@ mod tests {
             (span4.prompt_start, span4.prompt_end, span4.consumed_reports),
             (0, 4096, 1)
         );
+    }
+
+    #[test]
+    fn coexec_cp2_pair_splits_only_after_both_ranks_vote_and_joins_decode_gate() {
+        use crate::contract_stage::kind;
+        use crate::serve::tests::transfer_graph;
+
+        const GRAPH: &str = "coexec_cp2_prefill1024";
+        let contract = cp_world()
+            .parallelism()
+            .with_ep_hetero_recv_tokens(4096)
+            .unwrap()
+            .with_ep_coexec_prefill_max_tokens(4096)
+            .unwrap();
+        let cfg = SimConfig {
+            official_contract: true,
+            page_tokens: 128,
+            ..Default::default()
+        };
+        for fail_helper in [false, true] {
+            let world =
+                RankWorld::with_gate_timeout(vec![0, 1, 2, 3], Duration::from_secs(5)).unwrap();
+            world.install_parallelism(contract).unwrap();
+            std::thread::scope(|scope| {
+                for rank in 0..4 {
+                    let (world, cfg) = (&world, &cfg);
+                    scope.spawn(move || {
+                        let (hooks, launches) = make_hooks(world, rank);
+                        crate::serve::sim4::with_hooks(hooks, || {
+                            let mut srv = sim_serving(cfg, rank, world);
+                            srv.begin_wave(1);
+                            srv.contracts.model.graphs = vec![
+                                transfer_graph("init1", kind::INIT),
+                                transfer_graph("prefill4096", kind::PREFILL),
+                                transfer_graph("terminal_prefill4096", kind::TERMINAL_PREFILL),
+                                transfer_graph(GRAPH, kind::PREFILL),
+                                transfer_graph("coexec_cp2_prefill1024-no-mtp", kind::PREFILL),
+                                transfer_graph("decode1", kind::DECODE),
+                            ];
+                            let (_peer, conn) = pair();
+                            let mut lives = if rank == 0 {
+                                vec![make_cold_32k_lane(conn, 1000, 0)]
+                            } else {
+                                Vec::new()
+                            };
+                            let mut helpers = WideCpHelperPool::default();
+                            let mut refused = BTreeSet::new();
+                            let mut report = DpEpRankStepReport::default();
+                            report.generation = 1;
+                            report.continuous = true;
+                            report.zero_live_encoder_graph = Some(Arc::from("prefill4096"));
+                            report.zero_live_full_main_graph = Some(Arc::from("decode1"));
+                            let mut seen = HashMap::new();
+                            srv.kv_pool = Some(ember_core::PagePool::new(256));
+                            if rank >= 2 {
+                                report.decode_lanes = 1;
+                                report.decode_graph = Some("decode1".into());
+                            } else if rank == 0 {
+                                let _ = srv.dp_ep_prefill_offers(
+                                    &lives,
+                                    &BTreeSet::new(),
+                                    &refused,
+                                    true,
+                                    contract.ep_hetero_recv_tokens,
+                                    &mut seen,
+                                    1,
+                                    &mut report,
+                                );
+                                assert!(report.prefill_candidates.iter().any(|c| {
+                                    c.graph == "prefill4096" && c.native && !c.complete
+                                }));
+                            }
+                            srv.prepare_wide_cp_prefill_report(
+                                world,
+                                None,
+                                &lives,
+                                &refused,
+                                &BTreeSet::new(),
+                                &helpers,
+                                &seen,
+                                1,
+                                0,
+                                &mut report,
+                            );
+                            assert!(report.cp_prefill_enabled && !report.cp_helper_blocked);
+                            let coexec = report.coexec_cp2.as_deref().expect("coexec_cp2 report");
+                            assert_eq!(coexec.graphs, [GRAPH, "coexec_cp2_prefill1024-no-mtp"]);
+                            assert!(report.cp2_prefill_candidates.is_empty());
+                            if rank == 0 {
+                                let [c] = coexec.candidates.as_slice() else {
+                                    panic!("one exact mixed CP2 offer expected");
+                                };
+                                assert_eq!(
+                                    (c.graph.as_str(), c.capacity, c.tokens),
+                                    (GRAPH, 1024, 1024)
+                                );
+                                assert!(c.complete);
+                                assert_eq!(coexec.warm_needed_pages, [0]);
+                            } else {
+                                assert!(coexec.candidates.is_empty());
+                            }
+                            let (decision, _) = world.dp_ep_agree_step(rank, report).unwrap();
+                            assert_eq!(decision.kind, DpEpStepKind::HeteroMain);
+                            assert_eq!(decision.local_live_tokens, [512, 512, 1, 1]);
+                            let plan = decision.cp_prefill.as_deref().expect("mixed pair");
+                            assert_eq!(plan.graph, GRAPH);
+                            assert_eq!(plan.per_rank_owner, [Some(0), Some(0), None, None]);
+                            srv.launch_fingerprint = Some(decision.fingerprint);
+                            srv.launch_gate_graph = Some(decision.graph.clone());
+                            if rank >= 2 {
+                                let action = &decision.per_rank_actions[rank];
+                                assert_eq!(
+                                    action,
+                                    &crate::rank_group::DpEpRankAction::Decode("decode1".into())
+                                );
+                                srv.launch(0, action.graph()).unwrap();
+                                return;
+                            }
+                            if rank == 1 && fail_helper {
+                                // Headroom disappears between election and staging.
+                                srv.kv_pool = Some(ember_core::PagePool::new(7));
+                            }
+                            srv.dp_ep_run_wide_cp_step(
+                                world,
+                                None,
+                                plan,
+                                decision.world_step,
+                                &mut lives,
+                                &mut helpers,
+                                &mut refused,
+                                &mut BTreeSet::new(),
+                                PrefillSelectContext::continuous_with(&seen, 1),
+                            )
+                            .unwrap();
+                            assert_eq!(launches.lock().unwrap()[0].2, decision.graph);
+                            assert_eq!(refused.contains(GRAPH), fail_helper);
+                            if rank == 0 {
+                                let st = lives[0].prefill.as_ref().unwrap();
+                                let next = &st.reports[st.next];
+                                assert_eq!(next.graph, "prefill4096");
+                                assert_eq!(next.prompt_start, if fail_helper { 0 } else { 1024 });
+                                assert_eq!(next.prompt_end, 4096);
+                                assert_eq!(st.next, usize::from(!fail_helper));
+                                assert!(st
+                                    .reports
+                                    .windows(2)
+                                    .all(|w| w[0].sequence < w[1].sequence));
+                            } else {
+                                assert_eq!(
+                                    helpers.active_lease_pages(),
+                                    if fail_helper { 0 } else { 8 }
+                                );
+                            }
+                            helpers.release_all(&mut srv, world);
+                            let pool = srv.kv_pool.as_ref().unwrap();
+                            assert_eq!(pool.free_pages(), pool.capacity());
+                            if fail_helper {
+                                let mut report = DpEpRankStepReport::default();
+                                srv.prepare_wide_cp_prefill_report(
+                                    world,
+                                    None,
+                                    &lives,
+                                    &refused,
+                                    &BTreeSet::new(),
+                                    &helpers,
+                                    &seen,
+                                    2,
+                                    1,
+                                    &mut report,
+                                );
+                                let coexec =
+                                    report.coexec_cp2.as_deref().expect("coexec_cp2 report");
+                                assert_eq!(coexec.graphs, ["coexec_cp2_prefill1024-no-mtp"]);
+                                assert!(coexec.candidates.is_empty());
+                                assert!(coexec.warm_needed_pages.is_empty());
+                            }
+                        });
+                        assert_eq!(launches.lock().unwrap().len(), 1);
+                    });
+                }
+            });
+        }
     }
 
     #[test]
@@ -3104,7 +3515,7 @@ mod tests {
         let stored_pages = pages.len();
         crate::serve::CachedPrefix {
             key: crate::prefix_cache::PackageIdentity::new(crate::prefix_cache::PrefixIdentity {
-                tokens: vec![slot as u32 + 1; stored_pages * 128],
+                tokens: vec![slot as u32 + 1; stored_pages * 128].into(),
                 render: crate::prefix_cache::RenderIdentity {
                     style: 0,
                     thinking: false,

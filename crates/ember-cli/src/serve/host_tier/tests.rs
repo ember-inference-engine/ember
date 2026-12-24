@@ -3,7 +3,7 @@ use crate::prefix_cache::{PrefixIdentity, RenderIdentity};
 
 fn fake_meta(tokens: Vec<u32>, arm: StateArm, reply: bool) -> CachedPrefix {
     let key = PackageIdentity::new(PrefixIdentity {
-        tokens,
+        tokens: tokens.into(),
         render: RenderIdentity {
             style: 0,
             thinking: false,
@@ -59,6 +59,7 @@ fn fake_record(origin: [u8; 32], meta: CachedPrefix, pages: usize) -> HostRecord
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     }
 }
 
@@ -377,6 +378,7 @@ fn records_are_charged_by_footprint_and_spares_are_charged() {
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     };
     assert_eq!(record.image_bytes(), 101, "reports keep the packed length");
     assert_eq!(record.bytes(), 4096 + metadata_bytes(&record.meta));
@@ -445,6 +447,7 @@ fn room_takes_a_fitting_spare_or_an_evicted_payload() {
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     }
     .bytes();
     let mut tier = HostTier::with_bound(per * 2);
@@ -456,6 +459,7 @@ fn room_takes_a_fitting_spare_or_an_evicted_payload() {
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     tier.insert_record(fake_record(
         [2; 32],
@@ -485,6 +489,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     let record = tier.take_for_restore(0).expect("a record to restore");
     let rec_bytes = record.bytes();
@@ -515,6 +520,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     let taken = tight.take_for_restore(0).expect("record a");
     // Fill remaining capacity while `taken` is in flight.
@@ -530,6 +536,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     tight.inflight_bytes = taken.bytes();
     tight.commit_restore(taken);
@@ -553,6 +560,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     tier.insert_record(fake_record(
         [2; 32],
@@ -600,6 +608,7 @@ fn clean_copy_dedupe_and_linear_ancestor_suppression_preserve_shared_heads() {
         pages_kind: RecordPages::Full,
         backing_key: None,
         peer_sourced: false,
+        session: None,
     });
     assert!(tier.has_parked_descendant(&c0_meta));
     assert!(!tier.has_parked_descendant(&unrelated_meta));
@@ -1216,6 +1225,7 @@ fn select_prepark_candidate_matches_eviction_order_and_promotes_in_o1() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
 
@@ -1233,6 +1243,7 @@ fn select_prepark_candidate_matches_eviction_order_and_promotes_in_o1() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
 
@@ -1251,6 +1262,7 @@ fn select_prepark_candidate_matches_eviction_order_and_promotes_in_o1() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
 
@@ -1369,6 +1381,7 @@ fn select_prepark_candidate_respects_protection_tiers_and_stripped_meta_preserve
                 pages_kind: RecordPages::Full,
                 backing_key: None,
                 peer_sourced: false,
+                session: None,
             },
         });
     }
@@ -2403,6 +2416,7 @@ fn delta_pressure_eviction_preserves_referenced_full_base_and_evicts_oldest_delt
             },
             backing_key: None,
             peer_sourced: false,
+            session: None,
         });
         tier.prune_orphaned_deltas(&empty_cached);
     }
@@ -2470,6 +2484,7 @@ fn preparked_full_base_preserves_dependent_delta_and_parked_dedupe_check_is_exac
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
     // Park the dependent Delta into `records`.
@@ -2520,6 +2535,7 @@ fn preparked_full_base_preserves_dependent_delta_and_parked_dedupe_check_is_exac
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
     // Push the referenced base to the back (normally evicted first) by taking
@@ -3085,6 +3101,7 @@ fn pending_origin_dedupe_and_committed_full_delta_base_tightening() {
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
     assert!(serving.host_tier.has_full_origin(base_origin));
@@ -3144,6 +3161,7 @@ fn pending_origin_dedupe_and_committed_full_delta_base_tightening() {
             },
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
     assert!(
@@ -4738,6 +4756,7 @@ fn evict_idle_prefixes_until_uses_gdsf_prepark_and_hit_counts_and_prunes_retired
             pages_kind: RecordPages::Full,
             backing_key: None,
             peer_sourced: false,
+            session: None,
         },
     });
     *serving.cached = VecDeque::from(vec![hot, cold, preparked]);

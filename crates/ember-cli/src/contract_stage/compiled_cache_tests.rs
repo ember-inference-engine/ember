@@ -412,6 +412,76 @@ fn make_pages(count: usize, base: i32) -> Vec<i32> {
 }
 
 #[test]
+fn cp4_closing_window_keeps_its_graph_and_samples_only_the_final_token() {
+    let mut f = dsv41_terminal_171_fixture();
+    let mut terminal = f
+        .pkg
+        .model
+        .graphs
+        .iter()
+        .find(|g| g.name == "terminal_prefill2048")
+        .unwrap()
+        .clone();
+    let cp_name = "cp4_terminal_prefill2048";
+    cp_name.clone_into(&mut terminal.name);
+    f.pkg.model.graphs.push(terminal);
+    let ids: Vec<u32> = (0..5633).collect();
+    let pages = make_pages(45, 0);
+    let placement = Placement {
+        slot: 3,
+        state_slot: 24,
+        execution_rows: 8,
+        page_base: 0,
+        pages: &pages,
+        backed_pages: Some(2048),
+        feature_slot: -1,
+        audio_feature_slot: -1,
+        eos_count: None,
+    };
+    let names = ["prefill4096", cp_name];
+    let windows = [Some((0, 4096)), Some((4096, ids.len()))];
+    let sampling = ember_core::stage::Sampling::default();
+    let uncached = ladder(
+        &f.pkg,
+        &f.plan,
+        &names,
+        &ids,
+        None,
+        64,
+        &sampling,
+        &[],
+        &windows,
+        placement.clone(),
+    )
+    .unwrap();
+    let cached = ladder_compiled(
+        &mut CompiledContractCache::default(),
+        &f.pkg,
+        &f.plan,
+        &names,
+        &ids,
+        None,
+        64,
+        &sampling,
+        &[],
+        &windows,
+        placement,
+    )
+    .unwrap();
+    assert_stage_parity(cp_name, &uncached, &cached);
+    let [encoder, terminal] = cached.1.as_slice() else {
+        panic!("expected one encoder and one CP4 terminal");
+    };
+    assert!(!encoder.sample);
+    assert_eq!(terminal.graph, cp_name);
+    assert!(terminal.sample);
+    assert_eq!(
+        (terminal.prompt_start, terminal.prompt_end),
+        (4096, ids.len())
+    );
+}
+
+#[test]
 fn compiled_ladder_matches_uncompiled_bit_for_bit_on_171_graph_dsv41_contract() {
     let f = dsv41_terminal_171_fixture();
     let sampling = ember_core::stage::Sampling::default();
@@ -1002,6 +1072,103 @@ fn compiled_batch_and_single_rung_match_uncompiled_bit_for_bit() {
         .expect("compiled prefill_single_rung");
         assert_frame_eq(&format!("single_rung_{sample}"), &expected.0, &got.0);
         assert_report_eq(&format!("single_rung_{sample}"), &expected.1, &got.1);
+    }
+}
+
+#[test]
+fn coexec_terminal_prefill_stages_the_whole_sampling_window_on_all_single_rung_paths() {
+    let mut f = dsv41_terminal_171_fixture();
+    let mut cache = CompiledContractCache::default();
+    let sampling = ember_core::stage::Sampling::default();
+    let ids: Vec<u32> = (100..1636).collect();
+    let pages = make_pages(16, 32);
+    let eos = &f.pkg.frontend.eos_token_ids;
+    for width in [256, 512, 1024] {
+        for suffix in ["", "-no-mtp"] {
+            let native = format!("terminal_prefill{width}{suffix}");
+            let name = format!("coexec_{native}");
+            let mut graph = f
+                .pkg
+                .model
+                .graphs
+                .iter()
+                .find(|g| g.name == native)
+                .unwrap()
+                .clone();
+            graph.name.clone_from(&name);
+            f.pkg.model.graphs.push(graph);
+
+            for rows in [TERMINAL_PREFILL_MIN_TOKENS, width] {
+                let start = ids.len() - rows;
+                let lane = PrefillBatchLaneRef {
+                    slot: 5,
+                    state_slot: 40,
+                    generation: 17,
+                    consumed: start as i64,
+                    tokens: &ids[start..],
+                    pages: &pages,
+                    sample: true,
+                    sampling: &sampling,
+                    budget: 64,
+                    eos_count: eos.len(),
+                };
+                let (expected, mut report) =
+                    prefill_single_rung(&f.pkg, &f.plan, &native, &lane, &ids, eos, 37, 8).unwrap();
+                assert!(report.sample && !report.pending_input && report.boundary.is_none());
+                assert_eq!((report.prompt_start, report.prompt_end), (start, ids.len()));
+                assert!(expected.writes.iter().any(|w| {
+                    w.buffer == "request_pending_token"
+                        && w.offset == 5 * 8
+                        && w.data.as_deref() == Some(&[0xff; 8][..])
+                }));
+                report.graph.clone_from(&name);
+
+                let (compiled, actual) = prefill_single_rung_compiled(
+                    &mut cache, &f.pkg, &f.plan, &name, &lane, &ids, eos, 37, 8,
+                )
+                .unwrap();
+                assert_frame_eq(&name, &expected, &compiled);
+                assert_report_eq(&name, &report, &actual);
+                let (frame, deferred, direct) = stage_single_prefill_rung_compiled_deferred(
+                    &mut cache, &f.pkg, &f.plan, &name, &lane, &ids, eos, 37, 8,
+                )
+                .unwrap();
+                assert!(direct && frame.writes.is_empty(), "{name}");
+                assert_report_eq(&name, &report, &deferred);
+            }
+        }
+    }
+
+    // The shared token buffer is wider than the capture. Neither that spare
+    // space nor a shorter non-sampling prefix permits a partial terminal run.
+    for (rows, sample, remaining) in [
+        (128, true, 0),
+        (257, true, 0),
+        (256, false, 0),
+        (200, true, 1),
+    ] {
+        let start = ids.len() - rows - remaining;
+        let lane = PrefillBatchLaneRef {
+            slot: 5,
+            state_slot: 40,
+            generation: 17,
+            consumed: start as i64,
+            tokens: &ids[start..start + rows],
+            pages: &pages,
+            sample,
+            sampling: &sampling,
+            budget: 64,
+            eos_count: eos.len(),
+        };
+        let name = "coexec_terminal_prefill256";
+        assert!(stage_single_prefill_rung_compiled_deferred(
+            &mut cache, &f.pkg, &f.plan, name, &lane, &ids, eos, 37, 8,
+        )
+        .is_err());
+        assert!(prefill_single_rung_compiled(
+            &mut cache, &f.pkg, &f.plan, name, &lane, &ids, eos, 37, 8,
+        )
+        .is_err());
     }
 }
 

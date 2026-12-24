@@ -64,9 +64,13 @@ impl<'a> ClosedKeys<'a> {
 
     pub(in crate::tool_parser) fn new(parser: &'a NativeParser) -> Option<Self> {
         let (names, offset, openers) = if parser.mode == Mode::DsmlOuter {
-            // Auto can publish an undeclared invoke as text. After a first
-            // nonparallel call the parser can discard the next one.
-            if (parser.config.selected_tool.is_none() && !parser.config.require_call)
+            // Plain auto can publish an undeclared invoke as text unless
+            // `enforce_declared_tools` (`allowed_tools`) narrows the callable
+            // set without rewriting the prompt. After a first nonparallel call
+            // the parser can discard the next one.
+            if (parser.config.selected_tool.is_none()
+                && !parser.config.require_call
+                && !parser.config.enforce_declared_tools)
                 || !parser.dsml_frame_open()
                 || (!parser.config.allow_parallel && !parser.calls.is_empty())
                 || !parser.buf.starts_with("<｜DSML｜")

@@ -12,6 +12,7 @@ use crate::mtp_serve::split_depth::{
 use crate::mtp_serve::{NamedSpecGraph, RoundPlan, SpeculativeCatalog};
 
 pub(crate) mod sa_pinned_upload;
+mod shadow_masks;
 
 /// Phase-2 execution context for a [`DpEpStepKind::HeteroSplit`] wave on a
 /// `SplitVerify` rank: Phase 1 launches `packed-proposal` homogeneously across
@@ -559,7 +560,7 @@ impl Serving {
 /// extension after Phase-1 shadow `catch_up`.
 #[inline]
 fn lane_mask_may_allow_sa(live: &Live, committed_len: usize) -> bool {
-    let Some(mask) = live.native.as_ref().and_then(|n| n.mask.as_deref()) else {
+    let Some(mask) = live.packed_mask() else {
         return true;
     };
     mask.may_allow_sa(committed_len)
@@ -575,7 +576,7 @@ fn lane_mask_sa_policy(
     live: &Live,
     committed_len: usize,
 ) -> crate::mtp_serve::sa_tail::SaMaskPolicy<'_> {
-    let Some(mask) = live.native.as_ref().and_then(|n| n.mask.as_deref()) else {
+    let Some(mask) = live.packed_mask() else {
         return crate::mtp_serve::sa_tail::SaMaskPolicy::Unmasked;
     };
     mask.sa_midpoint_policy(committed_len)
@@ -1335,12 +1336,9 @@ impl Serving {
                 .get(idx)
                 .context("out-of-range submitted mask lane")?
                 .lane;
-            if let Some(mask) = live
-                .native
-                .as_mut()
-                .and_then(|native| native.mask.as_deref_mut())
-            {
-                masks.catch_up_lane((live.slot, lane.generation), &lane.text, mask)?;
+            let live_slot = live.slot;
+            if let Some(mask) = live.packed_mask_mut() {
+                masks.catch_up_lane((live_slot, lane.generation), &lane.text, mask)?;
             }
         }
         Ok(())
@@ -1351,8 +1349,7 @@ impl Serving {
             && proposal_plan.submitted.iter().any(|&idx| {
                 group
                     .get(idx)
-                    .and_then(|live| live.native.as_ref())
-                    .and_then(|native| native.mask.as_deref())
+                    .and_then(Live::packed_mask)
                     .is_some_and(super::packed_mask::MaskLane::is_active)
             })
     }
@@ -1401,16 +1398,12 @@ impl Serving {
                     )),
                 );
             };
-            let Some(mask) = live
-                .native
-                .as_mut()
-                .and_then(|native| native.mask.as_deref_mut())
-                .filter(|lane| lane.is_active())
-            else {
+            let live_slot = live.slot;
+            let Some(mask) = live.packed_mask_mut().filter(|lane| lane.is_active()) else {
                 continue;
             };
             let lane = &serving_lane.lane;
-            if let Err(err) = masks.catch_up_lane((live.slot, lane.generation), &lane.text, mask) {
+            if let Err(err) = masks.catch_up_lane((live_slot, lane.generation), &lane.text, mask) {
                 return (true, PreLaunchMaskPrepare::Failed(err));
             }
             let limit = proposal_plan
@@ -1471,10 +1464,7 @@ impl Serving {
                     limit,
                     identity: (live.slot, lane.generation),
                     text: &lane.text,
-                    lane: live
-                        .native
-                        .as_mut()
-                        .and_then(|native| native.mask.as_deref_mut()),
+                    lane: live.packed_mask_mut(),
                 }])
             }
             submitted => {
@@ -1502,10 +1492,7 @@ impl Serving {
                                     .min(cap),
                                 identity: (live.slot, lane.generation),
                                 text: &lane.text,
-                                lane: live
-                                    .native
-                                    .as_mut()
-                                    .and_then(|native| native.mask.as_deref_mut()),
+                                lane: live.packed_mask_mut(),
                             };
                         }
                     } else {
@@ -1514,12 +1501,7 @@ impl Serving {
                             Option<&mut super::packed_mask::MaskLane>,
                         )>; INLINE_SPLIT_LANES] = [const { None }; INLINE_SPLIT_LANES];
                         for (dst, live) in live_slots.iter_mut().zip(group.iter_mut()) {
-                            *dst = Some((
-                                live.slot,
-                                live.native
-                                    .as_mut()
-                                    .and_then(|native| native.mask.as_deref_mut()),
-                            ));
+                            *dst = Some((live.slot, live.packed_mask_mut()));
                         }
                         for (row, &idx) in submitted.iter().enumerate() {
                             let (slot, mask) = live_slots
@@ -1551,10 +1533,7 @@ impl Serving {
                                     .min(cap),
                                 identity: (live.slot, lane.generation),
                                 text: &lane.text,
-                                lane: live
-                                    .native
-                                    .as_mut()
-                                    .and_then(|native| native.mask.as_deref_mut()),
+                                lane: live.packed_mask_mut(),
                             });
                         }
                     } else {
@@ -1562,14 +1541,7 @@ impl Serving {
                             Option<(i64, Option<&mut super::packed_mask::MaskLane>)>,
                         > = group
                             .iter_mut()
-                            .map(|live| {
-                                Some((
-                                    live.slot,
-                                    live.native
-                                        .as_mut()
-                                        .and_then(|native| native.mask.as_deref_mut()),
-                                ))
-                            })
+                            .map(|live| Some((live.slot, live.packed_mask_mut())))
                             .collect();
                         for (row, &idx) in submitted.iter().enumerate() {
                             let (slot, mask) = live_slots
@@ -1626,6 +1598,8 @@ impl Serving {
             );
         }
         self.last_split_round = None;
+        let feedback_confidence_rows = proposal.graph.batch.max(1);
+        let feedback_survival_rows = crate::session::feedback_row_bound_for_slots(slots);
         let t_round = std::time::Instant::now();
         // The world-elected seed already contains this owner's compact
         // submission and its legal ceilings. Do not widen it at the midpoint.
@@ -1849,6 +1823,8 @@ impl Serving {
                 packed_epoch: u64,
                 report_frame: usize,
                 completion_rows: crate::session::CompletionRows,
+                feedback_confidence_rows: usize,
+                feedback_survival_rows: usize,
                 seq: i64,
                 trace_step: i64,
                 prepare_next: bool,
@@ -2112,18 +2088,24 @@ impl Serving {
                     }
                     let handoff = self.serving.hand_off_publications(self.group);
                     self.serving.acct(RoundSpan::Successor);
-                    let successor = if self.prepare_next {
-                        self.serving.prepare_wide_window(self.group, self.lanes)
-                    } else {
-                        Ok(())
-                    };
-                    self.serving.acct(RoundSpan::ReadEnqueue);
-                    let verify_ahead = self.serving.enqueue_split_verify_reads_with_confidence(
-                        self.report_frame,
-                        self.completion_rows,
-                        self.read_conf_after,
-                        self.want_survival,
+                    let successor = self.serving.prepare_wave_successor(
+                        self.prepare_next,
+                        self.group,
+                        self.lanes,
+                        self.proposal_plan,
+                        self.proposal,
                     );
+                    self.serving.acct(RoundSpan::ReadEnqueue);
+                    let verify_ahead = self
+                        .serving
+                        .enqueue_split_verify_reads_with_confidence_bounded(
+                            self.report_frame,
+                            self.completion_rows,
+                            self.read_conf_after,
+                            self.want_survival,
+                            self.feedback_confidence_rows,
+                            self.feedback_survival_rows,
+                        );
                     let host_return_shadow = self.serving.enqueue_host_return_shadow(
                         u64::try_from(self.trace_step.saturating_add(1)).unwrap_or(0),
                     );
@@ -2210,6 +2192,8 @@ impl Serving {
                 packed_epoch,
                 report_frame: report.frame,
                 completion_rows,
+                feedback_confidence_rows,
+                feedback_survival_rows,
                 seq,
                 trace_step,
                 prepare_next,
@@ -2301,10 +2285,11 @@ impl Serving {
             {
                 self.spec_boundary_waits.readbacks =
                     self.spec_boundary_waits.readbacks.saturating_add(1);
-                match self.wave_ahead.read_confidence_into_buf(
+                match self.wave_ahead.read_confidence_into_buf_rows(
                     &self.s,
                     report.frame,
                     proposal.graph.drafts,
+                    feedback_confidence_rows,
                 ) {
                     Ok(present) => present,
                     Err(error) => {
@@ -2438,9 +2423,18 @@ impl Serving {
         });
         let read_conf = conf_plan.read_conf_midpoint;
         let read_conf_post_verify = conf_plan.read_conf_post_verify;
+        let early_cap = self.compute_early_split_mask_cap(
+            proposal,
+            &plan.named,
+            &proposal_plan,
+            settled_verify_ref,
+            confidence_verifiers,
+            dp_ep_midpoint,
+            hetero_phase2.is_some(),
+        );
         self.acct(RoundSpan::ReadEnqueue);
         let conf_ahead = if read_conf {
-            self.enqueue_split_confidence_reads(report.frame)
+            self.enqueue_split_confidence_reads_rows(report.frame, feedback_confidence_rows)
         } else {
             Ok(())
         };
@@ -2489,8 +2483,45 @@ impl Serving {
                 sa_verify_width,
             );
         }
+        let clamp_after_verify = self.packed_masks.is_some()
+            && early_cap.is_none()
+            && self.has_active_split_mask(&proposal_plan, group);
+        let mut shadow_mask_res = Some(shadow_mask_res);
+        let mut early_mask_uploaded = false;
+        let mut late_mask_rows: Option<shadow_masks::RowSelection> = None;
+        let mut early_mask_shadow: Option<Result<()>> = None;
+        if self.packed_masks.is_some() && !clamp_after_verify {
+            let cap = early_cap.unwrap_or(proposal.graph.width);
+            let early = shadow_masks::early_split_mask_rows(&proposal_plan, group, cap);
+            if early.any() {
+                let prep = shadow_mask_res.take().unwrap();
+                late_mask_rows = Some(early.invert());
+                let res = prep.and_then(|()| {
+                    self.publish_split_masks_selected(
+                        &proposal_plan,
+                        lanes,
+                        group,
+                        cap,
+                        early.as_slice(),
+                    )
+                });
+                match res {
+                    Ok(uploaded) => {
+                        early_mask_uploaded = uploaded;
+                        early_mask_shadow = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        // Fail-closed: treat an errored shadow upload as
+                        // potentially dirty on `self.stream`.
+                        early_mask_uploaded = true;
+                        early_mask_shadow = Some(Err(err));
+                    }
+                }
+            }
+        }
         self.acct(RoundSpan::Sync);
-        let prop_single_stream = read_conf
+        let prop_single_stream = !early_mask_uploaded
+            && read_conf
             && conf_ahead.is_ok()
             && self.readback_stream != self.stream
             && self.s.capture.is_none();
@@ -2535,6 +2566,11 @@ impl Serving {
             self.spec_boundary_waits.serving_syncs.saturating_add(1);
         if prop_waited.is_err() {
             self.wave_resident.invalidate();
+            if early_mask_uploaded {
+                if let Some(masks) = self.packed_masks.as_mut() {
+                    masks.abort_shadow_publish();
+                }
+            }
             settle_staged_wave_upload(staged_upload, false);
         } else {
             settle_staged_wave_upload(staged_upload, true);
@@ -2549,49 +2585,26 @@ impl Serving {
         handoff?;
         let draft_us = u64::try_from(t_phase1.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-        // Only defer an active mask row past agreement when a reachable
-        // verifier rung can actually clamp how much of the proposal needs
-        // masking. On DP-EP midpoint waves, rungs strictly below this rank's
-        // host-known first-draft floor (`submitted + count(ceiling > 1)`) are
-        // unreachable (`DpEpSplitWorldController::elect` prunes them and
-        // fallback selects `max_packed`), and no lane on this rank can exceed
-        // its own staged `max_lane_ceiling`.
         let t_mid = std::time::Instant::now();
-        let submitted = proposal_plan.submitted.len();
-        let early_cap = if let Some(v) = settled_verify_ref {
-            Some(mask_positions(v, submitted))
-        } else {
-            match confidence_verifiers {
-                Some(v) if dp_ep_midpoint && hetero_phase2.is_none() => {
-                    let mut local_floor = submitted;
-                    let mut max_lane_ceiling = 1usize;
-                    for &idx in &proposal_plan.submitted {
-                        let c = proposal_plan
-                            .lengths
-                            .get(idx)
-                            .copied()
-                            .flatten()
-                            .unwrap_or(1)
-                            .max(1);
-                        local_floor = local_floor.saturating_add(usize::from(c > 1));
-                        max_lane_ceiling = max_lane_ceiling.max(c);
-                    }
-                    common_mask_positions_from(
-                        v,
-                        local_floor,
-                        submitted,
-                        max_lane_ceiling.min(proposal.graph.width),
-                    )
-                }
-                Some(v) => common_mask_positions(v, submitted, proposal.graph.width),
-                None => Some(mask_positions(&plan.named, submitted)),
-            }
-        };
-        let clamp_after_verify =
-            early_cap.is_none() && self.has_active_split_mask(&proposal_plan, group);
-        let mut shadow_mask_res = Some(shadow_mask_res);
         let early_mask_res = if clamp_after_verify {
             None
+        } else if let Some(early_res) = early_mask_shadow {
+            let res = early_res.and_then(|()| {
+                let Some(late) = late_mask_rows.as_ref() else {
+                    return Ok(());
+                };
+                if late.any() {
+                    self.publish_split_masks_selected(
+                        &proposal_plan,
+                        lanes,
+                        group,
+                        early_cap.unwrap_or(proposal.graph.width),
+                        late.as_slice(),
+                    )?;
+                }
+                Ok(())
+            });
+            Some(res)
         } else {
             Some(shadow_mask_res.take().unwrap().and_then(|()| {
                 self.publish_split_masks(
@@ -2605,10 +2618,11 @@ impl Serving {
         let mut have_confidence = if read_conf {
             self.spec_boundary_waits.readbacks =
                 self.spec_boundary_waits.readbacks.saturating_add(1);
-            match self.wave_ahead.read_confidence_into_buf(
+            match self.wave_ahead.read_confidence_into_buf_rows(
                 &self.s,
                 report.frame,
                 proposal.graph.drafts,
+                feedback_confidence_rows,
             ) {
                 Ok(present) => present,
                 Err(error) => {
@@ -2790,7 +2804,7 @@ impl Serving {
                 &proposal_plan,
                 lanes,
                 group,
-                mask_positions(chosen_verify, submitted),
+                mask_positions(chosen_verify, proposal_plan.submitted.len()),
             )?;
         }
 
@@ -2919,24 +2933,19 @@ impl Serving {
                 false,
             );
         }
-        // Overlap the next boundary's world board + split proposal host frame
-        // build (`stage_window_frame` resolves the split proposal plan) while
-        // phase-2 `packed-verify` executes on the device, matching
-        // `stage_spec_wave` (#1080 / wide successor).
+        // Predict the next proposal, not the verifier's SA-adjusted lengths.
         self.acct(RoundSpan::Successor);
-        let successor = if prepare_next {
-            self.prepare_wide_window(group, lanes)
-        } else {
-            Ok(())
-        };
+        let successor = self.prepare_wave_successor(prepare_next, group, lanes, plan, proposal);
         self.acct(RoundSpan::ReadEnqueue);
         let completion_rows =
             crate::session::CompletionRows::submitted(&verify_plan.submitted, slots);
-        let verify_ahead = self.enqueue_split_verify_reads_with_confidence(
+        let verify_ahead = self.enqueue_split_verify_reads_with_confidence_bounded(
             report.frame,
             completion_rows,
             read_conf_post_verify,
             want_feedback && chosen_verify.graph.width > 1,
+            feedback_confidence_rows,
+            feedback_survival_rows,
         );
         // Overlap one bounded host-tier KV restore slice on `write_stream`
         // behind Phase 2 `packed-verify` compute; fenced unconditionally right
@@ -3038,8 +3047,12 @@ impl Serving {
             draft_us,
             hetero_phase2,
             |s| {
-                s.wave_ahead
-                    .read_confidence_into_buf(&s.s, report.frame, proposal.graph.drafts)
+                s.wave_ahead.read_confidence_into_buf_rows(
+                    &s.s,
+                    report.frame,
+                    proposal.graph.drafts,
+                    feedback_confidence_rows,
+                )
             },
         ) {
             have_confidence = present;
@@ -3458,11 +3471,13 @@ impl Serving {
                 || self.is_leader()
                 || crate::rank_group::installed_ref().is_none();
             self.acct(RoundSpan::ReadEnqueue);
-            let verify_ahead = self.enqueue_split_verify_reads_with_confidence(
+            let verify_ahead = self.enqueue_split_verify_reads_with_confidence_bounded(
                 frame,
                 crate::session::CompletionRows::one(0),
                 read_conf,
                 chosen_verify.graph.width > 1,
+                1,
+                1,
             );
             self.acct(RoundSpan::Sync);
             let verify_single_stream = verify_ahead.is_ok()
@@ -3502,12 +3517,13 @@ impl Serving {
             let conf_values = if read_conf {
                 let source =
                     crate::session::FeedbackSource::Ahead(self.wave_ahead.confidence_ahead());
-                match crate::session::read_proposal_confidence_from(
+                match crate::session::read_proposal_confidence_from_rows(
                     &self.s,
                     frame,
                     0,
                     proposal.graph.drafts,
                     source,
+                    1,
                 ) {
                     Ok(values) => Some(values),
                     Err(error) => {
@@ -3631,7 +3647,7 @@ impl Serving {
             || crate::rank_group::installed_ref().is_none();
         self.acct(RoundSpan::ReadEnqueue);
         let conf_ahead = if read_conf {
-            self.enqueue_split_confidence_reads(frame)
+            self.enqueue_split_confidence_reads_rows(frame, 1)
         } else {
             Ok(())
         };
@@ -3720,12 +3736,13 @@ impl Serving {
         };
         let conf_values = if read_conf {
             let source = crate::session::FeedbackSource::Ahead(self.wave_ahead.confidence_ahead());
-            match crate::session::read_proposal_confidence_from(
+            match crate::session::read_proposal_confidence_from_rows(
                 &self.s,
                 frame,
                 0,
                 proposal.graph.drafts,
                 source,
+                1,
             ) {
                 Ok(values) => Some(values),
                 Err(error) => {
@@ -3839,10 +3856,11 @@ impl Serving {
         let gate_ns = self.timeline_gate_ns.get();
         let events_ok = self.timeline_events_ok.get();
         self.acct(RoundSpan::ReadEnqueue);
-        let verify_ahead = self.enqueue_split_verify_reads(
+        let verify_ahead = self.enqueue_split_verify_reads_bounded(
             frame,
             crate::session::CompletionRows::one(0),
             chosen_verify.graph.width > 1,
+            1,
         );
         self.acct(RoundSpan::Sync);
         let verify_single_stream =
@@ -3973,7 +3991,7 @@ impl Serving {
         self.spec_boundary_waits.readbacks = self.spec_boundary_waits.readbacks.saturating_add(1);
         match self
             .wave_ahead
-            .read_confidence_into_buf(&self.s, frame, drafts)
+            .read_confidence_into_buf_rows(&self.s, frame, drafts, 1)
         {
             Ok(present) => present,
             Err(error) => {

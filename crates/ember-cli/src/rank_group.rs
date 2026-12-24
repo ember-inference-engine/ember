@@ -28,12 +28,16 @@ use crate::mtp_serve::{DpEpSplitMidpointState, SpecSampler};
 
 mod abort;
 mod batch_prep;
+pub(crate) mod continuation_clock;
 pub(crate) mod cp_prefill;
 mod decode;
 mod dp_ep_decode;
 pub(crate) mod dp_ep_prefill;
 pub(crate) mod duration_cache;
+mod duration_staging;
 mod split_grammar;
+
+use self::duration_staging::PendingDurationSlot;
 
 pub(crate) use self::batch_prep::{
     BatchPrepCache, BatchPrepGuard, BatchPrepTicket, OwnedBatchPrepGuard, SharedBatchPrep,
@@ -44,8 +48,8 @@ use dp_ep_decode::{decide_dp_ep_decode_step, DecodeTurn};
 #[cfg(test)]
 use dp_ep_prefill::ep_single_strip;
 use dp_ep_prefill::{
-    should_accept_coexec_prefill, try_decide_coexec_prefill, try_decide_hetero_packed_prefill,
-    try_decide_hetero_prefill, EpStripPolicy,
+    should_accept_coexec_prefill, try_decide_coexec_packed_prefill, try_decide_coexec_prefill,
+    try_decide_hetero_packed_prefill, try_decide_hetero_prefill, EpStripPolicy,
 };
 
 static INSTALLED: OnceLock<Arc<RankWorld>> = OnceLock::new();
@@ -279,6 +283,7 @@ pub(crate) struct RankWorld {
     /// bound) used to compute `HeteroSplit` sibling prefill makespan floors and
     /// fallback verifier timings without cross-rank mid-wave sync.
     dp_ep_graph_durations: Arc<Mutex<DpEpGraphDurationTracker>>,
+    dp_ep_staged_durations: Arc<[PendingDurationSlot]>,
     pub(crate) dp_ep_split: DpEpSplitMidpointState,
     /// One-package dual-mode (`TP-Attention + EP-MoE` narrow ↔ `DP-Attention + EP-MoE`
     /// wide) hysteresis state, narrow catalog, and cross-rank peer memory table.
@@ -288,6 +293,7 @@ pub(crate) struct RankWorld {
     /// In-process 4-rank coordinator and `Live` mailbox for sub-millisecond
     /// PCIe P2P live Wide lane rebalancing (`david/ember#2334`).
     wide_rebalance: Arc<crate::serve::dp_ep_wave::WideRebalanceWorld>,
+    pub(crate) continuation_clock: Arc<continuation_clock::WorldContinuationClock>,
     gate_timeout: Duration,
 }
 
@@ -413,28 +419,27 @@ impl DpEpPackedPrefill {
 /// until a homogeneous sample arrives.
 #[derive(Default)]
 pub(crate) struct DpEpGraphDurationTracker {
-    homog_ema_us: std::collections::HashMap<String, f64>,
-    hetero_min_us: std::collections::HashMap<String, u64>,
+    /// `(homog_ema_us, homog_observed_at_secs)` stored together so steady-state
+    /// updates mutate in place with zero heap `String` allocations and one
+    /// `HashMap` lookup.
+    homog_entries: std::collections::HashMap<String, (f64, u64)>,
+    /// `(hetero_min_us, hetero_observed_at_secs)` tracked independently of
+    /// `homog_entries` so a live homogeneous sample never re-dates a disk-seeded
+    /// `hetero_min_us` (and vice versa), and slower hetero samples never refresh
+    /// the retained minimum's timestamp.
+    hetero_entries: std::collections::HashMap<String, (u64, u64)>,
     live_observations: u64,
-    /// Unix observation timestamp (seconds) per graph for `homog_ema_us`,
-    /// stamped when the live homogeneous sample is recorded (or preserved from
-    /// disk on import) so long process uptime or partial refreshes never
-    /// silently extend 7-day TTLs.
-    homog_observed_at_secs: std::collections::HashMap<String, u64>,
-    /// Unix observation timestamp (seconds) per graph for `hetero_min_us`,
-    /// tracked independently of `homog_observed_at_secs` so a live homogeneous
-    /// sample never re-dates a disk-seeded `hetero_min_us` (and vice versa).
-    /// Records the age of the retained minimum upper bound (`us <= best`), so
-    /// slower-than-best heterogeneous samples do not extend its TTL.
-    hetero_observed_at_secs: std::collections::HashMap<String, u64>,
     coexec_ctx_ema: dp_ep_prefill::CoexecContextEmaTable,
+    /// Optional cache-line-padded per-rank lock-free duration staging slots
+    /// owned by [`RankWorld`] and drained before any tracker read/mutation.
+    staged_durations: Option<Arc<[PendingDurationSlot]>>,
 }
 
 impl std::fmt::Debug for DpEpGraphDurationTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DpEpGraphDurationTracker")
-            .field("homog", &self.homog_ema_us.len())
-            .field("hetero", &self.hetero_min_us.len())
+            .field("homog", &self.homog_entries.len())
+            .field("hetero", &self.hetero_entries.len())
             .finish()
     }
 }
@@ -457,35 +462,31 @@ impl DpEpGraphDurationTracker {
         self.live_observations = self.live_observations.saturating_add(1);
         if homogeneous {
             let sample = us as f64;
-            match self.homog_ema_us.get_mut(graph) {
-                Some(ema) => *ema = *ema * 0.75 + sample * 0.25,
+            match self.homog_entries.get_mut(graph) {
+                Some((ema, observed)) => {
+                    *ema = *ema * 0.75 + sample * 0.25;
+                    *observed = observed_at_secs;
+                }
                 None => {
-                    self.homog_ema_us.insert(graph.to_owned(), sample);
+                    self.homog_entries
+                        .insert(graph.to_owned(), (sample, observed_at_secs));
                 }
             }
-            self.homog_observed_at_secs
-                .insert(graph.to_owned(), observed_at_secs);
         } else {
-            let updated_min = match self.hetero_min_us.get_mut(graph) {
-                Some(best) => {
+            match self.hetero_entries.get_mut(graph) {
+                Some((best, observed)) => {
+                    // Only refresh `hetero_observed_at_secs` when the stored
+                    // minimum is established or confirmed (`us <= best`); a
+                    // slower sample leaves the earlier minimum and timestamp.
                     if us <= *best {
                         *best = us;
-                        true
-                    } else {
-                        false
+                        *observed = observed_at_secs;
                     }
                 }
                 None => {
-                    self.hetero_min_us.insert(graph.to_owned(), us);
-                    true
+                    self.hetero_entries
+                        .insert(graph.to_owned(), (us, observed_at_secs));
                 }
-            };
-            // Only refresh `hetero_observed_at_secs` when the stored minimum is
-            // established or confirmed (`us <= best`); a slower sample leaves
-            // the earlier minimum in place along with its original timestamp.
-            if updated_min {
-                self.hetero_observed_at_secs
-                    .insert(graph.to_owned(), observed_at_secs);
             }
         }
     }
@@ -497,17 +498,20 @@ impl DpEpGraphDurationTracker {
     }
 
     pub(crate) fn duration_us(&self, graph: &str) -> Option<u64> {
-        if let Some(&ema) = self.homog_ema_us.get(graph) {
+        if let Some(&(ema, _)) = self.homog_entries.get(graph) {
             let v = ema.round().max(1.0) as u64;
             return (v > 0).then_some(v);
         }
-        self.hetero_min_us.get(graph).copied().filter(|&v| v > 0)
+        self.hetero_entries
+            .get(graph)
+            .map(|&(v, _)| v)
+            .filter(|&v| v > 0)
     }
 
     pub(crate) fn homog_duration_us(&self, graph: &str) -> Option<u64> {
-        self.homog_ema_us
+        self.homog_entries
             .get(graph)
-            .map(|&ema| ema.round().max(1.0) as u64)
+            .map(|&(ema, _)| ema.round().max(1.0) as u64)
             .filter(|&v| v > 0)
     }
 
@@ -530,9 +534,7 @@ impl DpEpGraphDurationTracker {
             .or_else(|| self.duration_us(graph))
     }
 
-    pub(super) fn coexec_ctx_snapshot(
-        &self,
-    ) -> [[[Option<u64>; dp_ep_prefill::COEXEC_CTX_BUCKETS]; 4]; 2] {
+    pub(super) fn coexec_ctx_snapshot(&self) -> dp_ep_prefill::CoexecContextTable<u64> {
         self.coexec_ctx_ema.snapshot()
     }
 
@@ -548,43 +550,34 @@ impl DpEpGraphDurationTracker {
         ttl_secs: u64,
     ) -> Vec<duration_cache::CachedGraphDuration> {
         let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for k in self.homog_ema_us.keys() {
+        for k in self.homog_entries.keys() {
             names.insert(k.as_str());
         }
-        for k in self.hetero_min_us.keys() {
+        for k in self.hetero_entries.keys() {
             names.insert(k.as_str());
         }
         names
             .into_iter()
             .filter_map(|graph| {
                 let (homog_ema_us, homog_observed_at_secs) = self
-                    .homog_ema_us
+                    .homog_entries
                     .get(graph)
                     .copied()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round().max(1.0) as u64)
-                    .zip(
-                        self.homog_observed_at_secs
-                            .get(graph)
-                            .copied()
-                            .filter(|&ts| {
-                                duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
-                            }),
-                    )
-                    .map_or((None, None), |(v, ts)| (Some(v), Some(ts)));
+                    .filter(|&(v, ts)| {
+                        v.is_finite()
+                            && v > 0.0
+                            && duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
+                    })
+                    .map_or((None, None), |(v, ts)| {
+                        (Some(v.round().max(1.0) as u64), Some(ts))
+                    });
                 let (hetero_min_us, hetero_observed_at_secs) = self
-                    .hetero_min_us
+                    .hetero_entries
                     .get(graph)
                     .copied()
-                    .filter(|&v| v > 0)
-                    .zip(
-                        self.hetero_observed_at_secs
-                            .get(graph)
-                            .copied()
-                            .filter(|&ts| {
-                                duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
-                            }),
-                    )
+                    .filter(|&(v, ts)| {
+                        v > 0 && duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
+                    })
                     .map_or((None, None), |(v, ts)| (Some(v), Some(ts)));
                 // Conservative combined timestamp for legacy v1 readers.
                 let observed_at_secs = match (homog_observed_at_secs, hetero_observed_at_secs) {
@@ -621,24 +614,24 @@ impl DpEpGraphDurationTracker {
             }
             let mut updated = false;
             if let Some(homog) = entry.homog_ema_us.filter(|&v| v > 0) {
-                if !self.homog_ema_us.contains_key(&entry.graph) {
+                if !self.homog_entries.contains_key(&entry.graph) {
                     let ts = entry
                         .homog_observed_at_secs
                         .or(entry.observed_at_secs)
                         .unwrap_or(fallback_saved_at_secs);
-                    self.homog_ema_us.insert(entry.graph.clone(), homog as f64);
-                    self.homog_observed_at_secs.insert(entry.graph.clone(), ts);
+                    self.homog_entries
+                        .insert(entry.graph.clone(), (homog as f64, ts));
                     updated = true;
                 }
             }
             if let Some(hetero) = entry.hetero_min_us.filter(|&v| v > 0) {
-                if !self.hetero_min_us.contains_key(&entry.graph) {
+                if !self.hetero_entries.contains_key(&entry.graph) {
                     let ts = entry
                         .hetero_observed_at_secs
                         .or(entry.observed_at_secs)
                         .unwrap_or(fallback_saved_at_secs);
-                    self.hetero_min_us.insert(entry.graph.clone(), hetero);
-                    self.hetero_observed_at_secs.insert(entry.graph.clone(), ts);
+                    self.hetero_entries
+                        .insert(entry.graph.clone(), (hetero, ts));
                     updated = true;
                 }
             }
@@ -841,10 +834,9 @@ pub(crate) struct DpEpRankStepReport {
     /// heterogeneous waves (`0` = disabled), stamped by
     /// [`RankWorld::dp_ep_agree_step`] from `world.parallelism()`.
     pub(crate) ep_tbo_hetero_recv_tokens: usize,
-    /// Wide DP-EP co-execution prefill candidates (`coexec_prefill{T}[-no-mtp]`,
-    /// `recipes#196`) for non-terminal encoder-only lanes that can overlap with
-    /// sibling `Decode` / `SpecWidthOne` / `SplitVerify` ranks under single-strip
-    /// `FullMainOnly` collective symmetry.
+    /// Single-strip `FullMainOnly` alternatives for overlap with sibling decode:
+    /// non-sampling `coexec_prefill` chunks and entire sampling
+    /// `coexec_terminal_prefill` tails. Both traverse all main layers.
     pub(crate) coexec_prefill_candidates: Vec<DpEpPrefillCandidate>,
     /// Per-candidate wait-step ages aligned 1:1 with `coexec_prefill_candidates`.
     pub(crate) coexec_prefill_candidate_waits: Vec<u32>,
@@ -855,7 +847,7 @@ pub(crate) struct DpEpRankStepReport {
     /// strips per MoE layer (`0` = disabled), stamped by
     /// [`RankWorld::dp_ep_agree_step`] from `world.parallelism()`.
     pub(crate) ep_prefill_tbo_min_tokens: usize,
-    /// Maximum local token capacity for wide `coexec_prefill{T}` graphs
+    /// Maximum local token capacity for both co-execution prefill families
     /// (`0` = disabled), stamped by [`RankWorld::dp_ep_agree_step`] from
     /// `world.parallelism()`.
     pub(crate) ep_coexec_prefill_max_tokens: usize,
@@ -883,6 +875,9 @@ pub(crate) struct DpEpRankStepReport {
     pub(crate) cp4_prefill_candidates: Vec<DpEpPrefillCandidate>,
     /// Non-terminal `DP2-CP2-EP4` prefill candidates (`cp2_prefill{T}[-no-mtp]`).
     pub(crate) cp2_prefill_candidates: Vec<DpEpPrefillCandidate>,
+    /// Out-of-line full-main CP2 (`coexec_cp2_prefill*`) offers and helper
+    /// catalog (`None` when the package declares no `coexec_cp2` graphs).
+    pub(crate) coexec_cp2: Option<Box<cp_prefill::DpEpCoexecCp2Report>>,
     pub(crate) cp_warm_helper_vram_pages: usize,
     /// Per-candidate warm-prefix VRAM pages needed on each helper rank, aligned
     /// 1-to-1 with `cp4_prefill_candidates` (`0` = cold or already mirrored).
@@ -1017,7 +1012,7 @@ pub(crate) struct DpEpStepDecision {
     /// `kind == DpEpStepKind::HeteroSplit`; `None` for all other steps.
     pub(crate) hetero_split: Option<Box<HeteroSplitPhasePlan>>,
     /// World-agreed `CP4-EP4` / `DP2-CP2-EP4` context-parallel prefill wave plan
-    /// (`kind == DpEpStepKind::Prefill`, `None` for non-CP steps).
+    /// (`Prefill` or one pair of a `HeteroMain` step; `None` for non-CP steps).
     pub(crate) cp_prefill: Option<Box<cp_prefill::CpWavePlan>>,
 }
 
@@ -1250,6 +1245,7 @@ impl DpEpAtomicTelemetry {
             if matches!(
                 action,
                 DpEpRankAction::Prefill(g) if crate::prefill_policy::is_coexec_prefill(g)
+                    || crate::prefill_policy::is_coexec_cp2_prefill(g)
             ) {
                 coexec_owners += 1;
                 coexec_tokens =
@@ -1507,27 +1503,46 @@ fn decide_dp_ep_prefill_step(
             crate::prefill_policy::is_terminal_prefill(graph)
         }
     };
-    let elected_is_two_strip = match &elected {
+    // Native single-strip terminals already overlap decode. A clamped native
+    // terminal may have no mixed strip at all; only a signed terminal offer
+    // opens that additional path, never a legacy prefix alone.
+    let needs_coexec = match &elected {
         crate::dp_ep_schedule::ElectedDpEpPrefill::Single {
             graph, capacity, ..
-        } => strip_policy.prefill_strips_for_graph(graph, *capacity) == Some(2),
+        } => {
+            !elected_is_full_main
+                || match strip_policy.prefill_strips_for_graph(graph, *capacity) {
+                    Some(2) => true,
+                    None => reports.iter().any(|r| {
+                        r.coexec_prefill_candidates
+                            .iter()
+                            .any(|c| crate::prefill_policy::is_coexec_terminal_prefill(&c.graph))
+                    }),
+                    _ => false,
+                }
+        }
         crate::dp_ep_schedule::ElectedDpEpPrefill::Packed { graph, .. } => {
-            let cap = reports
-                .iter()
-                .find_map(|r| {
-                    r.packed_prefill
-                        .as_ref()
-                        .filter(|p| p.graph == *graph)
-                        .map(|p| p.capacity as usize)
-                        .or_else(|| {
-                            r.packed_prefill_candidates
-                                .iter()
-                                .find(|p| p.graph == *graph)
-                                .map(|p| p.capacity)
-                        })
+            let elected_cap = reports.iter().find_map(|r| {
+                r.packed_prefill
+                    .as_ref()
+                    .filter(|p| p.graph == *graph)
+                    .map(|p| p.capacity as usize)
+                    .or_else(|| {
+                        r.packed_prefill_candidates
+                            .iter()
+                            .find(|c| c.graph == *graph)
+                            .map(|c| c.capacity)
+                    })
+            });
+            elected_cap.is_none_or(|cap| {
+                !elected_is_full_main
+                    || strip_policy.prefill_strips_for_graph(graph, cap) != Some(1)
+            }) && reports.iter().any(|r| {
+                r.packed_prefill_candidates.iter().any(|c| {
+                    crate::prefill_policy::is_coexec_packed_terminal_prefill(&c.graph)
+                        && strip_policy.prefill_strips_for_graph(&c.graph, c.capacity) == Some(1)
                 })
-                .unwrap_or_else(|| crate::serve::dp_ep_wave::parse_prefill_capacity(graph));
-            strip_policy.prefill_strips_for_graph(graph, cap) == Some(2)
+            })
         }
     };
     let has_coexec_decode_partner = crate::dp_ep_schedule::has_runnable_decode(reports)
@@ -1538,10 +1553,22 @@ fn decide_dp_ep_prefill_step(
                         .as_ref()
                         .is_some_and(|v| !v.is_empty()))
         });
-    if matches!(
-        elected,
-        crate::dp_ep_schedule::ElectedDpEpPrefill::Single { .. }
-    ) && (!elected_is_full_main || elected_is_two_strip)
+    let mixed_pair = if has_coexec_decode_partner && hetero_cap > 0 {
+        cp_prefill::try_decide_coexec_cp2(
+            reports,
+            &elected,
+            hetero.as_ref(),
+            generation,
+            world_step,
+            hetero_cap,
+            strip_policy,
+        )
+    } else {
+        None
+    };
+    if let Some(pair) = mixed_pair {
+        hetero = Some(pair);
+    } else if needs_coexec
         && hetero_cap > 0
         && strip_policy.ep_coexec_prefill_max_tokens > 0
         && has_coexec_decode_partner
@@ -1572,14 +1599,29 @@ fn decide_dp_ep_prefill_step(
                                 .is_some_and(|v| !v.is_empty()))))
         });
         if has_zero_live_decode_sibling {
-            if let Some((coexec_elected, coexec_base)) = try_decide_coexec_prefill(
-                reports,
-                enc_live,
-                generation,
-                world_step,
-                hetero_cap,
-                strip_policy,
-            ) {
+            let coexec_candidate = match &elected {
+                crate::dp_ep_schedule::ElectedDpEpPrefill::Single { .. } => {
+                    try_decide_coexec_prefill(
+                        reports,
+                        enc_live,
+                        generation,
+                        world_step,
+                        hetero_cap,
+                        strip_policy,
+                    )
+                }
+                crate::dp_ep_schedule::ElectedDpEpPrefill::Packed { .. } => {
+                    try_decide_coexec_packed_prefill(
+                        reports,
+                        enc_live,
+                        generation,
+                        world_step,
+                        hetero_cap,
+                        strip_policy,
+                    )
+                }
+            };
+            if let Some((coexec_elected, coexec_base)) = coexec_candidate {
                 let coexec_upgraded = split_grammar::try_upgrade_hetero_to_split(
                     reports,
                     &coexec_elected,
@@ -1711,6 +1753,15 @@ fn decide_dp_ep_prefill_step(
 }
 
 pub(crate) fn decide_dp_ep_step(reports: &[DpEpRankStepReport]) -> DpEpStepDecision {
+    if let Some(tracker) = reports
+        .iter()
+        .find_map(|r| r.dp_ep_graph_durations.as_ref())
+    {
+        let mut guard = tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.drain_staged();
+    }
     let mut policy_guard = reports
         .iter()
         .any(|r| r.last_spec_obs.is_some())
@@ -3037,6 +3088,10 @@ impl RankWorld {
         }
         let degree = gpus.len();
         let progress = crate::launch_plan::ProgressClock::new(degree);
+        let dp_ep_staged_durations: Arc<[PendingDurationSlot]> = (0..degree.max(1))
+            .map(|_| PendingDurationSlot::new())
+            .collect::<Vec<_>>()
+            .into();
         Ok(Arc::new(Self {
             gpus,
             gate: LaunchGate::with_copy_policy(
@@ -3143,13 +3198,17 @@ impl RankWorld {
             dp_ep_spec_policy: Arc::new(Mutex::new(
                 crate::dp_ep_spec_policy::DpEpSpecPolicy::default(),
             )),
-            dp_ep_graph_durations: Arc::new(Mutex::new(DpEpGraphDurationTracker::default())),
+            dp_ep_graph_durations: Arc::new(Mutex::new(DpEpGraphDurationTracker::with_staged(
+                Arc::clone(&dp_ep_staged_durations),
+            ))),
+            dp_ep_staged_durations,
             dp_ep_split: DpEpSplitMidpointState::new(degree, gate_timeout, progress),
             dual_mode: OnceLock::new(),
             wide_rebalance: Arc::new(crate::serve::dp_ep_wave::WideRebalanceWorld::new(
                 degree,
                 gate_timeout,
             )),
+            continuation_clock: Arc::new(continuation_clock::WorldContinuationClock::new()),
             gate_timeout,
         }))
     }
@@ -3925,6 +3984,19 @@ impl RankWorld {
         if rank == 0 {
             if let Some(ref p) = plan {
                 let tel = &self.dp_ep_telemetry;
+                if let Some(cp) = &decision.cp_prefill {
+                    let steps = match cp.topology {
+                        cp_prefill::CpPrefillTopology::Cp4AllRanks => &tel.cp4_prefill_steps,
+                        cp_prefill::CpPrefillTopology::Dp2Cp2Pairs => &tel.cp2_prefill_steps,
+                    };
+                    steps.fetch_add(1, Ordering::Relaxed);
+                    let tokens: usize = cp
+                        .per_rank_chunk_tokens
+                        .chunks(cp.cp_group_size)
+                        .map(|group| group[0])
+                        .sum();
+                    saturating_fetch_add(&tel.cp_prefill_tokens, tokens as u64);
+                }
                 match decision.kind {
                     DpEpStepKind::Prefill => {
                         tel.prefill_steps.fetch_add(1, Ordering::Relaxed);
@@ -3935,25 +4007,6 @@ impl RankWorld {
                                     acc.saturating_add(u64::try_from(t).unwrap_or(u64::MAX))
                                 });
                             saturating_fetch_add(&tel.coexec_prefill_tokens, coexec_toks);
-                        }
-                        if let Some(ref cp) = decision.cp_prefill {
-                            match cp.topology {
-                                cp_prefill::CpPrefillTopology::Cp4AllRanks => {
-                                    tel.cp4_prefill_steps.fetch_add(1, Ordering::Relaxed);
-                                }
-                                cp_prefill::CpPrefillTopology::Dp2Cp2Pairs => {
-                                    tel.cp2_prefill_steps.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            let cp_toks: usize = cp
-                                .per_rank_chunk_tokens
-                                .chunks(cp.cp_group_size.max(1))
-                                .filter_map(|g| g.first().copied())
-                                .sum();
-                            saturating_fetch_add(
-                                &tel.cp_prefill_tokens,
-                                u64::try_from(cp_toks).unwrap_or(u64::MAX),
-                            );
                         }
                     }
                     DpEpStepKind::PackedPrefill => {
@@ -4024,7 +4077,30 @@ impl RankWorld {
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         tracker.record(graph, us, homogeneous);
+    }
+
+    /// Lock-free per-rank fast path for [`Self::record_dp_ep_graph_duration_us`]:
+    /// stages into `rank`'s 64-byte-aligned slot without taking
+    /// `dp_ep_graph_durations` or calling `SystemTime::now()`, draining in one
+    /// uncontended pass on the next `decide_dp_ep_step` or tracker reader.
+    pub(crate) fn record_dp_ep_graph_duration_us_for_rank(
+        &self,
+        rank: usize,
+        graph: &str,
+        us: u64,
+        homogeneous: bool,
+    ) {
+        if us == 0 || graph.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.dp_ep_staged_durations.get(rank) {
+            if slot.try_push(graph, us, homogeneous) {
+                return;
+            }
+        }
+        self.record_dp_ep_graph_duration_us(graph, us, homogeneous);
     }
 
     /// Record a context-bucketed `coexec_prefill` execution duration (`Refs #2516`).
@@ -4043,24 +4119,27 @@ impl RankWorld {
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         tracker.record_coexec_context(graph, kv_context_tokens, run_tokens, us, sibling_decode_us);
     }
 
     /// Look up the standalone homogeneous EMA duration in microseconds for `graph`.
     pub(crate) fn dp_ep_homog_graph_duration_us(&self, graph: &str) -> Option<u64> {
-        let tracker = self
+        let mut tracker = self
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         tracker.homog_duration_us(graph)
     }
 
     /// Look up the fleet-measured duration in microseconds for `graph`.
     pub(crate) fn dp_ep_graph_duration_us(&self, graph: &str) -> Option<u64> {
-        let tracker = self
+        let mut tracker = self
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         tracker.duration_us(graph)
     }
 
@@ -4077,6 +4156,7 @@ impl RankWorld {
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         duration_cache::load_duration_cache(path, key, now, ttl_secs, &mut tracker)
     }
 
@@ -4092,10 +4172,11 @@ impl RankWorld {
         key: &duration_cache::DpEpDurationCacheKey,
     ) -> duration_cache::CacheSaveOutcome {
         let now = duration_cache::unix_now_secs();
-        let tracker = self
+        let mut tracker = self
             .dp_ep_graph_durations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain_staged();
         duration_cache::save_duration_cache(path, key, now, &tracker)
     }
 

@@ -60,10 +60,8 @@ pub(super) fn format_narrow_spec_fault_log_line(
             generated: ctx.before_generated,
             pending: ctx.pending_word,
             mask_active: lane
-                .native
-                .as_ref()
-                .and_then(|n| n.mask_active())
-                .unwrap_or(false),
+                .packed_mask()
+                .is_some_and(crate::serve::mtp::packed_mask::MaskLane::is_active),
             grammar: lane.grammar.is_some(),
             bypass_midpoint: ctx.bypass_midpoint,
             sa_active: ctx.sa_ext_d.is_some(),
@@ -127,6 +125,9 @@ impl Serving {
             "error",
             lane.native.as_ref().and_then(|n| n.provenance.as_deref()),
         );
+        if lane.failure_bundle.is_none() {
+            lane.failure_bundle = bundle.clone();
+        }
         serve_err!(
             "{}",
             format_narrow_spec_fault_log_line(self.rank, lane, ctx, bundle.as_deref(), &err)
@@ -265,7 +266,7 @@ mod tests {
             &world,
         );
 
-        let cap_dir = std::env::temp_dir().join(format!(
+        let cap_root = std::env::temp_dir().join(format!(
             "ember-narrow-fault-cap-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -273,19 +274,43 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
+        let cap_dir = cap_root.join("capture");
+        let log_path = cap_root.join("request-log.jsonl");
         let capture = Arc::new(
             crate::dogfood::RequestCapture::failures_only(&cap_dir)
                 .expect("failures_only capture dir"),
         );
         owner.capture = Some(capture);
+        owner.metrics.request_log = Some(Arc::new(
+            crate::dogfood::RequestLog::for_test(
+                &log_path,
+                crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
+                "test-narrow-fault",
+            )
+            .expect("open request log"),
+        ));
 
         let mut owner_epoch = DualModeEpochState::new(Arc::clone(&dm), NarrowGraphMenu::default());
         let mut peer_epoch = DualModeEpochState::new(Arc::clone(&dm), NarrowGraphMenu::default());
 
-        let (mut bad_lane, _c0) = make_test_live(&owner, 0, 100, vec![7; 256]);
+        let (conn, mut bad_client) = crate::serve::tests::pair();
+        let mut bad_lane = crate::serve::tests::test_live(conn);
+        bad_lane.slot = 0;
+        bad_lane.state_slot = owner.live_state_slot(0);
+        bad_lane.lane_uid = 100;
+        bad_lane.ids = Arc::new(vec![7; 256]);
+        bad_lane.budget = 256;
+        bad_lane.resume.generation = 1;
+        bad_lane.req = Arc::new(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+        }));
         let (good_lane, _c1) = make_test_live(&owner, 1, 101, vec![8; 256]);
         bad_lane.mtp = Some(make_test_mtp_sidecar(5, 300));
         bad_lane.out = vec![10, 11, 12];
+        bad_lane.streaming = true;
+        bad_lane.session = Some("dsh-narrow-fault/r0".to_string());
+        assert!(crate::serve::ensure_lane_stream(&mut bad_lane).expect("start SSE stream"));
         bad_lane.sink.owe_publication();
         let bad_lid = dual_mode_lane_id(0, bad_lane.lane_uid);
         let good_lid = dual_mode_lane_id(0, good_lane.lane_uid);
@@ -419,13 +444,45 @@ mod tests {
         assert!(!owner_epoch.narrow_mask_cache.contains_key(&bad_lid));
         assert!(owner_epoch.narrow_mask_cache.contains_key(&good_lid));
 
-        // Verify a replayable failure bundle was captured.
+        // Verify a replayable failure bundle was captured and wired onto
+        // `bad_lane.failure_bundle` so `answer_failed_lane` persists it into
+        // `request-log.jsonl` without duplicating a second bundle.
+        assert_eq!(
+            bad_lane.failure_bundle.as_deref(),
+            Some("failure-000001.json.gz"),
+            "isolate_narrow_spec_lane_fault must store the captured bundle on lane.failure_bundle"
+        );
         let bundle_path = cap_dir.join("failure-000001.json.gz");
         assert!(
             bundle_path.exists(),
             "narrow_round_fault capture bundle must be written"
         );
-        let _ = std::fs::remove_dir_all(&cap_dir);
+        let err = bad_lane
+            .failure
+            .take()
+            .expect("isolated fault recorded on lane");
+        owner.answer_failed_lane(&mut bad_lane, &err);
+        drop(bad_lane);
+        let mut wire = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut bad_client, &mut wire);
+        let wire_text = String::from_utf8_lossy(&wire);
+        assert!(
+            wire_text.contains("error"),
+            "terminal SSE error frame must be emitted: {wire_text}"
+        );
+        assert!(
+            !cap_dir.join("failure-000002.json.gz").exists(),
+            "answer_failed_lane must not duplicate the narrow_round_fault bundle"
+        );
+        let log_body = std::fs::read_to_string(&log_path).expect("read request-log.jsonl");
+        let row: serde_json::Value =
+            serde_json::from_str(log_body.trim()).expect("valid JSONL row");
+        assert_eq!(
+            row["failure_bundle"].as_str(),
+            Some("failure-000001.json.gz"),
+            "request-log.jsonl must preserve narrow_round_fault failure_bundle: {log_body}"
+        );
+        let _ = std::fs::remove_dir_all(&cap_root);
 
         // Verify peer rank drops ONLY the offending mirror and keeps healthy sibling.
         peer.apply_mirror_outcomes(

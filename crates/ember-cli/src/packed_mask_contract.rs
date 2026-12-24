@@ -9,7 +9,7 @@ use ember_core::manifest::{Memory, SchedulerBuffer};
 use ember_core::mtp::{SplitPhase, SplitSpecGraph};
 use ember_core::{CatalogRow, Graph, Tokenizer};
 
-use crate::contract_stage::{is_ladder_prefill, kind, PackageContracts};
+use crate::contract_stage::{is_sampling_prefill, kind, PackageContracts};
 use crate::session::buffer_va;
 use crate::Session;
 
@@ -232,6 +232,17 @@ pub(crate) struct Layout {
 pub(crate) struct WidthOneAttestation {
     pub attested: bool,
     pub reason: Option<String>,
+}
+
+/// Full non-fatal capability summary produced alongside an attested [`Layout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackedMaskAttestation {
+    pub width_one: WidthOneAttestation,
+    /// True when every active proposal graph (wide, plus narrow and CP-decode
+    /// when dual-mode is active) binds `sampling_grammar_mask` as a contract
+    /// input so per-slot admission/prefill masks are reset to `AllOnes` before
+    /// speculative draft proposal runs.
+    pub proposals_bind_slot_mask: bool,
 }
 
 fn check_plane(buf: &SchedulerBuffer, shape: &[u64]) -> Result<()> {
@@ -1371,18 +1382,29 @@ fn verify_compact_full_launches(
         return Ok((ids, enable));
     }
 
-    // Chunked compact-head verification (hyperflare-recipes 54baf2d1):
+    // Chunked compact-head verification:
     // When `compact_rows > filter_batch` (64), `PreparedSpeculativeDistributions::_run_compact`
     // loops `r0 in range(0, compact_rows, fb)` and launches `ceil(compact_rows / fb)`
     // `(_target_scores_compact_kernel, _target_scores_compact_finish)` pairs with
     // `grid_x == cb` (`r1 - r0`). Every score kernel binds the full un-offset
     // `Logits`, `Histogram`, `Candidates`, `Slots`, `Params`, `GrammarMask`,
     // `GrammarEnabled`, `PackedGrammar`, `TokenRequests`, `QueryStartLoc`, and
-    // `TokenLimits` planes while slicing `Scores` (`arg 7`, contiguous FP32
-    // `probabilities[r0:r1]`) at `probs_base + r0 * vocab * 4`. Every finish kernel
-    // binds the same un-offset pointers and advances `row_offset` (arg 19 when
-    // `candidate_stride` is present at arg 18, or arg 18 if Triton specialized away
-    // `candidate_stride == 1`) with `do_not_specialize=("row_offset",)`.
+    // `TokenLimits` planes, applying packed/slot grammar masking inside each
+    // chunk before writing `Scores` (`arg 7`) and `BlockMax` (`arg 8`).
+    //
+    // Two `Scores` (`arg 7`) layouts exist across recipe generations:
+    //   1. Moving slice (`reuses_scores=True`, hyperflare-recipes 54baf2d1):
+    //      each chunk slices `probabilities[r0:r1]` at `probs_base + r0 * vocab * 4`.
+    //   2. Reusable L2-hot strip (`reuses_scores=False`, hyperflare-recipes 4add19a6):
+    //      every chunk reuses the same `fb`-row workspace `scratch["scores"][:cb]`
+    //      (`arg 7 == probs_base` on every chunk) while `filter_fn` writes the
+    //      filtered chunk to `probabilities[r0:r1]`, and the kernel advances
+    //      `row_offset` explicitly via `do_not_specialize=("row_offset",)` at arg 19
+    //      (or arg 18 when `geom.depth == 1` lets Triton specialize `candidate_stride == 1`).
+    //
+    // Every finish kernel binds the same un-offset pointers and advances `row_offset`
+    // (arg 19 when `candidate_stride` is present at arg 18, or arg 18 if Triton
+    // specialized away `candidate_stride == 1`) with `do_not_specialize=("row_offset",)`.
     ensure!(
         geom.vocab > 0 && geom.depth > 0 && geom.width > 1,
         "{name}: chunked compact full-vocabulary verifier requires valid split geometry"
@@ -1392,13 +1414,91 @@ fn verify_compact_full_launches(
         .checked_mul(4)
         .context("compact probability row stride overflow")?;
 
-    let mut ordered_scores: Vec<(u64, &RoleLaunch)> = Vec::with_capacity(scores.len());
+    let mut score_ptrs: Vec<u64> = Vec::with_capacity(scores.len());
     for score in scores {
-        ordered_scores.push((pointer_from_args(&score.args, 7)?, score));
+        score_ptrs.push(pointer_from_args(&score.args, 7)?);
     }
-    ordered_scores.sort_unstable_by_key(|&(scores_ptr, _)| scores_ptr);
+    let first_scores_ptr = score_ptrs[0];
+    let reuses_score_strip = score_ptrs.iter().all(|&ptr| ptr == first_scores_ptr);
 
-    let (probs_base, first_score) = ordered_scores[0];
+    let mut ordered_scores: Vec<(u64, &RoleLaunch)> = Vec::with_capacity(scores.len());
+    let mut score_candidate_stride: Option<u64> = None;
+    if reuses_score_strip {
+        let first_score_len = scores[0].args.len();
+        ensure!(
+            first_score_len >= 19 && scores.iter().all(|s| s.args.len() == first_score_len),
+            "{name}: chunked compact full-vocabulary target scores have missing or inconsistent kernel arguments"
+        );
+        let hist_stride0 = scalar_u64_from_args(&scores[0].args, 13)?;
+        ensure!(
+            hist_stride0 >= geom.vocab
+                && scores
+                    .iter()
+                    .all(|s| scalar_u64_from_args(&s.args, 13).is_ok_and(|v| v == hist_stride0)),
+            "{name}: chunked compact full-vocabulary target scores hist_stride is invalid or inconsistent"
+        );
+        let mut score_arg18_vals: Vec<u64> = Vec::with_capacity(scores.len());
+        for score in scores {
+            score_arg18_vals.push(scalar_u64_from_args(&score.args, 18)?);
+        }
+        let score_row_offset_idx = if geom.depth == 1 && score_arg18_vals.contains(&0) {
+            let packed_col_stride0 = scalar_u64_from_args(&scores[0].args, 17)?;
+            ensure!(
+                packed_col_stride0 >= geom.words
+                    && scores.iter().all(|s| {
+                        scalar_u64_from_args(&s.args, 17).is_ok_and(|v| v == packed_col_stride0)
+                    }),
+                "{name}: chunked compact full-vocabulary target scores packed_col_stride is invalid or inconsistent"
+            );
+            18usize
+        } else {
+            ensure!(
+                first_score_len >= 20,
+                "{name}: chunked compact full-vocabulary target scores missing row_offset argument"
+            );
+            let stride0 = scalar_u64_from_args(&scores[0].args, 16)?;
+            ensure!(
+                stride0 >= geom.depth
+                    && scores
+                        .iter()
+                        .all(|s| scalar_u64_from_args(&s.args, 16).is_ok_and(|v| v == stride0)),
+                "{name}: chunked compact full-vocabulary target scores candidate_stride is invalid or inconsistent"
+            );
+            let packed_col_stride0 = score_arg18_vals[0];
+            ensure!(
+                packed_col_stride0 >= geom.words
+                    && score_arg18_vals.iter().all(|&v| v == packed_col_stride0),
+                "{name}: chunked compact full-vocabulary target scores packed_col_stride is invalid or inconsistent"
+            );
+            score_candidate_stride = Some(stride0);
+            19usize
+        };
+        for score in scores {
+            ordered_scores.push((
+                scalar_u64_from_args(&score.args, score_row_offset_idx)?,
+                score,
+            ));
+        }
+        ordered_scores.sort_unstable_by_key(|&(row_offset, _)| row_offset);
+    } else {
+        let mut by_ptr: Vec<(u64, &RoleLaunch)> =
+            score_ptrs.into_iter().zip(scores.iter()).collect();
+        by_ptr.sort_unstable_by_key(|&(scores_ptr, _)| scores_ptr);
+        let probs_base = by_ptr[0].0;
+        for (scores_ptr, score) in by_ptr {
+            let delta = scores_ptr
+                .checked_sub(probs_base)
+                .filter(|d| d % score_row_bytes == 0)
+                .with_context(|| {
+                    format!(
+                        "{name}: chunked compact full-vocabulary target scores bind invalid probability slice"
+                    )
+                })?;
+            ordered_scores.push((delta / score_row_bytes, score));
+        }
+    }
+
+    let first_score = ordered_scores[0].1;
     let logits = pointer_from_args(&first_score.args, 0)?;
     let histogram = pointer_from_args(&first_score.args, 1)?;
     let ids = pointer_from_args(&first_score.args, 2)?;
@@ -1410,16 +1510,7 @@ fn verify_compact_full_launches(
 
     let mut expected_row = 0u64;
     let mut chunks: Vec<(u64, u64, u64)> = Vec::with_capacity(ordered_scores.len());
-    for (scores_ptr, score) in ordered_scores {
-        let delta = scores_ptr
-            .checked_sub(probs_base)
-            .filter(|d| d % score_row_bytes == 0)
-            .with_context(|| {
-                format!(
-                    "{name}: chunked compact full-vocabulary target scores bind invalid probability slice"
-                )
-            })?;
-        let row_offset = delta / score_row_bytes;
+    for (row_offset, score) in ordered_scores {
         ensure!(
             row_offset == expected_row,
             "{name}: chunked compact full-vocabulary verifier has non-contiguous or duplicate score row offset {row_offset} (expected {expected_row})"
@@ -1467,6 +1558,10 @@ fn verify_compact_full_launches(
         arg18_vals.push(scalar_u64_from_args(&finish.args, 18)?);
     }
     let row_offset_idx = if geom.depth == 1 && arg18_vals.contains(&0) {
+        ensure!(
+            score_candidate_stride.is_none(),
+            "{name}: chunked compact full-vocabulary target scores and finish disagree on candidate_stride elision"
+        );
         18usize
     } else {
         ensure!(
@@ -1478,6 +1573,12 @@ fn verify_compact_full_launches(
             stride0 >= geom.depth && arg18_vals.iter().all(|&s| s == stride0),
             "{name}: chunked compact full-vocabulary target finish candidate_stride is invalid or inconsistent"
         );
+        if let Some(score_stride) = score_candidate_stride {
+            ensure!(
+                score_stride == stride0,
+                "{name}: chunked compact full-vocabulary target scores candidate_stride ({score_stride}) disagrees with finish ({stride0})"
+            );
+        }
         19usize
     };
 
@@ -1853,7 +1954,7 @@ fn classify_packed_mask_targets<'a>(
         } else if is_narrow {
             crate::contract_stage::is_narrow_ladder_prefill(graphs, gc) || gc.kind == kind::RESUME
         } else {
-            is_ladder_prefill(graphs, gc) || gc.kind == kind::RESUME
+            is_sampling_prefill(graphs, gc) || gc.kind == kind::RESUME
         };
         let exec = exec_graphs
             .iter()
@@ -1958,9 +2059,11 @@ struct AttestationAccum {
     narrow_device_drafts: Option<u64>,
     narrow_proposals: BTreeSet<usize>,
     narrow_verifiers: BTreeSet<usize>,
+    narrow_proposals_bind_slot_mask: bool,
     cp_decode_device_drafts: Option<u64>,
     cp_decode_proposals: BTreeSet<usize>,
     cp_decode_verifiers: BTreeSet<usize>,
+    cp_decode_proposals_bind_slot_mask: bool,
 }
 
 impl Default for AttestationAccum {
@@ -1981,14 +2084,24 @@ impl Default for AttestationAccum {
             narrow_device_drafts: None,
             narrow_proposals: BTreeSet::new(),
             narrow_verifiers: BTreeSet::new(),
+            narrow_proposals_bind_slot_mask: true,
             cp_decode_device_drafts: None,
             cp_decode_proposals: BTreeSet::new(),
             cp_decode_verifiers: BTreeSet::new(),
+            cp_decode_proposals_bind_slot_mask: true,
         }
     }
 }
 
 impl AttestationAccum {
+    fn all_proposals_bind_slot_mask(&self, dual_mode: bool) -> bool {
+        !self.wide_proposals.is_empty()
+            && self.wide_proposals_bind_slot_mask
+            && (!dual_mode
+                || (self.narrow_proposals_bind_slot_mask
+                    && (self.cp_decode_proposals.is_empty()
+                        || self.cp_decode_proposals_bind_slot_mask)))
+    }
     fn width_one_outcome(&self, rank_private: bool) -> WidthOneAttestation {
         let fail = |reason: String| WidthOneAttestation {
             attested: false,
@@ -2069,8 +2182,14 @@ fn attest_target(
                     let ids = proposal_ids(roles, target.name, layout.drafts_va)?;
                     if target.cp_decode {
                         accum.cp_decode_proposals.insert(b);
+                        if !target.binds_slot_mask {
+                            accum.cp_decode_proposals_bind_slot_mask = false;
+                        }
                     } else if target.narrow {
                         accum.narrow_proposals.insert(b);
+                        if !target.binds_slot_mask {
+                            accum.narrow_proposals_bind_slot_mask = false;
+                        }
                     } else {
                         accum.wide_proposals.insert(b);
                         if !target.binds_slot_mask {
@@ -2236,7 +2355,7 @@ pub(crate) fn detect(
     contracts: &PackageContracts,
     namespace: &str,
     tok: &Tokenizer,
-) -> Result<Option<(Layout, WidthOneAttestation)>> {
+) -> Result<Option<(Layout, PackedMaskAttestation)>> {
     let Some(sched) = session.dir.scheduler.as_ref() else {
         return Ok(None);
     };
@@ -2674,8 +2793,11 @@ pub(crate) fn detect(
             );
         }
     }
-    let width_one = accum.width_one_outcome(rank_private);
-    Ok(Some((layout, width_one)))
+    let attestation = PackedMaskAttestation {
+        width_one: accum.width_one_outcome(rank_private),
+        proposals_bind_slot_mask: accum.all_proposals_bind_slot_mask(dual_mode),
+    };
+    Ok(Some((layout, attestation)))
 }
 
 #[cfg(test)]
@@ -3319,6 +3441,8 @@ mod tests {
             };
         let graphs = vec![
             mk_gc("narrow-packed-proposal1x6-drafts5", kind::SPECULATIVE),
+            mk_gc("cp4_prefill2048", kind::PREFILL),
+            mk_gc("cp4_terminal_prefill2048", kind::TERMINAL_PREFILL),
             mk_gc("cp4_decode1", kind::DECODE),
             mk_gc("cp4_speculative1x1", kind::SPECULATIVE),
             mk_gc("cp4_packed-proposal1x6-drafts5", kind::SPECULATIVE),
@@ -3326,6 +3450,14 @@ mod tests {
         ];
         let execs = vec![
             mk_exec("narrow-packed-proposal1x6-drafts5", "speculative", 1, false),
+            ember_core::ExecutionGraphRow {
+                token_capacity: 2048,
+                ..mk_exec("cp4_prefill2048", "prefill", 0, false)
+            },
+            ember_core::ExecutionGraphRow {
+                token_capacity: 2048,
+                ..mk_exec("cp4_terminal_prefill2048", "terminal_prefill", 0, false)
+            },
             mk_exec("cp4_decode1", "decode", 0, false),
             mk_exec("cp4_speculative1x1", "speculative", 0, false),
             mk_exec("cp4_packed-proposal1x6-drafts5", "speculative", 1, false),
@@ -3337,11 +3469,16 @@ mod tests {
             ),
         ];
 
-        // Non-dual-mode packages skip embedded `narrow-*` and `cp4_*` graphs cleanly.
+        // A CP4 terminal is a wide sampler, unlike embedded Narrow/CP decode.
         let non_dual =
             classify_packed_mask_targets(&graphs, &execs, layout, mask_cap, 5, false, false)
                 .expect("non-dual skip");
-        assert!(non_dual.is_empty());
+        let [terminal] = non_dual.as_slice() else {
+            panic!("only the CP4 terminal needs wide mask attestation");
+        };
+        assert_eq!(terminal.name, "cp4_terminal_prefill2048");
+        assert!(matches!(terminal.kind, TargetKind::Prefill));
+        assert!(!terminal.narrow && !terminal.cp_decode);
 
         // Dual-mode packages classify `cp4_packed-proposal*` and `cp4_packed-verify*`
         // under `narrow = true, cp_decode = true` without refusing valid
@@ -3350,7 +3487,10 @@ mod tests {
         let targets =
             classify_packed_mask_targets(&graphs, &execs, layout, mask_cap, 5, true, false)
                 .expect("dual-mode cp4 classification");
-        assert_eq!(targets.len(), 3);
+        assert_eq!(targets.len(), 4);
+        assert!(targets
+            .iter()
+            .any(|t| t.name == terminal.name && !t.narrow && !t.cp_decode));
         let narrow_prop = targets
             .iter()
             .find(|t| t.name == "narrow-packed-proposal1x6-drafts5")

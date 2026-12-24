@@ -181,15 +181,29 @@ impl EpShadowSelection {
     }
 }
 
+/// Signed per-layer CSF exception-record capacities (`C_l >= 16, C_l % 16 == 0`
+/// on `K_l > 0` layers; `0` on `K_l == 0` layers) authorizing online 6-plane
+/// P2P CSF shadow swaps with `page_bases` rebasing (`david/ember#2641 c146354`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpShadowCsfCapacities {
+    pub w13: [u32; 40],
+    pub w2: [u32; 40],
+}
+
 /// Opt-in DP-EP hot-expert shadow replication contract (`--ep-shadow-experts`,
 /// `up-flashinfer-lil#321`, `up-hyperflare-recipes#200/#202`, `Refs #2334`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpShadowContract {
-    /// Number of replicated remote expert weight slots appended per rank per MoE layer.
+    /// Per-rank slot ceiling, uniform across MoE layers unless `layer_experts` is present.
     pub experts_per_rank: usize,
+    /// Signed DSV4.1 main-layer slot counts, indexed by model layer (never draft).
+    pub layer_experts: Option<[u8; 40]>,
+    /// Optional signed CSF per-slot exception record capacities for live 6-plane P2P swaps.
+    pub csf_record_capacities: Option<EpShadowCsfCapacities>,
     /// Cold-start selection policy used at export time.
     pub selection: EpShadowSelection,
-    /// Optional SHA-256 digest of the `--ep-shadow-profile` JSON (`selection == Profile`).
+    /// Optional SHA-256 digest of the `--ep-shadow-profile` JSON (`selection == Profile`,
+    /// or named elastic presets pairing `selection == RouterCorrectionBias` with `layer_experts`).
     pub profile_sha256: Option<[u8; 32]>,
 }
 
@@ -200,13 +214,76 @@ impl EpShadowContract {
         selection: EpShadowSelection,
         profile_sha256: Option<[u8; 32]>,
     ) -> Result<Self> {
+        Self::new_with_layer_experts(experts_per_rank, selection, profile_sha256, None)
+    }
+
+    /// Construct and validate a shadow contract with optional per-layer slot
+    /// counts, validating the full `(selection, profile_sha256, layer_experts)`
+    /// tuple atomically (e.g. named elastic presets pairing
+    /// `router_correction_bias` with both `ep_shadow_profile_sha256` and
+    /// `ep_shadow_layer_experts`).
+    pub fn new_with_layer_experts(
+        experts_per_rank: usize,
+        selection: EpShadowSelection,
+        profile_sha256: Option<[u8; 32]>,
+        layer_experts: Option<[u8; 40]>,
+    ) -> Result<Self> {
         let contract = Self {
             experts_per_rank,
+            layer_experts,
+            csf_record_capacities: None,
             selection,
             profile_sha256,
         };
         contract.validate()?;
         Ok(contract)
+    }
+
+    /// Apply the profile's exact per-layer allocation, including zero-slot layers.
+    pub fn with_layer_experts(mut self, layers: [u8; 40]) -> Result<Self> {
+        self.layer_experts = Some(layers);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Attach signed per-layer CSF record capacities (`w13`, `w2`) for online
+    /// 6-plane P2P CSF shadow swaps.
+    pub fn with_csf_record_capacities(mut self, w13: [u32; 40], w2: [u32; 40]) -> Result<Self> {
+        self.csf_record_capacities = Some(EpShadowCsfCapacities { w13, w2 });
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Signed W13 CSF `record_capacity` for `model_layer` when declared.
+    #[must_use]
+    pub fn csf_w13_record_capacity(&self, model_layer: usize) -> Option<u32> {
+        self.csf_record_capacities
+            .and_then(|c| c.w13.get(model_layer).copied())
+    }
+
+    /// Signed W2 CSF `record_capacity` for `model_layer` when declared.
+    #[must_use]
+    pub fn csf_w2_record_capacity(&self, model_layer: usize) -> Option<u32> {
+        self.csf_record_capacities
+            .and_then(|c| c.w2.get(model_layer).copied())
+    }
+
+    /// Legacy contracts use uniform slots. Explicit profiles exclude draft layers.
+    #[must_use]
+    pub fn slots_for_layer(&self, model_layer: usize) -> usize {
+        match &self.layer_experts {
+            Some(layers) => usize::from(layers.get(model_layer).copied().unwrap_or(0)),
+            None => self.experts_per_rank,
+        }
+    }
+
+    /// Total weight slots on one rank. Only legacy contracts need a layer count.
+    #[must_use]
+    pub fn total_slots_per_rank(&self, num_layers: usize) -> usize {
+        match &self.layer_experts {
+            Some(layers) => layers.iter().copied().map(usize::from).sum(),
+            None => num_layers.saturating_mul(self.experts_per_rank),
+        }
     }
 
     /// Parse a 64-hex-character SHA-256 digest string into 32 raw bytes.
@@ -251,11 +328,57 @@ impl EpShadowContract {
                 self.experts_per_rank
             )));
         }
-        if self.profile_sha256.is_some() && self.selection != EpShadowSelection::Profile {
+        if let Some(layers) = &self.layer_experts {
+            if !matches!(
+                self.selection,
+                EpShadowSelection::Profile | EpShadowSelection::RouterCorrectionBias
+            ) || self.profile_sha256.is_none()
+            {
+                return Err(Error::Manifest(
+                    "ep_shadow_layer_experts requires ep_shadow_selection in {'profile','router_correction_bias'} and ep_shadow_profile_sha256".into(),
+                ));
+            }
+            if self.experts_per_rank > 16 {
+                return Err(Error::Manifest(format!(
+                    "ep_shadow_layer_experts requires ep_shadow_experts <= 16, got {}",
+                    self.experts_per_rank
+                )));
+            }
+            for (layer, &slots) in layers.iter().enumerate() {
+                if usize::from(slots) > self.experts_per_rank {
+                    return Err(Error::Manifest(format!(
+                        "ep_shadow_layer_experts[{layer}] ({slots}) exceeds ep_shadow_experts ({})",
+                        self.experts_per_rank
+                    )));
+                }
+            }
+        }
+        let allows_profile_sha = self.selection == EpShadowSelection::Profile
+            || (self.selection == EpShadowSelection::RouterCorrectionBias
+                && self.layer_experts.is_some());
+        if self.profile_sha256.is_some() && !allows_profile_sha {
             return Err(Error::Manifest(format!(
-                "ep_shadow_profile_sha256 requires ep_shadow_selection='profile' (got '{}')",
+                "ep_shadow_profile_sha256 requires ep_shadow_selection='profile' or paired ep_shadow_layer_experts with 'router_correction_bias' (got '{}')",
                 self.selection.as_str()
             )));
+        }
+        if let Some(csf) = &self.csf_record_capacities {
+            for layer in 0..40 {
+                let slots = self.slots_for_layer(layer);
+                for (proj, cap) in [("w13", csf.w13[layer]), ("w2", csf.w2[layer])] {
+                    if slots == 0 {
+                        if cap != 0 {
+                            return Err(Error::Manifest(format!(
+                                "ep_shadow_csf_{proj}_record_capacity[{layer}] ({cap}) must be 0 on zero-slot layer"
+                            )));
+                        }
+                    } else if cap < 16 || !cap.is_multiple_of(16) {
+                        return Err(Error::Manifest(format!(
+                            "ep_shadow_csf_{proj}_record_capacity[{layer}] ({cap}) must be >= 16 and divisible by 16"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -274,6 +397,22 @@ impl EpShadowContract {
         );
         if let Some(hex) = self.profile_sha256_hex() {
             map.insert("ep_shadow_profile_sha256".into(), Value::String(hex));
+        }
+        if let Some(layers) = &self.layer_experts {
+            map.insert(
+                "ep_shadow_layer_experts".into(),
+                serde_json::json!(&layers[..]),
+            );
+        }
+        if let Some(csf) = &self.csf_record_capacities {
+            map.insert(
+                "ep_shadow_csf_w13_record_capacity".into(),
+                serde_json::json!(&csf.w13[..]),
+            );
+            map.insert(
+                "ep_shadow_csf_w2_record_capacity".into(),
+                serde_json::json!(&csf.w2[..]),
+            );
         }
         Value::Object(map)
     }
@@ -665,9 +804,9 @@ pub struct ParallelismContract {
     /// Minimum even local token count at which prefill graphs execute two EP
     /// strips per MoE layer (`ep_prefill_tbo_min_tokens`), `0` when absent.
     pub ep_prefill_tbo_min_tokens: usize,
-    /// Maximum single-strip token capacity exported on opt-in `FullMainOnly`
-    /// non-terminal `coexec_prefill{T}` graphs (`ep_coexec_prefill_max_tokens`,
-    /// `recipes#196`), `0` when absent.
+    /// Maximum single-strip token capacity of opt-in `FullMainOnly`
+    /// co-execution prefill graphs, `0` when absent. Each signed rung also
+    /// bounds its own window, including the distinct terminal captures.
     pub ep_coexec_prefill_max_tokens: usize,
     /// Optional context-parallel prefill contract (`--dp-ep-cp-prefill`,
     /// `CP4-EP4` / `DP2-CP2-EP4`, `Refs #2334`).
@@ -888,7 +1027,7 @@ impl ParallelismContract {
                 }
                 None => String::new(),
             };
-            let shadow = match self.ep_shadow {
+            let mut shadow = match self.ep_shadow {
                 Some(sh) => match sh.profile_sha256_hex() {
                     Some(hex) => format!(
                         ", shadow={} ({}:{})",
@@ -904,6 +1043,14 @@ impl ParallelismContract {
                 },
                 None => String::new(),
             };
+            if let Some(sh) = &self.ep_shadow {
+                if let Some(layers) = &sh.layer_experts {
+                    use std::fmt::Write;
+                    let active = layers.iter().filter(|&&k| k > 0).count();
+                    let slots = sh.total_slots_per_rank(layers.len());
+                    write!(shadow, ", shadow_layers={active}/40, shadow_slots={slots}").unwrap();
+                }
+            }
             let streaming = if self.ep_streaming_bar1 {
                 ", streaming_bar1"
             } else {
@@ -1396,52 +1543,8 @@ impl ParallelismContract {
                 ));
             }
         };
-        let ep_shadow = match obj.get("ep_shadow") {
-            None | Some(Value::Null) => match flat_shadow_experts {
-                None | Some(0) => {
-                    if obj.get("ep_shadow_selection").is_some_and(|v| !v.is_null()) {
-                        return Err(Error::Manifest(
-                            "server_config.parallelism.ep_shadow_selection requires ep_shadow_experts > 0"
-                                .to_string(),
-                        ));
-                    }
-                    if obj
-                        .get("ep_shadow_profile_sha256")
-                        .is_some_and(|v| !v.is_null())
-                    {
-                        return Err(Error::Manifest(
-                            "server_config.parallelism.ep_shadow_profile_sha256 requires ep_shadow_experts > 0"
-                                .to_string(),
-                        ));
-                    }
-                    None
-                }
-                Some(k) => {
-                    let sel = match obj.get("ep_shadow_selection") {
-                        None | Some(Value::Null) => EpShadowSelection::RouterCorrectionBias,
-                        Some(Value::String(raw)) => EpShadowSelection::parse(raw)?,
-                        Some(_) => {
-                            return Err(Error::Manifest(
-                                "server_config.parallelism.ep_shadow_selection must be a string"
-                                    .to_string(),
-                            ));
-                        }
-                    };
-                    let sha = match obj.get("ep_shadow_profile_sha256") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(raw)) => {
-                            Some(EpShadowContract::parse_profile_sha256(raw)?)
-                        }
-                        Some(_) => {
-                            return Err(Error::Manifest(
-                                "server_config.parallelism.ep_shadow_profile_sha256 must be a string"
-                                    .to_string(),
-                            ));
-                        }
-                    };
-                    Some(EpShadowContract::new(k, sel, sha)?)
-                }
-            },
+        let nested = match obj.get("ep_shadow") {
+            None | Some(Value::Null) => None,
             Some(Value::Object(sh_obj)) => {
                 let obj_experts = match sh_obj.get("ep_shadow_experts") {
                     Some(Value::Number(n)) => {
@@ -1472,32 +1575,139 @@ impl ParallelismContract {
                         )));
                     }
                 }
-                let sel = match sh_obj.get("ep_shadow_selection") {
-                    None | Some(Value::Null) => EpShadowSelection::RouterCorrectionBias,
-                    Some(Value::String(raw)) => EpShadowSelection::parse(raw)?,
-                    Some(_) => {
-                        return Err(Error::Manifest(
-                            "server_config.parallelism.ep_shadow.ep_shadow_selection must be a string"
-                                .to_string(),
-                        ));
-                    }
-                };
-                let sha = match sh_obj.get("ep_shadow_profile_sha256") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(raw)) => Some(EpShadowContract::parse_profile_sha256(raw)?),
-                    Some(_) => {
-                        return Err(Error::Manifest(
-                            "server_config.parallelism.ep_shadow.ep_shadow_profile_sha256 must be a string"
-                                .to_string(),
-                        ));
-                    }
-                };
-                Some(EpShadowContract::new(obj_experts, sel, sha)?)
+                Some((sh_obj, obj_experts))
             }
             Some(_) => {
                 return Err(Error::Manifest(
                     "server_config.parallelism.ep_shadow must be a JSON object".to_string(),
                 ));
+            }
+        };
+        let shadow_field = |key: &str| -> Result<Option<&Value>> {
+            let flat = obj.get(key);
+            let inner = nested.and_then(|(map, _)| map.get(key));
+            if let (Some(a), Some(b)) = (flat, inner) {
+                if a != b {
+                    return Err(Error::Manifest(format!(
+                        "server_config.parallelism.{key} disagrees with ep_shadow.{key}"
+                    )));
+                }
+            }
+            Ok(inner.or(flat))
+        };
+        let selection = shadow_field("ep_shadow_selection")?.filter(|v| !v.is_null());
+        let digest = shadow_field("ep_shadow_profile_sha256")?.filter(|v| !v.is_null());
+        let layers = shadow_field("ep_shadow_layer_experts")?;
+        let csf_w13 = shadow_field("ep_shadow_csf_w13_record_capacity")?;
+        let csf_w2 = shadow_field("ep_shadow_csf_w2_record_capacity")?;
+        let ep_shadow = match nested.map(|(_, k)| k).or(flat_shadow_experts).unwrap_or(0) {
+            0 if nested.is_none() => {
+                for (key, value) in [
+                    ("ep_shadow_selection", selection),
+                    ("ep_shadow_profile_sha256", digest),
+                    ("ep_shadow_layer_experts", layers),
+                    ("ep_shadow_csf_w13_record_capacity", csf_w13),
+                    ("ep_shadow_csf_w2_record_capacity", csf_w2),
+                ] {
+                    if value.is_some() {
+                        return Err(Error::Manifest(format!(
+                            "server_config.parallelism.{key} requires ep_shadow_experts > 0"
+                        )));
+                    }
+                }
+                None
+            }
+            k => {
+                if selection.is_none() && (digest.is_some() || layers.is_some()) {
+                    return Err(Error::Manifest(
+                        "ep_shadow_profile_sha256 and ep_shadow_layer_experts require explicit ep_shadow_selection"
+                            .into(),
+                    ));
+                }
+                let sel = match selection {
+                    None => EpShadowSelection::RouterCorrectionBias,
+                    Some(Value::String(raw)) => EpShadowSelection::parse(raw)?,
+                    _ => {
+                        return Err(Error::Manifest(
+                            "ep_shadow_selection must be a string".into(),
+                        ))
+                    }
+                };
+                let sha = match digest {
+                    None => None,
+                    Some(Value::String(raw)) => Some(EpShadowContract::parse_profile_sha256(raw)?),
+                    _ => {
+                        return Err(Error::Manifest(
+                            "ep_shadow_profile_sha256 must be a string".into(),
+                        ))
+                    }
+                };
+                let parsed_layers = match layers {
+                    None => None,
+                    Some(raw) => {
+                        let mut counts = [0u8; 40];
+                        let values = raw
+                            .as_array()
+                            .filter(|v| v.len() == counts.len())
+                            .ok_or_else(|| {
+                                Error::Manifest(
+                                    "ep_shadow_layer_experts must be an array of 40 integers"
+                                        .into(),
+                                )
+                            })?;
+                        for (layer, value) in values.iter().enumerate() {
+                            counts[layer] = value
+                                .as_u64()
+                                .and_then(|v| u8::try_from(v).ok())
+                                .ok_or_else(|| {
+                                    Error::Manifest(format!(
+                                        "ep_shadow_layer_experts[{layer}] must be an unsigned byte"
+                                    ))
+                                })?;
+                        }
+                        Some(counts)
+                    }
+                };
+                let mut shadow =
+                    EpShadowContract::new_with_layer_experts(k, sel, sha, parsed_layers)?;
+                match (csf_w13, csf_w2) {
+                    (None, None) => {}
+                    (Some(raw_w13), Some(raw_w2)) => {
+                        let parse_caps = |raw: &Value, key: &str| -> Result<[u32; 40]> {
+                            let mut out = [0u32; 40];
+                            let values = raw
+                                .as_array()
+                                .filter(|v| v.len() == out.len())
+                                .ok_or_else(|| {
+                                    Error::Manifest(format!(
+                                        "{key} must be an array of 40 integers"
+                                    ))
+                                })?;
+                            for (layer, value) in values.iter().enumerate() {
+                                out[layer] = value
+                                    .as_u64()
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .ok_or_else(|| {
+                                        Error::Manifest(format!(
+                                            "{key}[{layer}] must be an unsigned 32-bit integer"
+                                        ))
+                                    })?;
+                            }
+                            Ok(out)
+                        };
+                        let w13 = parse_caps(raw_w13, "ep_shadow_csf_w13_record_capacity")?;
+                        let w2 = parse_caps(raw_w2, "ep_shadow_csf_w2_record_capacity")?;
+                        shadow = shadow.with_csf_record_capacities(w13, w2)?;
+                    }
+                    _ => {
+                        return Err(Error::Manifest(
+                            "ep_shadow_csf_w13_record_capacity and ep_shadow_csf_w2_record_capacity \
+                             must be declared together"
+                                .into(),
+                        ));
+                    }
+                }
+                Some(shadow)
             }
         };
 
@@ -1866,8 +2076,8 @@ impl ParallelismContract {
         self.is_dp_ep() && (self.ep_hetero_recv_tokens > 0 || self.ep_tbo_hetero_recv_tokens > 0)
     }
 
-    /// True when the package exports opt-in single-strip `FullMainOnly`
-    /// non-terminal `coexec_prefill{T}` graphs (`recipes#196`).
+    /// Whether the package enables single-strip `FullMainOnly` co-execution.
+    /// Terminal and non-terminal captures are discovered independently.
     #[must_use]
     pub const fn supports_coexec_prefill(&self) -> bool {
         self.is_dp_ep()
@@ -1914,14 +2124,13 @@ impl ParallelismContract {
         self.is_dp_ep() && self.narrow_mode.is_some() && self.cp_sharded_kv_decode.is_some()
     }
 
-    /// True when the package allocates per-rank hot-expert shadow replication
-    /// slots (`--ep-shadow-experts > 0`).
+    /// True when the package declares shadow replication, even for an all-cold profile.
     #[must_use]
     pub const fn supports_ep_shadow(&self) -> bool {
         self.is_dp_ep() && self.ep_shadow.is_some()
     }
 
-    /// Number of per-rank hot-expert shadow slots declared by this package,
+    /// Per-rank shadow slot ceiling declared by this package,
     /// or `0` when shadow replication is disabled.
     #[must_use]
     pub const fn ep_shadow_experts(&self) -> usize {
@@ -2498,6 +2707,148 @@ mod tests {
     }
 
     #[test]
+    fn ep_shadow_layer_experts_round_trip_and_cross_check_flat_and_nested_json() {
+        let mut layers = [0u8; 40];
+        layers[1] = 16;
+        layers[39] = 3;
+        let shadow = EpShadowContract::new(16, EpShadowSelection::Profile, Some([0xab; 32]))
+            .unwrap()
+            .with_layer_experts(layers)
+            .unwrap();
+        let contract = ParallelismContract::dp_ep(
+            4,
+            EpCodec::Mxfp8,
+            EpCodec::Bf16,
+            EpExpertLayout::Interleaved,
+            false,
+        )
+        .unwrap()
+        .with_ep_shadow(Some(shadow))
+        .unwrap();
+        let parse =
+            |p: &Value| ParallelismContract::from_server_config_json(&json!({"parallelism": p}), 4);
+        let mut p = contract.to_json();
+        assert_eq!(
+            p["ep_shadow"]["ep_shadow_layer_experts"],
+            json!(&layers[..])
+        );
+        assert_eq!(parse(&p).unwrap(), contract);
+        assert!(contract
+            .summary()
+            .contains("shadow_layers=2/40, shadow_slots=19"));
+        for key in [
+            "ep_shadow_selection",
+            "ep_shadow_profile_sha256",
+            "ep_shadow_layer_experts",
+        ] {
+            p[key] = p["ep_shadow"][key].clone();
+        }
+        assert_eq!(parse(&p).unwrap(), contract);
+        for (key, bad) in [
+            ("ep_shadow_layer_experts", json!(vec![0; 40])),
+            ("ep_shadow_selection", json!("first_k")),
+            ("ep_shadow_profile_sha256", json!("00".repeat(32))),
+        ] {
+            let mut mismatch = p.clone();
+            mismatch[key] = bad;
+            assert!(parse(&mismatch).is_err());
+        }
+        p.as_object_mut().unwrap().remove("ep_shadow");
+        assert_eq!(parse(&p).unwrap(), contract);
+        for bad in [
+            Value::Null,
+            json!(vec![0; 39]),
+            json!(vec![0; 41]),
+            json!(vec![256; 40]),
+        ] {
+            p["ep_shadow_layer_experts"] = bad;
+            assert!(parse(&p).is_err());
+        }
+        p["ep_shadow_layer_experts"] = json!(vec![0; 40]);
+        let cold = parse(&p).unwrap();
+        assert_eq!(cold.ep_shadow.unwrap().layer_experts, Some([0; 40]));
+        assert_eq!(cold.ep_shadow.unwrap().total_slots_per_rank(40), 0);
+        assert_eq!(parse(&cold.to_json()).unwrap(), cold);
+        p["ep_shadow_profile_sha256"] = Value::Null;
+        assert!(parse(&p).is_err());
+    }
+
+    #[test]
+    fn ep_shadow_router_correction_bias_named_preset_requires_paired_layers_and_digest() {
+        let mut layers = [0u8; 40];
+        layers[0] = 8;
+        layers[19] = 4;
+        layers[39] = 2;
+        let sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sha = EpShadowContract::parse_profile_sha256(sha_hex).unwrap();
+        let shadow = EpShadowContract::new_with_layer_experts(
+            8,
+            EpShadowSelection::RouterCorrectionBias,
+            Some(sha),
+            Some(layers),
+        )
+        .unwrap();
+        let contract = ParallelismContract::dp_ep(
+            4,
+            EpCodec::Mxfp8,
+            EpCodec::Bf16,
+            EpExpertLayout::Interleaved,
+            false,
+        )
+        .unwrap()
+        .with_ep_shadow(Some(shadow))
+        .unwrap();
+        let parse =
+            |p: &Value| ParallelismContract::from_server_config_json(&json!({"parallelism": p}), 4);
+        let p = contract.to_json();
+        assert_eq!(parse(&p).unwrap(), contract);
+        assert!(contract
+            .summary()
+            .contains("shadow=8 (router_correction_bias:01234567)"));
+        assert!(contract
+            .summary()
+            .contains("shadow_layers=3/40, shadow_slots=14"));
+
+        // Flat form without nested `ep_shadow` object also round-trips.
+        let flat = json!({
+            "attention_parallel": "dp",
+            "expert_parallel": "ep",
+            "dp_world_size": 4,
+            "ep_world_size": 4,
+            "ep_dispatch_codec": "mxfp8",
+            "ep_combine_codec": "bf16",
+            "ep_shadow_experts": 8,
+            "ep_shadow_selection": "router_correction_bias",
+            "ep_shadow_profile_sha256": sha_hex,
+            "ep_shadow_layer_experts": &layers[..],
+        });
+        assert_eq!(parse(&flat).unwrap(), contract);
+
+        // Fail-closed: unpaired digest, unpaired layers, and first_k with paired fields are rejected.
+        assert!(EpShadowContract::new_with_layer_experts(
+            8,
+            EpShadowSelection::RouterCorrectionBias,
+            Some(sha),
+            None,
+        )
+        .is_err());
+        assert!(EpShadowContract::new_with_layer_experts(
+            8,
+            EpShadowSelection::RouterCorrectionBias,
+            None,
+            Some(layers),
+        )
+        .is_err());
+        assert!(EpShadowContract::new_with_layer_experts(
+            8,
+            EpShadowSelection::FirstK,
+            Some(sha),
+            Some(layers),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn parses_and_validates_ep_shadow_and_streaming_bar1_preserving_legacy_json() {
         let plain = ParallelismContract::dp_ep(
             4,
@@ -2535,6 +2886,7 @@ mod tests {
         assert_eq!(j["ep_shadow"]["ep_shadow_experts"], 4);
         assert_eq!(j["ep_shadow"]["ep_shadow_selection"], "profile");
         assert_eq!(j["ep_shadow"]["ep_shadow_profile_sha256"], sha_hex);
+        assert!(j["ep_shadow"].get("ep_shadow_layer_experts").is_none());
         assert_eq!(j["ep_streaming_bar1"], true);
 
         let rt =
@@ -2689,6 +3041,69 @@ mod tests {
         bad_flat["dp_ep_cp_sharded_kv_group_size"] = json!(2);
         assert!(ParallelismContract::from_server_config_json(
             &json!({ "parallelism": bad_flat }),
+            4
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ep_shadow_csf_record_capacities_round_trip_and_fail_closed() {
+        let mut layers = [0u8; 40];
+        let mut w13 = [0u32; 40];
+        let mut w2 = [0u32; 40];
+        layers[0] = 4;
+        layers[39] = 8;
+        w13[0] = 256;
+        w2[0] = 192;
+        w13[39] = 320;
+        w2[39] = 256;
+        let shadow = EpShadowContract::new(8, EpShadowSelection::Profile, Some([0xcd; 32]))
+            .unwrap()
+            .with_layer_experts(layers)
+            .unwrap()
+            .with_csf_record_capacities(w13, w2)
+            .unwrap();
+        let contract = ParallelismContract::dp_ep(
+            4,
+            EpCodec::Mxfp8,
+            EpCodec::Mxfp8,
+            EpExpertLayout::Interleaved,
+            false,
+        )
+        .unwrap()
+        .with_ep_shadow(Some(shadow))
+        .unwrap();
+        let j = contract.to_json();
+        let rt =
+            ParallelismContract::from_server_config_json(&json!({ "parallelism": j }), 4).unwrap();
+        assert_eq!(rt, contract);
+        assert_eq!(rt.ep_shadow.unwrap().csf_w13_record_capacity(39), Some(320));
+        assert_eq!(rt.ep_shadow.unwrap().csf_w2_record_capacity(1), Some(0));
+
+        // Fail-closed checks: nonzero on K_l == 0, < 16 or unaligned on K_l > 0, half-present, null.
+        let mut bad_zero = w13;
+        bad_zero[1] = 16;
+        assert!(shadow.with_csf_record_capacities(bad_zero, w2).is_err());
+        let mut bad_small = w2;
+        bad_small[0] = 8;
+        assert!(shadow.with_csf_record_capacities(w13, bad_small).is_err());
+        let mut bad_align = w13;
+        bad_align[0] = 20;
+        assert!(shadow.with_csf_record_capacities(bad_align, w2).is_err());
+
+        let mut half = j.clone();
+        half["ep_shadow"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ep_shadow_csf_w2_record_capacity");
+        assert!(
+            ParallelismContract::from_server_config_json(&json!({ "parallelism": half }), 4)
+                .is_err()
+        );
+        let mut null_w13 = j.clone();
+        null_w13["ep_shadow"]["ep_shadow_csf_w13_record_capacity"] = Value::Null;
+        assert!(ParallelismContract::from_server_config_json(
+            &json!({ "parallelism": null_w13 }),
             4
         )
         .is_err());

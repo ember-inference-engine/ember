@@ -2276,33 +2276,33 @@ fn encode_text(full: &[DsmlMessage], context_len: usize, case: &Case) -> Result<
         }
         // Mirror `render_serving_direct`: look at the preceding message across
         // the `dropped_context_len` boundary (`index > 0`), not only within the
-        // appended suffix. When `merge_tool_messages` merges consecutive
-        // `user`/`tool` messages into `Content::Blocks(blocks)` (`blocks.len()
-        // >= 2`), a trailing `(Block::Text, Block::Text(last))` pair marks the
-        // `user -> user` boundary right before `"\n\n" + last` regardless of
-        // the preceding message role (matching `render_serving_direct`'s
-        // `run[k - 1].role == "user" && entry.role == "user"`).
+        // appended suffix, and keep `<system-reminder>` frames from advancing
+        // `shared_context_end` past a direct user prompt.
         let prev_is_assistant = index > 0 && render_from[index - 1].role == "assistant";
         let prev_is_context_user =
             index == dropped_context_len && index > 0 && render_from[index - 1].role == "user";
         shared_context_end = if case.recipe_serving && msg.role == "user" && msg.task.is_none() {
             match &msg.content {
-                Content::Blocks(blocks) if blocks.len() >= 2 => {
-                    match (&blocks[blocks.len() - 2], &blocks[blocks.len() - 1]) {
-                        (Block::Text(_), Block::Text(last)) => {
-                            prompt.text.len().checked_sub(last.len() + 2)
-                        }
-                        _ => None,
-                    }
+                Content::Blocks(blocks) => {
+                    let placeholder = image_placeholder(case.recipe_serving);
+                    let mut prefix_out = render_message_prefix(index, &msg.role, case);
+                    prefix_out.special(USER_SP);
+                    let content_start = msg_start + prefix_out.text.len();
+                    blocks_shared_context_end(
+                        blocks,
+                        msg_start,
+                        content_start,
+                        placeholder,
+                        prev_is_assistant,
+                        prev_is_context_user,
+                    )
                 }
-                Content::Blocks(blocks)
-                    if blocks.len() == 1
-                        && matches!(blocks[0], Block::Text(_))
-                        && (prev_is_assistant || prev_is_context_user) =>
+                Content::Text(text)
+                    if prev_is_assistant
+                        || (prev_is_context_user && !is_system_reminder_frame(text)) =>
                 {
                     Some(msg_start)
                 }
-                Content::Text(_) if prev_is_assistant || prev_is_context_user => Some(msg_start),
                 _ => None,
             }
         } else {
@@ -2598,6 +2598,128 @@ fn text_of(message: &DsmlMessage) -> String {
     }
 }
 
+/// Whether a user-role message carries a plugin-injected `<system-reminder>`
+/// frame (such as workspace instructions, skill catalogs, runtime context, or
+/// clock reminders).
+#[inline]
+fn is_system_reminder_frame(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("<system-reminder>") && trimmed.ends_with("</system-reminder>")
+}
+
+/// Update `shared_context_end` across a `user -> user` boundary inside a
+/// consecutive `user`/`tool` run.
+///
+/// - A `<system-reminder>` user message never advances the boundary: leading
+///   reminders (such as `AGENTS.md` and `<available_skills>`) stay grouped ahead
+///   of the first direct user prompt, and trailing per-turn reminders (such as
+///   runtime context or clock) never overwrite the boundary past a cell's unique
+///   task prompt or shadow `leading_system_boundary`.
+/// - The first transition out of leading `<system-reminder>` messages into a
+///   direct user prompt locks `shared_context_end` before that direct prompt so
+///   multi-part user prompts keep the shared prefix boundary.
+/// - Non-reminder harnesses (`[system, user(repo_map), user(task)]`,
+///   `[user(h1), user(h2), user(task)]`) retain exact existing behavior.
+#[inline]
+fn advance_user_run_shared_context_end(
+    shared_context_end: &mut Option<usize>,
+    locked_after_leading_reminder: &mut bool,
+    prev_was_reminder: bool,
+    cur_content: &str,
+    boundary_offset: usize,
+) {
+    if is_system_reminder_frame(cur_content) {
+        return;
+    }
+    if !*locked_after_leading_reminder {
+        *shared_context_end = Some(boundary_offset);
+        if prev_was_reminder {
+            *locked_after_leading_reminder = true;
+        }
+    }
+}
+
+fn blocks_shared_context_end(
+    blocks: &[Block],
+    msg_start: usize,
+    content_start: usize,
+    placeholder: &str,
+    prev_is_assistant: bool,
+    prev_is_context_user: bool,
+) -> Option<usize> {
+    let first = blocks.first()?;
+    let mut shared_context_end = match first {
+        Block::Text(text)
+            if prev_is_assistant || (prev_is_context_user && !is_system_reminder_frame(text)) =>
+        {
+            Some(msg_start)
+        }
+        _ => None,
+    };
+    let mut locked_after_leading_reminder = false;
+    let mut cursor = content_start;
+    let mut scratch = Out::default();
+    for (k, block) in blocks.iter().enumerate() {
+        if k > 0 {
+            match (&blocks[k - 1], block) {
+                (Block::Text(prev_text), Block::Text(cur_text)) => {
+                    advance_user_run_shared_context_end(
+                        &mut shared_context_end,
+                        &mut locked_after_leading_reminder,
+                        is_system_reminder_frame(prev_text),
+                        cur_text,
+                        cursor,
+                    );
+                }
+                _ => {
+                    shared_context_end = None;
+                    locked_after_leading_reminder = false;
+                }
+            }
+            cursor += 2;
+        }
+        match block {
+            Block::Text(text) => cursor += text.len(),
+            Block::Image { .. } => cursor += placeholder.len(),
+            Block::ToolResult { .. } => {
+                scratch.text.clear();
+                scratch.special_ranges.clear();
+                render_user_block_into(&mut scratch, block, placeholder);
+                cursor += scratch.text.len();
+            }
+        }
+    }
+    shared_context_end
+}
+
+fn render_user_block_into(prompt: &mut Out, block: &Block, placeholder: &str) {
+    match block {
+        Block::Text(text) => prompt.plain(text),
+        Block::Image { .. } => prompt.special(placeholder),
+        Block::ToolResult { content, .. } => {
+            prompt.plain("<tool_result>");
+            match content {
+                ToolContent::Text(text) => prompt.plain(text),
+                ToolContent::Blocks(inner_blocks) => {
+                    for (inner_index, inner) in inner_blocks.iter().enumerate() {
+                        if inner_index > 0 {
+                            prompt.plain("\n\n");
+                        }
+                        match inner {
+                            Block::Text(text) => prompt.plain(text),
+                            Block::Image { .. } => prompt.special(placeholder),
+                            other => {
+                                prompt.plain(&format!("[Unsupported {}]", block_kind(other)));
+                            }
+                        }
+                    }
+                }
+            }
+            prompt.plain("</tool_result>");
+        }
+    }
+}
+
 /// The user turn renders every block: text as plain text, image blocks as
 /// explicit special-token placeholders, tool results in their wrapper (also
 /// preserving nested image blocks as explicit placeholders), and anything else
@@ -2610,34 +2732,7 @@ fn render_user_content_into(prompt: &mut Out, message: &DsmlMessage, placeholder
                 if index > 0 {
                     prompt.plain("\n\n");
                 }
-                match block {
-                    Block::Text(text) => prompt.plain(text),
-                    Block::Image { .. } => prompt.special(placeholder),
-                    Block::ToolResult { content, .. } => {
-                        prompt.plain("<tool_result>");
-                        match content {
-                            ToolContent::Text(text) => prompt.plain(text),
-                            ToolContent::Blocks(inner_blocks) => {
-                                for (inner_index, inner) in inner_blocks.iter().enumerate() {
-                                    if inner_index > 0 {
-                                        prompt.plain("\n\n");
-                                    }
-                                    match inner {
-                                        Block::Text(text) => prompt.plain(text),
-                                        Block::Image { .. } => prompt.special(placeholder),
-                                        other => {
-                                            prompt.plain(&format!(
-                                                "[Unsupported {}]",
-                                                block_kind(other)
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        prompt.plain("</tool_result>");
-                    }
-                }
+                render_user_block_into(prompt, block, placeholder);
             }
         }
     }
@@ -3150,8 +3245,9 @@ fn render_serving_direct(
                 } else {
                     messages[run_start - 1].role == "assistant"
                 };
+                let mut locked_after_leading_reminder = false;
                 if run_start == 0 && continuation.last_role() == Some("user") {
-                    if run[0].role == "user" {
+                    if run[0].role == "user" && !is_system_reminder_frame(&run[0].content) {
                         shared_context_end = Some(prompt.abs_len());
                     } else {
                         shared_context_end = None;
@@ -3191,9 +3287,16 @@ fn render_serving_direct(
                     for (k, entry) in run.iter().enumerate() {
                         if k > 0 {
                             if run[k - 1].role == "user" && entry.role == "user" {
-                                shared_context_end = Some(prompt.abs_len());
+                                advance_user_run_shared_context_end(
+                                    &mut shared_context_end,
+                                    &mut locked_after_leading_reminder,
+                                    is_system_reminder_frame(&run[k - 1].content),
+                                    &entry.content,
+                                    prompt.abs_len(),
+                                );
                             } else {
                                 shared_context_end = None;
+                                locked_after_leading_reminder = false;
                             }
                             prompt.plain("\n\n");
                         }
@@ -3211,9 +3314,16 @@ fn render_serving_direct(
                     for (k, entry) in run.iter().enumerate() {
                         if k > 0 {
                             if run[k - 1].role == "user" && entry.role == "user" {
-                                shared_context_end = Some(prompt.abs_len());
+                                advance_user_run_shared_context_end(
+                                    &mut shared_context_end,
+                                    &mut locked_after_leading_reminder,
+                                    is_system_reminder_frame(&run[k - 1].content),
+                                    &entry.content,
+                                    prompt.abs_len(),
+                                );
                             } else {
                                 shared_context_end = None;
+                                locked_after_leading_reminder = false;
                             }
                             prompt.plain("\n\n");
                         }

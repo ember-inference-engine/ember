@@ -313,7 +313,7 @@ fn follower_batch_prep_retains_payload_for_rank_zero_collectors() {
 /// The wave admission is the path every `--gpus` request takes, and it used to
 /// construct its `Live` with `session: None`: the single path read
 /// `X-Agent-Replay-Session`, the packed path dropped it, and every live
-/// record logged `session: null` (david/agent-cell#608). One row through
+/// record logged `session: null` (field report). One row through
 /// `handle_batch` with the header the agent sends must read the session back
 /// from the JSONL record.
 #[test]
@@ -502,7 +502,10 @@ fn a_single_row_dispatch_publishes_one_request_line_and_counters() {
         assert_eq!(field["out"], "2", "the scripted answer: {line}");
         assert_eq!(field["widths"], "1-1", "one decoded lane: {line}");
         assert_eq!(field["queue_us"], "250000", "front to admission: {line}");
-        assert_eq!(field["ttft_us"], "20000", "admission to first token: {line}");
+        assert_eq!(
+            field["ttft_us"], "20000",
+            "admission to first token: {line}"
+        );
         // One line per request, and the counters name the same request: a
         // duplicate publish, a missing sample or a second clock shows up
         // here. The TTFT histogram observes the same microsecond value the
@@ -514,7 +517,10 @@ fn a_single_row_dispatch_publishes_one_request_line_and_counters() {
         assert_eq!(serving.metrics.request_prefill_seconds.count, requests);
         ttft_seen += field["ttft_us"].parse::<u64>().expect("ttft_us") as f64 / 1e6;
         let sum = serving.metrics.time_to_first_token_seconds.sum;
-        assert_eq!(sum, ttft_seen, "the TTFT histogram observes the logged spans");
+        assert_eq!(
+            sum, ttft_seen,
+            "the TTFT histogram observes the logged spans"
+        );
     }
 }
 
@@ -701,6 +707,10 @@ fn a_world_wave_captures_the_replayable_chat_body() {
             None,
         )
         .expect("the wave serves");
+    // The installed world keeps its own strong reference across rank teardown.
+    // The trace must be complete before process exit, not just on final Arc drop.
+    let _world_capture = serving.capture.clone().expect("capture collector");
+    drop(serving);
 
     let files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .expect("capture dir")
@@ -850,6 +860,7 @@ fn a_world_join_captures_its_own_body() {
     admission.leave_wave(0, 1).expect("rank leaves the wave");
     let join_reply = read_reply(join_client);
     assert!(join_reply.starts_with("HTTP/1.1 200"), "{join_reply}");
+    serving.capture.as_ref().expect("capture collector").flush();
 
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .expect("capture dir")
@@ -1222,7 +1233,10 @@ fn four_ranks_report_the_same_per_request_line_and_counters() {
             body.contains("ember_request_queue_wait_seconds_bucket{le=\"10\"} 1"),
             "rank {rank}: the 6.6 s wait is not resolved by the 10 s bound:\n{body}"
         );
-        assert!(number("out") > 1, "rank {rank}: no decoded interval: {line}");
+        assert!(
+            number("out") > 1,
+            "rank {rank}: no decoded interval: {line}"
+        );
         assert_eq!(
             number("decode_us"),
             (number("out") - 1) * 20_000,

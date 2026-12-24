@@ -12,7 +12,7 @@
 //! This module reuses the battle-tested BAR1 P2P + digest-dedup + `snapshot*`/
 //! `restore*` primitives already proven in `wide_rebalance.rs` (`dual_mode`):
 //! 1. **ROI + VRAM fail-closed gate:** only hydrates warm prompts with
-//!    `>= 8,192` (`CP2`/`CP4`) uncached tokens, prefix `<= 131,072` tokens,
+//!    `>= 8,192` (`CP2`/`CP4`) uncached tokens, prefix `<= 1,048,576` tokens,
 //!    strictly VRAM-resident owner prefix pages (never Host-NUMA VMM page IDs
 //!    or slots with unsettled async VMM promotions), and `>= 5×` estimated
 //!    compute savings over worst-case PCIe Gen4 P2P fanout + `snapshot*`/
@@ -60,9 +60,21 @@ pub(super) const CP_WARM_MIN_REMAINING_CP2_TOKENS: usize = 8_192;
 /// [`cp_warm_prefix_passes_roi`] strictly enforces `>= 5×` net compute savings
 /// over worst-case 3-helper PCIe Gen4 P2P fanout.
 pub(super) const CP_WARM_MIN_REMAINING_CP4_TOKENS: usize = 8_192;
-/// Maximum warm prefix length (`128k` tokens) eligible for one-shot Wide CP
-/// helper hydration, bounding P2P fanout latency and helper KV lease footprint.
-pub(super) const CP_WARM_MAX_PREFIX_TOKENS: usize = 131_072;
+/// Maximum warm prefix length (`1M` tokens) eligible for one-shot Wide CP
+/// helper hydration, matching the 1M-context serving envelope. The PCIe ROI
+/// gate below remains authoritative for whether a given prefix/suffix pair is
+/// worth hydrating; this ceiling only bounds a single transfer and the helper
+/// KV lease footprint.
+pub(super) const CP_WARM_MAX_PREFIX_TOKENS: usize = 1 << 20;
+/// Per-helper page ceiling advertised to the CP owner for warm-prefix
+/// hydration: one full [`CP_WARM_MAX_PREFIX_TOKENS`] prefix plus the largest
+/// offered chunk.
+#[must_use]
+pub(super) fn cp_warm_max_hydration_pages(page_tokens: usize, max_tokens: usize) -> usize {
+    CP_WARM_MAX_PREFIX_TOKENS
+        .saturating_add(max_tokens)
+        .div_ceil(page_tokens.max(1))
+}
 /// Fixed host + kernel overhead (µs) for owner `snapshot*` + helper `restore*`
 /// + stream synchronization.
 const CP_WARM_FIXED_OVERHEAD_US: f64 = 300.0;
@@ -621,7 +633,7 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
 
         // Helpers never sample (`sample: false`, non-terminal CP chunks only),
         // so pass `&[]` via `execute_rank_local_restore` to skip building a
-        // full-vocab `PromptHistogram` over up to 128k tokens on CPU.
+        // full-vocab `PromptHistogram` over the warm prefix on CPU.
         serving.execute_rank_local_restore(
             slot,
             state_slot,
@@ -833,7 +845,8 @@ mod tests {
     }
 
     #[test]
-    fn warm_cp_roi_gate_accepts_high_roi_warm_turns_and_rejects_short_or_huge_prefixes() {
+    fn warm_cp_roi_gate_accepts_high_roi_warm_turns_through_1m_and_rejects_short_or_oversize_prefixes(
+    ) {
         // Real DSV4.1 Flash geometry: 128-tok pages, ~192 KB/page (~1.5 KB/tok), 3.04 MB state row.
         let pt = 128;
         let page_bytes = 192 * 1024;
@@ -902,10 +915,48 @@ mod tests {
             page_bytes,
             state_bytes
         ));
-        // Prefix > 128k cap -> FAIL.
-        assert!(!cp_warm_prefix_passes_roi(
+        // 140k warm prefix + 32k uncached on CP4 (~28x ROI) -> PASS: the
+        // former 128k ceiling must no longer lock warm DSH turns out.
+        assert!(cp_warm_prefix_passes_roi(
             140_000,
             32_768,
+            4,
+            pt,
+            page_bytes,
+            state_bytes
+        ));
+        // Full 1M prefix + 64k uncached on CP4 (~7.6x ROI) -> PASS.
+        assert!(cp_warm_prefix_passes_roi(
+            1_048_576,
+            65_536,
+            4,
+            pt,
+            page_bytes,
+            state_bytes
+        ));
+        // Same 1M prefix + 32k uncached on CP2 (~6.8x ROI) -> PASS.
+        assert!(cp_warm_prefix_passes_roi(
+            1_048_576,
+            32_768,
+            2,
+            pt,
+            page_bytes,
+            state_bytes
+        ));
+        // 1M prefix with only an 8k suffix: inside the length ceiling, but the
+        // PCIe ROI gate rejects the transfer (< 1x) and keeps the work 1-GPU.
+        assert!(!cp_warm_prefix_passes_roi(
+            1_048_576,
+            8_192,
+            4,
+            pt,
+            page_bytes,
+            state_bytes
+        ));
+        // Prefix above the 1M ceiling -> FAIL even with a long suffix.
+        assert!(!cp_warm_prefix_passes_roi(
+            1_048_577,
+            262_144,
             4,
             pt,
             page_bytes,
@@ -920,6 +971,16 @@ mod tests {
             page_bytes,
             state_bytes
         ));
+    }
+
+    #[test]
+    fn warm_cp_helper_page_ceiling_covers_full_1m_prefix_plus_chunk() {
+        // Real DSV4.1 geometry: 128-token pages, 8k CP chunk -> 8,192 prefix
+        // pages + 64 chunk pages. The old 128k ceiling advertised only 1,088.
+        assert_eq!(cp_warm_max_hydration_pages(128, 8_192), 8_256);
+        assert_eq!(cp_warm_max_hydration_pages(128, 4_096), 8_224);
+        // Every offered chunk fits even at a one-token page and with 1M tokens.
+        assert_eq!(cp_warm_max_hydration_pages(1, 1), 1_048_577);
     }
 
     #[test]
@@ -1107,7 +1168,7 @@ mod tests {
                             serving.cached.push_back(crate::serve::CachedPrefix {
                                 key: crate::prefix_cache::PackageIdentity::new(
                                     crate::prefix_cache::PrefixIdentity {
-                                        tokens: prefix_ids_r[..40 * 128].to_vec(),
+                                        tokens: prefix_ids_r[..40 * 128].into(),
                                         render: crate::prefix_cache::RenderIdentity {
                                             style: 0,
                                             thinking: false,
@@ -2391,7 +2452,7 @@ mod tests {
             for (idx, slot) in (257i64..=263i64).enumerate() {
                 serving.cached.push_back(CachedPrefix {
                     key: PackageIdentity::new(PrefixIdentity {
-                        tokens: vec![(8000 + idx) as u32; 128],
+                        tokens: vec![(8000 + idx) as u32; 128].into(),
                         render: RenderIdentity {
                             style: 0,
                             thinking: false,

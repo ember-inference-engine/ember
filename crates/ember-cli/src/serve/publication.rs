@@ -469,16 +469,18 @@ impl Serving {
         let mut facts = FrameFacts::default();
         let bundle = if let Some(refusal) = refusal {
             facts.frame_outcome = Some("error");
-            self.capture_native_error(
-                &lane.req,
-                &lane.out,
-                &lane.chunk.model,
-                u64::from(lane.budget),
-                refusal,
-                lane.public_id(),
-                lane.session.as_deref(),
-                lane.native.as_ref().and_then(|n| n.provenance.as_deref()),
-            )
+            lane.failure_bundle.clone().or_else(|| {
+                self.capture_native_error(
+                    &lane.req,
+                    &lane.out,
+                    &lane.chunk.model,
+                    u64::from(lane.budget),
+                    refusal,
+                    lane.public_id(),
+                    lane.session.as_deref(),
+                    lane.native.as_ref().and_then(|n| n.provenance.as_deref()),
+                )
+            })
         } else {
             lane.failure_bundle.clone()
         };
@@ -861,11 +863,7 @@ impl Serving {
             && lane.cache_boundary <= lane.resume.prefix_len
             && lane.resume.prefix_slot != lane.resume.snapshot_slot
             && self.reserved_snapshots.contains(&lane.resume.snapshot_slot)
-            && self.cached.iter().any(|entry| {
-                entry.slot == lane.resume.prefix_slot
-                    && !entry.poisoned
-                    && entry.key.span() >= lane.ids.len()
-            })
+            && self.cached_slot_covers(lane.resume.prefix_slot, lane.ids.len())
         {
             lane.early_prefix_attempted = true;
             let cache_owner = lane.per_request.cache_owner;
@@ -962,9 +960,9 @@ impl Serving {
             // this still-decoding lane's device page table is actively reading.
             // A sub-page entry (`stored_pages == 0`) drops 0 pages and is always safe.
             if self.session_cache && stored_pages > 0 {
-                let Some(key) = store_key_with_salt(
+                let Some(key) = store_key_with_salt_shared(
                     boot,
-                    &lane.ids[..usable],
+                    &lane.ids,
                     lane.reasoning_expected,
                     &self.render,
                     usable,
@@ -996,7 +994,7 @@ impl Serving {
             }
             let store_started = self.cache_events.enabled().then(std::time::Instant::now);
             self.cache_events.last_store_suppressed = None;
-            let stored = self.prefix_store_with_dense_and_salt(
+            let stored = self.prefix_store_with_dense_and_salt_shared(
                 &lane.ids,
                 effective_boundary,
                 lane.session_boundary,
@@ -1014,6 +1012,7 @@ impl Serving {
             );
             if stored {
                 let stored_slot = lane.resume.snapshot_slot;
+                self.note_session_slot(lane.session.as_deref(), lane.cache_salt, stored_slot);
                 lane.cache_boundary = lane.cache_boundary.max(effective_boundary);
                 if let Some((tag, pages)) = self.cached.mutate_metadata_by_slot_ret(
                     stored_slot,
@@ -1104,7 +1103,7 @@ impl Serving {
             self.cache_events.set_owner(cache_owner);
         }
         self.cache_events.last_store_suppressed = None;
-        let published = self.prefix_finish_hit_session_with_dense_and_salt(
+        let published = self.prefix_finish_hit_session_with_dense_and_salt_shared(
             lane.prefix_ticket.take(),
             lane.resume.prefix_len,
             lane.resume.prefix_slot,
@@ -1122,6 +1121,7 @@ impl Serving {
         );
         if published {
             let stored_slot = lane.resume.snapshot_slot;
+            self.note_session_slot(lane.session.as_deref(), lane.cache_salt, stored_slot);
             if let Some((tag, pages)) = self.cached.mutate_metadata_by_slot_ret(
                 stored_slot,
                 &mut self.resident_chain_index,
@@ -1237,7 +1237,7 @@ impl Serving {
             self.prefix_finish_miss(lane.prefix_ticket.take(), false, lane.resume.snapshot_slot);
             false
         } else if lane.resume.prefix_len > 0 {
-            self.prefix_finish_hit_session_with_dense_and_salt(
+            self.prefix_finish_hit_session_with_dense_and_salt_shared(
                 lane.prefix_ticket.take(),
                 lane.resume.prefix_len,
                 lane.resume.prefix_slot,
@@ -1256,7 +1256,7 @@ impl Serving {
                 lane.cache_salt,
             )
         } else {
-            let stored = self.prefix_store_with_dense_and_salt(
+            let stored = self.prefix_store_with_dense_and_salt_shared(
                 &lane.ids,
                 lane.cache_boundary,
                 lane.session_boundary,
@@ -1320,6 +1320,11 @@ impl Serving {
             }
         }
         if published {
+            self.note_session_slot(
+                lane.session.as_deref(),
+                lane.cache_salt,
+                lane.resume.snapshot_slot,
+            );
             self.stamp_snapshot_writer(
                 lane.resume.snapshot_slot,
                 lane.slot,
@@ -2295,6 +2300,7 @@ impl Serving {
                 session_boundary: input.session_boundary,
                 test: input.test,
                 cache_salt: input.cache_salt,
+                prefix_requirement: input.prefix_requirement,
             };
             seen.insert(&plan.request.prompts[index], index);
             inputs.push(prepared);
@@ -2366,6 +2372,9 @@ impl Serving {
                 &message,
                 code,
             ),
+            CompletionGroupRefusal::PrefixCacheMiss(miss) => {
+                reply_prefix_cache_miss(conn, &mut self.metrics, WireProtocol::Completions, miss)
+            }
             CompletionGroupRefusal::Server(error) => {
                 serve_err!("[  warn  ] completion group failed: {error:#}");
                 reply_protocol_error(
@@ -3724,6 +3733,65 @@ mod completion_dedup_tests {
             text.contains("error"),
             "expected SSE terminal error frame: {text}"
         );
+    }
+
+    #[test]
+    fn answer_failed_lane_reuses_existing_failure_bundle_on_native_tool_refusal() {
+        let mut serving = crate::serve::tests::replay_dsv41_serving(&[], false);
+        let unique = format!(
+            "ember-pub-bundle-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let cap_dir = dir.join("capture");
+        let log_path = dir.join("request-log.jsonl");
+        serving.capture = Some(std::sync::Arc::new(
+            crate::dogfood::RequestCapture::failures_only(&cap_dir)
+                .expect("failures_only capture dir"),
+        ));
+        serving.metrics.request_log = Some(std::sync::Arc::new(
+            crate::dogfood::RequestLog::for_test(
+                &log_path,
+                crate::dogfood::REQUEST_LOG_ROTATE_BYTES,
+                "test-bundle-reuse",
+            )
+            .expect("open request log"),
+        ));
+
+        let (conn, _client) = crate::serve::tests::pair();
+        let mut lane = crate::serve::tests::test_live(conn);
+        lane.slot = 2;
+        lane.streaming = true;
+        lane.req = std::sync::Arc::new(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+        }));
+        lane.out = vec![10, 11];
+        lane.failure_bundle = Some("failure-000099.json.gz".to_string());
+        assert!(ensure_lane_stream(&mut lane).expect("start sse stream"));
+
+        let err = anyhow::Error::new(NativeToolRefusal::unsatisfied());
+        serving.answer_failed_lane(&mut lane, &err);
+        drop(lane);
+
+        assert!(
+            !cap_dir.join("failure-000001.json.gz").exists(),
+            "answer_failed_lane must reuse existing lane.failure_bundle instead of capturing a duplicate"
+        );
+        let log_body = std::fs::read_to_string(&log_path).expect("read request-log.jsonl");
+        let row: serde_json::Value =
+            serde_json::from_str(log_body.trim()).expect("valid JSONL row");
+        assert_eq!(
+            row["failure_bundle"].as_str(),
+            Some("failure-000099.json.gz")
+        );
+        assert_eq!(row["frame_outcome"].as_str(), Some("error"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

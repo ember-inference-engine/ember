@@ -49,12 +49,12 @@ use super::p2p_transfer::{
     WidePeerHydrationRejection,
 };
 use super::shadow_eplb::{
-    compute_shadow_vram_bytes_per_rank, CudaShadowP2pBackend, EpShadowMode, ShadowEplbConfig,
-    ShadowEplbController, ShadowEplbHealthSnapshot, ShadowLayerRankBinding, ShadowQuiescePatch,
-    ShadowRankMemoryTable, ShadowRankRegistration, ShadowRefreshPlan, ShadowRefreshReceipt,
-    ShadowRoutingSummary, ShadowWindowMetrics,
+    CudaShadowP2pBackend, EpShadowMode, ShadowEplbConfig, ShadowEplbController,
+    ShadowEplbHealthSnapshot, ShadowLayerRankBinding, ShadowQuiescePatch, ShadowRankMemoryTable,
+    ShadowRankRegistration, ShadowRefreshPlan, ShadowRefreshReceipt, ShadowRoutingSummary,
+    ShadowWindowMetrics,
 };
-use super::shadow_oracle::{compute_shadow_oracle_report, ShadowOracleCurve, ShadowOracleReport};
+use super::shadow_oracle::{ShadowOracleCache, ShadowOracleCurve, ShadowOracleReport};
 use super::shadow_probe::ShadowProbeDrain;
 use super::shadow_refresh::{
     ShadowRankDeviceOps, ShadowRefreshCoordinator, ShadowRefreshStepOutcome,
@@ -267,9 +267,10 @@ struct FallbackOracleTracker {
     num_layers: usize,
     world_size: usize,
     local_experts: usize,
-    shadow_slots: usize,
+    shadow_slots: Box<[usize]>,
     layout: ember_core::EpExpertLayout,
     banks: Vec<Vec<u64>>,
+    oracle_cache: ShadowOracleCache,
 }
 
 impl FallbackOracleTracker {
@@ -277,9 +278,17 @@ impl FallbackOracleTracker {
         num_layers: usize,
         world_size: usize,
         local_experts: usize,
-        shadow_slots: usize,
+        shadow: Option<ember_core::EpShadowContract>,
         layout: ember_core::EpExpertLayout,
     ) -> Self {
+        let shadow_slots = match shadow.and_then(|s| s.layer_experts) {
+            Some(layers) => layers
+                .into_iter()
+                .filter(|&k| k != 0)
+                .map(usize::from)
+                .collect(),
+            None => vec![shadow.map_or(0, |s| s.experts_per_rank); num_layers].into_boxed_slice(),
+        };
         let total_experts = world_size.saturating_mul(local_experts);
         let bank_count = num_layers.saturating_mul(world_size);
         Self {
@@ -289,6 +298,7 @@ impl FallbackOracleTracker {
             shadow_slots,
             layout,
             banks: vec![vec![0u64; total_experts]; bank_count],
+            oracle_cache: ShadowOracleCache::default(),
         }
     }
 
@@ -300,6 +310,7 @@ impl FallbackOracleTracker {
         let Some(bank) = self.banks.get_mut(idx) else {
             return;
         };
+        self.oracle_cache.invalidate();
         for (dst, &c) in bank.iter_mut().zip(counts.iter()) {
             *dst = dst.saturating_add(c);
         }
@@ -309,6 +320,7 @@ impl FallbackOracleTracker {
         if rank >= self.world_size {
             return;
         }
+        self.oracle_cache.invalidate();
         for layer in 0..self.num_layers {
             let idx = layer.saturating_mul(self.world_size).saturating_add(rank);
             if let Some(bank) = self.banks.get_mut(idx) {
@@ -317,20 +329,25 @@ impl FallbackOracleTracker {
         }
     }
 
-    fn oracle_report(&self) -> ShadowOracleReport {
-        compute_shadow_oracle_report(
-            self.banks.iter().enumerate().map(|(idx, counts)| {
-                (
-                    idx / self.world_size,
-                    idx % self.world_size,
-                    counts.as_slice(),
-                )
-            }),
+    fn oracle_report(&mut self) -> &ShadowOracleReport {
+        let banks = &self.banks;
+        let shadow_slots = &self.shadow_slots;
+        let (num_layers, world_size, local_experts, layout) = (
             self.num_layers,
             self.world_size,
             self.local_experts,
-            self.shadow_slots,
             self.layout,
+        );
+        self.oracle_cache.get_or_compute(
+            banks
+                .iter()
+                .enumerate()
+                .map(|(idx, counts)| (idx / world_size, idx % world_size, counts.as_slice())),
+            num_layers,
+            world_size,
+            local_experts,
+            |layer| shadow_slots[layer],
+            layout,
         )
     }
 }
@@ -347,7 +364,7 @@ pub(crate) enum ShadowRefreshPlanDecision {
     Proposed {
         plan: ShadowRefreshPlan,
         quiesce_patches: Vec<ShadowQuiescePatch>,
-        pre_phase3_tables: Vec<(usize, usize, Vec<i32>)>,
+        pre_phase3_tables: super::shadow_eplb::ShadowRollbackTables,
     },
 }
 
@@ -396,31 +413,29 @@ impl ShadowEplbWorldInner {
         }
     }
 
-    fn snapshot(&self) -> Option<ShadowEplbHealthSnapshot> {
-        if let Some(ctrl) = &self.controller {
-            let mut snap = ctrl.health_snapshot(self.planes_per_layer, self.bytes_per_expert_layer);
-            snap.mode = self.mode;
-            snap.selection = self.selection;
-            let mut routing = self.routing;
-            let fb_report = self
+    fn snapshot(&mut self) -> Option<ShadowEplbHealthSnapshot> {
+        if let Some(ctrl) = &mut self.controller {
+            // Drains update the live histogram before staged windows reach
+            // the controller. Select it first, avoiding a second sort and
+            // allocation after each flush while the world lock is held.
+            let live = self
                 .fallback_oracle
-                .as_ref()
+                .as_mut()
                 .map(FallbackOracleTracker::oracle_report)
                 .filter(|r| {
                     r.active_topk_bps > 0
                         || r.curve != ShadowOracleCurve::default()
                         || !r.elastic_active_k_layer_alloc.is_empty()
                 });
-            if let Some(live_oracle) = fb_report {
-                routing.oracle_topk_remote_deflected_bps = live_oracle.active_topk_bps;
-                routing.oracle_curve = live_oracle.curve;
-                snap.elastic_active_k_layer_alloc = live_oracle.elastic_active_k_layer_alloc;
-            } else {
-                routing.oracle_topk_remote_deflected_bps =
-                    snap.routing.oracle_topk_remote_deflected_bps;
-                routing.oracle_curve = snap.routing.oracle_curve;
-            }
-            snap.routing = routing;
+            let mut snap =
+                ctrl.health_snapshot(self.planes_per_layer, self.bytes_per_expert_layer, live);
+            snap.mode = self.mode;
+            snap.selection = self.selection;
+            snap.routing = ShadowRoutingSummary {
+                oracle_topk_remote_deflected_bps: snap.routing.oracle_topk_remote_deflected_bps,
+                oracle_curve: snap.routing.oracle_curve,
+                ..self.routing
+            };
             if self.mode == EpShadowMode::Off {
                 snap.adaptive_ready = false;
                 snap.populated_slots = 0;
@@ -439,11 +454,11 @@ impl ShadowEplbWorldInner {
                     snap.selection = self.selection;
                 }
                 let mut routing = self.routing;
-                if let Some(fb) = &self.fallback_oracle {
+                if let Some(fb) = self.fallback_oracle.as_mut() {
                     let report = fb.oracle_report();
                     routing.oracle_topk_remote_deflected_bps = report.active_topk_bps;
                     routing.oracle_curve = report.curve;
-                    snap.elastic_active_k_layer_alloc = report.elastic_active_k_layer_alloc;
+                    snap.elastic_active_k_layer_alloc = report.elastic_active_k_layer_alloc.clone();
                 } else {
                     snap.elastic_active_k_layer_alloc = self.elastic_active_k_layer_alloc.clone();
                 }
@@ -1056,7 +1071,14 @@ pub(crate) struct DualModeWorldState {
     #[cfg(test)]
     wide_parked_fast_path_hits: Vec<AtomicUsize>,
     has_narrow_published_heads: AtomicBool,
+    /// Bit `r` is set iff rank `r` owns at least one active Narrow cold
+    /// shared-head pioneer claim in `narrow_pioneers.active`. Maintained under
+    /// the same mutex so the steady no-claim `sync_rank_narrow_pioneers` path
+    /// can return lock-free and zero-allocation.
+    narrow_pioneer_owners: AtomicU64,
     narrow_pioneers: Mutex<NarrowPioneerCoordinator>,
+    #[cfg(test)]
+    narrow_pioneer_fast_path_skips: AtomicUsize,
     cp_sharded_kv: super::sharded_kv::CpShardedKvCoordinator,
     inner: Mutex<DualModeInner>,
     sync: DualModeCohortSync,
@@ -1123,7 +1145,10 @@ impl DualModeWorldState {
             #[cfg(test)]
             wide_parked_fast_path_hits: (0..degree).map(|_| AtomicUsize::new(0)).collect(),
             has_narrow_published_heads: AtomicBool::new(false),
+            narrow_pioneer_owners: AtomicU64::new(0),
             narrow_pioneers: Mutex::new(NarrowPioneerCoordinator::default()),
+            #[cfg(test)]
+            narrow_pioneer_fast_path_skips: AtomicUsize::new(0),
             cp_sharded_kv: super::sharded_kv::CpShardedKvCoordinator::new(
                 degree,
                 timeout,
@@ -1620,6 +1645,7 @@ impl DualModeWorldState {
             snapshot_row,
             snapshot_row.map(PeerStateRowSource::StatePoolRow),
         )
+        .0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1632,9 +1658,9 @@ impl DualModeWorldState {
         page_ids: Vec<u32>,
         snapshot_row: Option<usize>,
         snapshot_source: Option<PeerStateRowSource>,
-    ) -> u64 {
+    ) -> (u64, Option<u64>) {
         self.sync.with_live_state(|st| {
-            let id = st.register_parked_checkpoint(
+            let (id, replaced) = st.register_parked_checkpoint(
                 owner_rank,
                 parked_tokens,
                 block_digests,
@@ -1654,7 +1680,7 @@ impl DualModeWorldState {
                     .store(prev | bit, Ordering::Release);
             }
             self.sync_parked_atomics(st);
-            id
+            (id, replaced)
         })
     }
 
@@ -1852,7 +1878,10 @@ impl DualModeWorldState {
                 epoch_before,
                 epoch_after,
             );
-            if let Some(ref mut prev_sig) = guard.0 {
+            if guard.1.needs_parked_prune() {
+                // A demoted winner can expose an older equal-history source.
+                guard.0 = None;
+            } else if let Some(ref mut prev_sig) = guard.0 {
                 if prev_sig.1 == ring_key_before
                     && prev_sig.4 == vmm_vram_page_limit
                     && prev_sig.5 == epoch_before
@@ -1900,6 +1929,21 @@ impl DualModeWorldState {
         }
         self.sync
             .with_live_state(|st| st.is_parked_slot_pinned(owner_rank, snapshot_row))
+    }
+
+    /// Snapshot of `snapshot_row`s owned by `owner_rank` with active
+    /// cross-rank BAR1 P2P reader pins. Atomic fast path when the world has no
+    /// active P2P pins (`O(1)`, zero live-state lock); otherwise one live-state
+    /// lock for the whole wave-boundary slot-graph build instead of one per
+    /// cached entry. Order is unspecified; callers iterate the pinned rows
+    /// directly.
+    #[must_use]
+    pub(crate) fn pinned_parked_snapshot_rows_for_rank(&self, owner_rank: usize) -> Vec<usize> {
+        if self.active_p2p_pin_refs.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.sync
+            .with_live_state(|st| st.pinned_snapshot_rows_for_rank(owner_rank))
     }
 
     pub(crate) fn register_async_wide_pin_watcher(&self, watcher: Arc<AsyncWidePinWatcher>) {
@@ -2801,9 +2845,8 @@ impl DualModeWorldState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.mode = mode;
         guard.selection = Some(ep_shadow.selection);
-        if mode == EpShadowMode::Probe {
-            guard.routing.probe_active = true;
-        }
+        guard.routing.probe_active =
+            mode == EpShadowMode::Probe && ep_shadow.layer_experts != Some([0; 40]);
         let active = mode.allows_adaptive_refresh()
             && guard.controller.is_some()
             && self.shadow_eplb_table.get().is_some();
@@ -2831,6 +2874,16 @@ impl DualModeWorldState {
             reg.rank
         );
         if let Some(c) = parallelism.ep_shadow {
+            super::shadow_eplb::validate_shadow_layers(
+                &c,
+                reg.model_layer_ids.iter().copied(),
+                reg.total_experts,
+            )?;
+            ensure!(
+                reg.bindings.len() == reg.model_layer_ids.len()
+                    && reg.shadow_slots_per_rank == c.experts_per_rank,
+                "shadow registration does not match signed layer geometry"
+            );
             guard.selection = Some(c.selection);
         }
         if guard.static_only_reason.is_some() {
@@ -2880,6 +2933,9 @@ impl DualModeWorldState {
         if bytes_per_expert_layer > 0 {
             cfg.expert_bytes = bytes_per_expert_layer;
         }
+        if !regs[0].bindings.is_empty() {
+            cfg.set_layer_expert_bytes(regs[0].layer_bytes_per_expert())?;
+        }
         let mut all_bindings: Vec<ShadowLayerRankBinding> = Vec::with_capacity(num_layers * world);
         for r in &regs {
             all_bindings.extend(r.bindings.iter().cloned());
@@ -2899,7 +2955,6 @@ impl DualModeWorldState {
         } else {
             None
         };
-        let shadow_slots_per_rank = cfg.shadow_slots_per_rank;
         let controller = ShadowEplbController::new(cfg, initial_slots.as_deref())?;
         let _ = self.shadow_eplb_table.set(table);
         guard.planes_per_layer = planes_per_layer;
@@ -2915,7 +2970,7 @@ impl DualModeWorldState {
                 num_layers,
                 world,
                 local_experts,
-                shadow_slots_per_rank,
+                parallelism.ep_shadow,
                 parallelism.ep_expert_layout,
             ));
         }
@@ -2981,6 +3036,7 @@ impl DualModeWorldState {
         local_experts: usize,
         planes_per_layer: usize,
         bytes_per_expert_layer: u64,
+        shadow_vram_bytes_per_rank: u64,
         populated_slots_rank: usize,
         reason: String,
     ) -> ShadowEplbHealthSnapshot {
@@ -3000,25 +3056,19 @@ impl DualModeWorldState {
             .last_snapshot
             .as_ref()
             .map_or(0, |s| s.populated_slots);
-        let total_slots = num_layers
-            .saturating_mul(world_size)
-            .saturating_mul(shadow_slots_per_rank);
+        let slots_per_rank = parallelism
+            .ep_shadow
+            .map_or(0, |s| s.total_slots_per_rank(num_layers));
+        let total_slots = slots_per_rank.saturating_mul(world_size);
         let populated_slots = prev_populated
             .saturating_add(populated_slots_rank)
             .min(total_slots);
-        let shadow_vram_bytes_per_rank = compute_shadow_vram_bytes_per_rank(
-            num_layers,
-            world_size,
-            local_experts,
-            shadow_slots_per_rank,
-            bytes_per_expert_layer,
-        );
         if guard.fallback_oracle.is_none() && num_layers > 0 && local_experts > 0 {
             guard.fallback_oracle = Some(FallbackOracleTracker::new(
                 num_layers,
                 world_size,
                 local_experts,
-                shadow_slots_per_rank,
+                parallelism.ep_shadow,
                 parallelism.ep_expert_layout,
             ));
         }
@@ -3060,6 +3110,7 @@ impl DualModeWorldState {
         local_experts: usize,
         planes_per_layer: usize,
         bytes_per_expert_layer: u64,
+        shadow_vram_bytes_per_rank: u64,
     ) -> ShadowEplbHealthSnapshot {
         let mut guard = self
             .shadow_eplb
@@ -3074,16 +3125,10 @@ impl DualModeWorldState {
         guard.planes_per_layer = planes_per_layer;
         guard.bytes_per_expert_layer = bytes_per_expert_layer;
         guard.static_only_reason = Some("disabled via --ep-shadow=off".into());
-        let total_slots = num_layers
-            .saturating_mul(world_size)
-            .saturating_mul(shadow_slots_per_rank);
-        let shadow_vram_bytes_per_rank = compute_shadow_vram_bytes_per_rank(
-            num_layers,
-            world_size,
-            local_experts,
-            shadow_slots_per_rank,
-            bytes_per_expert_layer,
-        );
+        let slots_per_rank = parallelism
+            .ep_shadow
+            .map_or(0, |s| s.total_slots_per_rank(num_layers));
+        let total_slots = slots_per_rank.saturating_mul(world_size);
         let snap = ShadowEplbHealthSnapshot {
             mode: EpShadowMode::Off,
             selection: guard.selection,
@@ -3197,25 +3242,23 @@ impl DualModeWorldState {
                     guard.staged_dirty[idx] = true;
                 }
             }
-            if let Some(fb) = guard.fallback_oracle.as_mut() {
-                for (layer, counts) in &drain.layer_hist_deltas {
-                    fb.observe(*layer, rank, counts);
-                }
-                let report = fb.oracle_report();
-                guard.routing.oracle_topk_remote_deflected_bps = report.active_topk_bps;
-                guard.routing.oracle_curve = report.curve;
-                guard.elastic_active_k_layer_alloc = report.elastic_active_k_layer_alloc;
-            }
-        } else if let Some(fb) = guard.fallback_oracle.as_mut() {
+        }
+        let ShadowEplbWorldInner {
+            fallback_oracle,
+            routing,
+            elastic_active_k_layer_alloc,
+            ..
+        } = &mut *guard;
+        if let Some(fb) = fallback_oracle {
             for (layer, counts) in &drain.layer_hist_deltas {
                 fb.observe(*layer, rank, counts);
             }
             let report = fb.oracle_report();
-            guard.routing.oracle_topk_remote_deflected_bps = report.active_topk_bps;
-            guard.routing.oracle_curve = report.curve;
-            guard.elastic_active_k_layer_alloc = report.elastic_active_k_layer_alloc;
+            routing.oracle_topk_remote_deflected_bps = report.active_topk_bps;
+            routing.oracle_curve = report.curve;
+            elastic_active_k_layer_alloc.clone_from(&report.elastic_active_k_layer_alloc);
         }
-        Ok(guard.routing)
+        Ok(*routing)
     }
 
     /// Lock-free check for whether boot `self_test` is currently gating online
@@ -3419,7 +3462,7 @@ impl DualModeWorldState {
     /// `ep_shadow`.
     #[must_use]
     pub(crate) fn shadow_eplb_snapshot(&self) -> Option<ShadowEplbHealthSnapshot> {
-        let guard = self
+        let mut guard = self
             .shadow_eplb
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3561,7 +3604,38 @@ impl DualModeWorldState {
             return false;
         }
         guard.active.insert(key, rank);
+        self.set_narrow_pioneer_owner_bit(rank, true);
         true
+    }
+
+    #[inline]
+    fn narrow_pioneer_owner_bit(rank: usize) -> Option<u64> {
+        (rank < u64::BITS as usize).then(|| 1u64 << rank)
+    }
+
+    /// Lock-free check: true iff `rank` owns at least one active Narrow cold
+    /// shared-head pioneer claim, or the rank is outside the atomic mask and
+    /// must take the locked path.
+    #[inline]
+    pub(crate) fn has_rank_narrow_pioneer_claims(&self, rank: usize) -> bool {
+        let Some(bit) = Self::narrow_pioneer_owner_bit(rank) else {
+            return true;
+        };
+        self.narrow_pioneer_owners.load(Ordering::Acquire) & bit != 0
+    }
+
+    /// Publish `rank`'s owner bit after a mutation made under the
+    /// `narrow_pioneers` mutex.
+    #[inline]
+    fn set_narrow_pioneer_owner_bit(&self, rank: usize, owned: bool) {
+        let Some(bit) = Self::narrow_pioneer_owner_bit(rank) else {
+            return;
+        };
+        if owned {
+            self.narrow_pioneer_owners.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.narrow_pioneer_owners.fetch_and(!bit, Ordering::AcqRel);
+        }
     }
 
     /// Whether a peer rank (not `rank`) currently holds the Narrow fleet-wide
@@ -3579,12 +3653,34 @@ impl DualModeWorldState {
 
     /// Reconcile `rank`'s live Narrow cold shared-head pioneer claims against
     /// the exact set of active pioneers currently resident in `rank`'s `lives`.
+    ///
+    /// Rank-local caller invariant: calls for a given `rank` are serialized on
+    /// that rank's serving thread (all production call sites in
+    /// `dp_ep_wave.rs`, `dual_mode_step.rs` and `deferred_joins.rs` pass
+    /// `self.rank` from the rank thread). The lock-free owner-bit read below is
+    /// therefore ordered after any earlier claim mutation for that rank; a
+    /// second concurrent caller for the same rank could miss a claim whose
+    /// insert has not yet set the bit and would need the locked path.
     pub(crate) fn sync_rank_narrow_pioneers(
         &self,
         rank: usize,
         owned_keys: impl IntoIterator<Item = NarrowHeadKey>,
     ) {
-        let owned: Vec<NarrowHeadKey> = owned_keys.into_iter().collect();
+        let mut owned_iter = owned_keys.into_iter();
+        let first = owned_iter.next();
+        // Steady Wide decode carries no live Narrow pioneers and this rank owns
+        // no active claim: skip the global mutex and heap allocation entirely.
+        if first.is_none() && !self.has_rank_narrow_pioneer_claims(rank) {
+            #[cfg(test)]
+            self.narrow_pioneer_fast_path_skips
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut owned: Vec<NarrowHeadKey> = Vec::new();
+        if let Some(first) = first {
+            owned.push(first);
+            owned.extend(owned_iter);
+        }
         let mut guard = self
             .narrow_pioneers
             .lock()
@@ -3595,6 +3691,7 @@ impl DualModeWorldState {
         for key in owned {
             guard.active.entry(key).or_insert(rank);
         }
+        self.set_narrow_pioneer_owner_bit(rank, guard.active.values().any(|&owner| owner == rank));
     }
 
     /// Release every active Narrow cold pioneer claim held by `rank` (called on
@@ -3605,6 +3702,7 @@ impl DualModeWorldState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active.retain(|_, owner| *owner != rank);
+        self.set_narrow_pioneer_owner_bit(rank, false);
     }
 
     /// Record that `rank` has synced a physical resident shared-head checkpoint
@@ -3623,6 +3721,10 @@ impl DualModeWorldState {
             .store(true, Ordering::Release);
         if guard.active.get(&key).copied() == Some(rank) {
             guard.active.remove(&key);
+            self.set_narrow_pioneer_owner_bit(
+                rank,
+                guard.active.values().any(|&owner| owner == rank),
+            );
         }
     }
 
@@ -4237,6 +4339,101 @@ mod tests {
     }
 
     #[test]
+    fn narrow_pioneer_sync_fast_path_skips_empty_claims_and_maintains_owner_mask() {
+        let policy = crate::dual_mode::DualModePolicy::for_narrow_lanes(4, 32);
+        let dm = DualModeWorldState::new(policy);
+        let k0: NarrowHeadKey = (17_792, 0xCAFE_BABE, true, false);
+        let k1: NarrowHeadKey = (17_793, 0xDEAD_BEEF, true, false);
+
+        // Steady Wide decode owns no Narrow pioneer claims: repeated empty
+        // reconciles take the lock-free fast path.
+        for _ in 0..4 {
+            dm.sync_rank_narrow_pioneers(0, std::iter::empty());
+        }
+        assert_eq!(dm.narrow_pioneer_fast_path_skips.load(Ordering::Relaxed), 4);
+        assert!(!dm.has_rank_narrow_pioneer_claims(0));
+
+        // Claim sets the rank's owner bit; a non-empty reconcile keeps it.
+        assert!(dm.try_claim_narrow_pioneer(0, k0));
+        assert!(dm.has_rank_narrow_pioneer_claims(0));
+        assert!(!dm.has_rank_narrow_pioneer_claims(1));
+        dm.sync_rank_narrow_pioneers(0, [k0]);
+        assert!(dm.has_other_narrow_pioneer(1, k0));
+        assert!(dm.has_rank_narrow_pioneer_claims(0));
+        assert_eq!(dm.narrow_pioneer_fast_path_skips.load(Ordering::Relaxed), 4);
+
+        // Empty reconcile with a live bit removes the stale claim and clears
+        // the bit; the following empty reconcile fast-skips again.
+        dm.sync_rank_narrow_pioneers(0, std::iter::empty());
+        assert!(!dm.has_other_narrow_pioneer(1, k0));
+        assert!(!dm.has_rank_narrow_pioneer_claims(0));
+        assert_eq!(dm.narrow_pioneer_fast_path_skips.load(Ordering::Relaxed), 4);
+        dm.sync_rank_narrow_pioneers(0, std::iter::empty());
+        assert_eq!(dm.narrow_pioneer_fast_path_skips.load(Ordering::Relaxed), 5);
+
+        // Publishing one of two claims clears only that key; the rank still
+        // owns k1, and explicit clear drops both the claim and the bit.
+        assert!(dm.try_claim_narrow_pioneer(0, k0));
+        assert!(dm.try_claim_narrow_pioneer(0, k1));
+        dm.note_narrow_published_head(0, 19, k0);
+        assert!(dm.has_narrow_published_head(k0));
+        assert!(dm.has_rank_narrow_pioneer_claims(0));
+        dm.clear_rank_narrow_pioneers(0);
+        assert!(!dm.has_rank_narrow_pioneer_claims(0));
+        assert!(!dm.has_other_narrow_pioneer(1, k1));
+
+        // Out-of-mask ranks conservatively take the locked path.
+        assert!(dm.has_rank_narrow_pioneer_claims(u64::BITS as usize));
+    }
+
+    #[test]
+    fn sparse_shadow_static_and_disabled_snapshots_use_actual_rank_residency() {
+        let mut layers = [0u8; 40];
+        layers[3] = 1;
+        layers[39] = 8;
+        let shadow = ember_core::EpShadowContract::new(
+            16,
+            ember_core::EpShadowSelection::Profile,
+            Some([1; 32]),
+        )
+        .unwrap()
+        .with_layer_experts(layers)
+        .unwrap();
+        let par = ember_core::ParallelismContract::dp_ep(
+            4,
+            ember_core::EpCodec::Mxfp8,
+            ember_core::EpCodec::Bf16,
+            ember_core::EpExpertLayout::Interleaved,
+            false,
+        )
+        .unwrap()
+        .with_ep_shadow(Some(shadow))
+        .unwrap();
+        let dm = DualModeWorldState::new(crate::dual_mode::DualModePolicy::for_narrow_lanes(4, 32));
+        // The second active layer has eight larger slots; multiplying by
+        // the first binding's stride loses 8 * 1024 bytes in both modes.
+        let resident = 4096 + 8 * 5120 + 2 * 384 * 4;
+        for r in 1..=4 {
+            let snap = dm.register_shadow_static_only_with_tables(
+                &par,
+                2,
+                96,
+                6,
+                4096,
+                resident,
+                9,
+                "static".into(),
+            );
+            assert_eq!(snap.total_slots, 36);
+            assert_eq!(snap.populated_slots, r * 9);
+            assert_eq!(snap.shadow_vram_bytes_per_rank, resident);
+        }
+        let off = dm.register_shadow_disabled_ab(&par, 2, 96, 6, 4096, resident);
+        assert_eq!((off.total_slots, off.populated_slots), (36, 0));
+        assert_eq!(off.shadow_vram_bytes_per_rank, resident);
+    }
+
+    #[test]
     fn dual_mode_registers_shadow_eplb_across_ranks_and_surfaces_in_health_json() {
         use super::super::shadow_eplb::ShadowExpertPlaneSpan;
 
@@ -4287,6 +4484,7 @@ mod tests {
                         expert_stride_bytes: 16_384,
                         num_slots: 100,
                     }],
+                    csf_planes: Vec::new(),
                     shadow_table_va: 0x3000_0000 + (rank as u64) * 0x10_0000,
                     shadow_table_bytes: 384 * 4,
                 }],
@@ -4386,13 +4584,62 @@ mod tests {
             serde_json::json!([3])
         );
 
+        // Invalidate the populated live memo through the real drain writer.
+        // Remote counts are now 1000, 400, 100; the denominator is 1500.
+        let mut next_hist = vec![0u64; 384];
+        next_hist[2] = 500;
+        let next = ShadowProbeDrain {
+            route_launches: 10,
+            total_routed_tokens: 500,
+            native_local_tokens: 0,
+            remote_routed_tokens: 500,
+            shadow_hit_tokens: 0,
+            baseline_remote_sends: 300,
+            actual_remote_sends: 300,
+            eliminated_remote_sends: 0,
+            layer_hist_deltas: vec![(0, next_hist)],
+        };
+        let summary = dm.record_shadow_probe_drain(0, &next).unwrap();
+        assert_eq!(summary.oracle_curve.uniform_bps[0], 6_666);
+        assert_eq!(summary.oracle_curve.uniform_bps[1], 9_333);
+        let live = dm.shadow_eplb_snapshot().unwrap();
+        assert_eq!(live.routing.oracle_curve, summary.oracle_curve);
+        assert_eq!(dm.shadow_eplb_snapshot().unwrap(), live);
+
+        // A flush must not replace the live oracle with a differently
+        // sampled controller report. Reset clears both cached reports.
+        dm.set_shadow_runtime_config(EpShadowMode::Auto, parallelism.ep_shadow.unwrap());
+        let mut controller_only = vec![0u64; 384];
+        controller_only[1] = 10_000;
+        dm.record_shadow_routing_window(0, 0, &controller_only)
+            .unwrap()
+            .expect("registered adaptive controller");
+        let _ = dm.flush_and_plan_shadow_refresh().unwrap();
+        let flushed = dm.shadow_eplb_snapshot().unwrap();
+        assert_eq!(flushed.routing.oracle_curve, summary.oracle_curve);
+        assert_eq!(flushed.elastic_active_k_layer_alloc, vec![3]);
+
+        dm.enter_shadow_self_test_window();
+        dm.exit_shadow_self_test_window(0);
+        let reset = dm.shadow_eplb_snapshot().unwrap();
+        assert_eq!(reset.routing.oracle_curve, ShadowOracleCurve::default());
+        assert!(reset.elastic_active_k_layer_alloc.is_empty());
+        dm.record_shadow_routing_window(0, 0, &controller_only)
+            .unwrap()
+            .expect("registered adaptive controller");
+        let controller = dm.shadow_eplb_snapshot().unwrap();
+        assert_eq!(controller.routing.oracle_curve.uniform_bps[0], 10_000);
+        assert_eq!(controller.elastic_active_k_layer_alloc, vec![1]);
+
         // `--ep-shadow=off` zeroes populated_slots while keeping exact VRAM accounting.
         let dm_off = DualModeWorldState::new(policy);
-        let off_snap = dm_off.register_shadow_disabled_ab(&parallelism, 40, 96, 7, 18_800_652);
+        let resident = 40 * (4 * 18_800_652u64 + 384 * 4);
+        let off_snap =
+            dm_off.register_shadow_disabled_ab(&parallelism, 40, 96, 7, 18_800_652, resident);
         assert_eq!(off_snap.mode, EpShadowMode::Off);
         assert!(!off_snap.adaptive_ready);
         assert_eq!(off_snap.populated_slots, 0);
         assert_eq!(off_snap.total_slots, 40 * 4 * 4);
-        assert!(off_snap.shadow_vram_bytes_per_rank > 0);
+        assert_eq!(off_snap.shadow_vram_bytes_per_rank, resident);
     }
 }

@@ -478,6 +478,7 @@ pub(crate) fn completion_test_lane(
         grammar: None,
         tool: false,
         native: None,
+        packed_mask: None,
         reasoning_expected: false,
         cache_salt: None,
 
@@ -902,7 +903,7 @@ impl CompletionLaneHost for RealCompletionOps {
                 released: &mut released,
                 park_victims: &mut park_victims,
             };
-            ring.fresh_slot(lives, slot, ids, budget, page_base)
+            ring.fresh_slot(lives, slot, ids, budget, page_base, None)
         };
         if removed > 0 {
             self.hook.invalidated(removed as u64);
@@ -1250,6 +1251,7 @@ pub(crate) fn completion_test_inputs(plan: &CompletionPlan) -> Vec<CompletionInp
             session_boundary: 0,
             test: TestControls::default(),
             cache_salt: None,
+            prefix_requirement: PrefixRequirement::default(),
         })
         .collect()
 }

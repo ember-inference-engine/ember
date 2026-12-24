@@ -88,7 +88,8 @@ pub(crate) use cohort_gate::{hold_initial_cohort, initial_cohort};
 mod dp_ep;
 mod dp_ep_queue;
 mod health;
-mod json_scan;
+pub(crate) mod json_scan;
+pub(crate) mod keep_alive;
 mod metrics;
 #[rustfmt::skip]
 mod relay;
@@ -120,8 +121,14 @@ const MAX_BODY: usize = 32 << 20;
 /// so the old 60-minute deadline expired after every rank was healthy and the
 /// front never bound. Four hours leaves room for a cold page cache.
 const READY_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
-/// One forwarded request's response deadline.
+/// One forwarded request's response deadline (generation waves).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+/// One forwarded non-generation (control/metadata) request's response
+/// deadline. Non-generation routes never run GPU decode; bounding them to
+/// 30 s (matching `LANE_WRITE_TIMEOUT` and `DEFAULT_LAUNCH_GATE_TIMEOUT_MS`)
+/// ensures a stalled rank or bad request cannot wedge a proxy worker for
+/// `REQUEST_TIMEOUT` (3,600 s).
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A rank lane socket's connect bound. Loopback connects are immediate; a
 /// stale port must fail typed instead of parking the world front.
 const LANE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

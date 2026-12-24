@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 390" width="860" height="390" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif">
+  <rect x="0" y="0" width="860" height="390" rx="6" fill="#ffffff"/>
+
+  <rect x="74" y="56" width="339.3" height="258" fill="#eff6ff" fill-opacity="0.72"/>
+  <rect x="413.3" y="56" width="414.7" height="258" fill="#fff7ed" fill-opacity="0.48"/>
+  <line x1="413.3" y1="56" x2="413.3" y2="314" stroke="#94a3b8" stroke-width="1.1" stroke-dasharray="4,3"/>
+
+  <text x="243.7" y="71" text-anchor="middle" fill="#1d4ed8" font-size="9.2" font-weight="bold">NARROW MODE (TP4-Attn + EP4-Local MoE)</text>
+  <text x="620.6" y="71" text-anchor="middle" fill="#c2410c" font-size="9.2" font-weight="bold">WIDE MODE (DP4-Attn + EP4-MoE · 4× Disjoint KV · 0.00 ms Widen)</text>
+
+  <text x="74" y="21" fill="#0f172a" font-size="12.4" font-weight="bold">Same-Hardware Pareto Curve: Real Multi-Turn Coding Agent Ladder (4× RTX PRO 6000 PCIe Gen4, No NVLink)</text>
+  <g font-size="9.0">
+    <line x1="74" y1="39" x2="96" y2="39" stroke="#ea580c" stroke-width="3.0"/>
+    <circle cx="85" cy="39" r="3.4" fill="#ea580c"/>
+    <text x="101" y="42.5" fill="#9a3412" font-weight="bold">Ember v0.4.0 (325 W, 180M Two-Tier KV + k4 Shadow)</text>
+
+    <line x1="346" y1="39" x2="368" y2="39" stroke="#f59e0b" stroke-width="2.0"/>
+    <circle cx="357" cy="39" r="2.4" fill="#f59e0b"/>
+    <text x="373" y="42.5" fill="#92400e">Ember v0.3.0 (325 W, no VMM)</text>
+
+    <line x1="542" y1="39" x2="564" y2="39" stroke="#0284c7" stroke-width="2.2" stroke-dasharray="5,3"/>
+    <text x="569" y="42.5" fill="#0369a1">Pure TP4 (450 W)</text>
+
+    <line x1="672" y1="39" x2="694" y2="39" stroke="#64748b" stroke-width="2.1" stroke-dasharray="2.5,3"/>
+    <text x="699" y="42.5" fill="#475569">Pure DP4-EP4 (450 W)</text>
+  </g>
+
+  <line x1="74" y1="314.0" x2="828" y2="314.0" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="317.5" text-anchor="end" fill="#475569" font-size="9.5">0</text><line x1="74" y1="267.1" x2="828" y2="267.1" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="270.6" text-anchor="end" fill="#475569" font-size="9.5">3,000</text><line x1="74" y1="220.2" x2="828" y2="220.2" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="223.7" text-anchor="end" fill="#475569" font-size="9.5">6,000</text><line x1="74" y1="173.3" x2="828" y2="173.3" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="176.8" text-anchor="end" fill="#475569" font-size="9.5">9,000</text><line x1="74" y1="126.4" x2="828" y2="126.4" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="129.9" text-anchor="end" fill="#475569" font-size="9.5">12,000</text><line x1="74" y1="79.5" x2="828" y2="79.5" stroke="#e2e8f0" stroke-width="0.9"/><text x="66" y="83.0" text-anchor="end" fill="#475569" font-size="9.5">15,000</text>
+  <line x1="74.0" y1="56" x2="74.0" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="74.0" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C1</text><line x1="224.8" y1="56" x2="224.8" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="224.8" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C4</text><line x1="300.2" y1="56" x2="300.2" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="300.2" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C8</text><line x1="375.6" y1="56" x2="375.6" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="375.6" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C16</text><line x1="451.0" y1="56" x2="451.0" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="451.0" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C32</text><line x1="526.4" y1="56" x2="526.4" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="526.4" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C64</text><line x1="601.8" y1="56" x2="601.8" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="601.8" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C128</text><line x1="677.2" y1="56" x2="677.2" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="677.2" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C256</text><line x1="752.6" y1="56" x2="752.6" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="752.6" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C512</text><line x1="828.0" y1="56" x2="828.0" y2="314" stroke="#f1f5f9" stroke-width="0.9"/><text x="828.0" y="330" text-anchor="middle" fill="#334155" font-size="9.5" font-weight="bold">C1024</text>
+  <rect x="74" y="56" width="754" height="258" fill="none" stroke="#94a3b8" stroke-width="1"/>
+
+  <polyline fill="none" stroke="#64748b" stroke-width="2.1" stroke-dasharray="2.5,3" points="74.0,310.5 224.8,304.9 300.2,299.2 375.6,290.4 451.0,279.7 526.4,252.2 601.8,207.8 677.2,204.9"/>
+  <polyline fill="none" stroke="#0284c7" stroke-width="2.2" stroke-dasharray="5,3" points="74.0,306.7 224.8,297.0 300.2,290.3 375.6,282.7 451.0,274.6 526.4,255.0 601.8,249.9"/>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.0" points="74.0,306.2 224.8,296.8 300.2,291.2 375.6,283.7 451.0,269.5 526.4,244.2 601.8,209.4 677.2,169.0 752.6,120.7 828.0,96.1"/>
+  <polyline fill="none" stroke="#ea580c" stroke-width="3.0" points="74.0,304.8 224.8,295.3 300.2,290.5 375.6,283.7 451.0,269.5 526.4,243.3 601.8,206.9 677.2,164.5 752.6,131.1 828.0,90.4"/>
+
+  <circle cx="601.8" cy="249.9" r="4.0" fill="#0284c7"/>
+  <text x="609.8" y="253.9" fill="#0369a1" font-size="9.0" font-weight="bold">TP4 KV wall (4,101 @ 450W)</text>
+
+  <circle cx="677.2" cy="204.9" r="3.8" fill="#64748b"/>
+  <text x="685.2" y="208.9" fill="#475569" font-size="8.8">Static DP4-EP4 (6,980 @ 450W)</text>
+
+  <rect x="84" y="90" width="234" height="48" rx="5" fill="#ffffff" stroke="#ea580c" stroke-width="1.1"/>
+  <text x="92" y="105" fill="#9a3412" font-size="9.1" font-weight="bold">C=1: 588.6 tok/s (603.1 G6 · 3.3–7.2 ms)</text>
+  <text x="92" y="119" fill="#334155" font-size="8.4">+25%–28% vs Pure TP4 (469.6 @ 450 W)</text>
+  <text x="92" y="131" fill="#334155" font-size="8.3">at 125 W/card lower power · 0 failed turns</text>
+
+  <circle cx="74.0" cy="306.2" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="224.8" cy="296.8" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="300.2" cy="291.2" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="375.6" cy="283.7" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="451.0" cy="269.5" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="526.4" cy="244.2" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="601.8" cy="209.4" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="677.2" cy="169.0" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="752.6" cy="120.7" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/><circle cx="828.0" cy="96.1" r="2.5" fill="#f59e0b" stroke="#ffffff" stroke-width="0.9"/>
+  <circle cx="74.0" cy="304.8" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="76.0" y="292.8" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">589</text><circle cx="224.8" cy="295.3" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><circle cx="300.2" cy="290.5" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><circle cx="375.6" cy="283.7" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><circle cx="451.0" cy="269.5" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="451.0" y="257.5" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">2,849</text><circle cx="526.4" cy="243.3" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="512.4" y="231.3" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">4,525</text><circle cx="601.8" cy="206.9" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="583.8" y="194.9" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">6,847</text><circle cx="677.2" cy="164.5" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="661.2" y="152.5" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">9,564</text><circle cx="752.6" cy="131.1" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="778.6" y="145.1" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">11,697</text><circle cx="828.0" cy="90.4" r="4.3" fill="#ea580c" stroke="#ffffff" stroke-width="1.4"/><text x="804.0" y="107.4" text-anchor="middle" fill="#c2410c" font-size="9.5" font-weight="bold">14,300</text>
+
+  <text x="18" y="185.0" transform="rotate(-90 18 185.0)" text-anchor="middle" fill="#334155" font-size="10.2" font-weight="bold">Aggregate Output Throughput (tok/s)</text>
+  <text x="451.0" y="350" text-anchor="middle" fill="#334155" font-size="10.0" font-weight="bold">Concurrent Multi-Turn Agent Streams (log₂ scale · --traces real --strict)</text>
+
+  <rect x="74" y="364" width="754" height="21" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="451.0" y="378" text-anchor="middle" fill="#334155" font-size="8.5">All points live-measured on 4× RTX PRO 6000 PCIe Gen4 (0 faults). Ember v0.4.0 runs with full 180.0M-token Host-NUMA VMM + live k4 Shadow EPLB ON.</text>
+</svg>

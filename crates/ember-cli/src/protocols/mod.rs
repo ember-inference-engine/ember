@@ -83,6 +83,14 @@ impl ProtocolError {
             code: Some(code),
         }
     }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            message: message.into(),
+            code: Some("not_found"),
+        }
+    }
 }
 
 impl fmt::Display for ProtocolError {

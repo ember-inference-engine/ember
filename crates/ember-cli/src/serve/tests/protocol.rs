@@ -297,6 +297,7 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         grammar: None,
         tool: false,
         native: None,
+        packed_mask: None,
         reasoning_expected: false,
         cache_salt: None,
         logprob_answer_started: true,
@@ -464,6 +465,7 @@ pub(crate) fn chat_input_of(sampling: ember_core::stage::Sampling, budget: i64) 
         sampling,
         logprobs: None,
         grammar: None,
+        packed_grammar: None,
         tool: false,
         native: None,
         reasoning_expected: false,
@@ -482,6 +484,7 @@ pub(crate) fn chat_input_of(sampling: ember_core::stage::Sampling, budget: i64) 
         continuous_usage_stats: false,
         test: TestControls::default(),
         cache_salt: None,
+        prefix_requirement: PrefixRequirement::default(),
         n: 1,
     }
 }

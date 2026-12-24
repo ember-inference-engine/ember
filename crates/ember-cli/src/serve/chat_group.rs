@@ -356,6 +356,9 @@ pub(crate) trait ChatGroupHost {
     ) -> Option<String>;
     fn chat_group_pages_per_request(&self) -> i64;
     fn chat_group_page_tokens(&self) -> usize;
+    fn chat_group_exact_continue(&self) -> bool {
+        false
+    }
     #[allow(clippy::too_many_arguments)]
     fn chat_group_prefix_admit(
         &mut self,
@@ -399,6 +402,16 @@ pub(crate) trait ChatGroupHost {
         prefix_slot: i64,
         snapshot_slot: i64,
     );
+    fn chat_group_abandon_prelaunch(
+        &mut self,
+        slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        let _ = slot;
+        self.chat_group_abandon_admission(ticket, prefix_slot, snapshot_slot);
+    }
     fn chat_group_abandon_lane(&mut self, lane: &mut Live);
     fn chat_group_settle_lane_prefix(&mut self, lane: &mut Live, is_pioneer: bool);
     fn chat_group_render_choice(
@@ -439,6 +452,10 @@ impl ChatGroupHost for Serving {
 
     fn chat_group_page_tokens(&self) -> usize {
         self.page_tokens
+    }
+
+    fn chat_group_exact_continue(&self) -> bool {
+        self.exact_continue
     }
 
     fn chat_group_prefix_admit(
@@ -533,6 +550,16 @@ impl ChatGroupHost for Serving {
         snapshot_slot: i64,
     ) {
         self.prefix_abandon(ticket, prefix_slot, snapshot_slot);
+    }
+
+    fn chat_group_abandon_prelaunch(
+        &mut self,
+        slot: i64,
+        ticket: Option<Ticket>,
+        prefix_slot: i64,
+        snapshot_slot: i64,
+    ) {
+        self.prefix_abandon_prelaunch_lane(slot, ticket, prefix_slot, snapshot_slot);
     }
 
     fn chat_group_abandon_lane(&mut self, lane: &mut Live) {
@@ -643,6 +670,20 @@ pub(crate) fn admit_chat_choice_with(
     let mut resume = admission.resume;
     let prefix_ticket = admission.ticket;
     let prefix_view = admission.view;
+    if let Some(miss) = input.prefix_requirement.check(
+        resume.prefix_len,
+        input.ids.len(),
+        host.chat_group_page_tokens(),
+        host.chat_group_exact_continue(),
+    ) {
+        host.chat_group_abandon_prelaunch(
+            slot as i64,
+            prefix_ticket,
+            resume.prefix_slot,
+            resume.snapshot_slot,
+        );
+        return Err(CompletionGroupRefusal::PrefixCacheMiss(miss));
+    }
     let restored = resume.prefix_len / host.chat_group_page_tokens().max(1);
     let needed = page_count_for(host.chat_group_page_tokens(), input.ids.len(), budget)
         .saturating_sub(restored);
@@ -740,6 +781,7 @@ pub(crate) fn admit_chat_choice_with(
         grammar: None,
         tool: false,
         native,
+        packed_mask: None,
         reasoning_expected: input.reasoning_expected,
         cache_salt: input.cache_salt,
         logprob_answer_started: false,
@@ -1562,6 +1604,9 @@ impl Serving {
             CompletionGroupRefusal::Capacity { message, code } => {
                 reply_capacity_error(conn, &mut self.metrics, WireProtocol::Chat, &message, code)
             }
+            CompletionGroupRefusal::PrefixCacheMiss(miss) => {
+                reply_prefix_cache_miss(conn, &mut self.metrics, WireProtocol::Chat, miss)
+            }
             CompletionGroupRefusal::Server(error) => {
                 serve_err!("[  warn  ] chat group failed: {error:#}");
                 reply_protocol_error(
@@ -1825,6 +1870,7 @@ mod tests {
             sampling,
             logprobs: None,
             grammar: None,
+            packed_grammar: None,
             tool: false,
             native: None,
             reasoning_expected: false,
@@ -1843,6 +1889,7 @@ mod tests {
             continuous_usage_stats: false,
             test: TestControls::default(),
             cache_salt: None,
+            prefix_requirement: PrefixRequirement::default(),
             n: 1,
         }
     }
