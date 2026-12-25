@@ -1,6 +1,6 @@
 # Reproducible Benchmark Commands (`Ember v0.4.0`)
 
-All numbers in the README, Release Notes, Hugging Face Model Card, and Technical Report were measured on `4× NVIDIA RTX PRO 6000 Blackwell` (PCIe Gen4 ×16 direct CPU root ports, no PCIe switch, no NVLink, `325 W/card`, NVIDIA `615.71.09` / CUDA `13.4` with `ForceP2P` + `NVreg_EnablePCIERelaxedOrderingMode=1`).
+All numbers in the README, Release Notes, Hugging Face Model Card, and Technical Report were measured on `4× NVIDIA RTX PRO 6000 Blackwell` (PCIe Gen4 ×16 direct CPU root ports, no PCIe switch, no NVLink, `325 W/card`, NVML VF offsets `+250 MHz` core / `+6000 MHz` mem [`16,365 MHz` P2 / `17,001 MHz` max mem vs stock `14,001 MHz`], NVIDIA `615.71.09` / CUDA `13.4` with `ForceP2P` + `NVreg_EnablePCIERelaxedOrderingMode=1`).
 
 ## 1. Boot Ember `v0.4.0`
 

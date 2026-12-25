@@ -15,7 +15,7 @@ tags:
 
 # DeepSeek-V4.1-Flash — Ember `v0.4.0` Dual-Catalog DP4-EP4 + CP4 + Elastic `k4` Shadow Package (4× Blackwell SM120a)
 
-**One signed CUDA-graph package that beats the public `600 W` overclocked Hyperflare TP4 reference ([`hyperflare#895`](https://github.com/NVIDIA/hyperflare-inference/issues/895)) on decode at every published rung — and beats `450 W` pure TP4 at every rung except `C=8`/`C=16` (within 3% at `125 W/card` less power; `377.5` `lil-bench` / `588.6–603.1` real coding at `C=1`, `3.3 ms` G6 / `7.2 ms` ladder TTFT) — while scaling to `14,300.4 tok/s` at `C=1024` (`9,563.9 tok/s` at `C=256`, `51,230 tok/s` 128k cold prefill, `180.0M` live KV tokens) on 4 commodity PCIe Gen4 ×16 RTX PRO 6000 Blackwell cards with no NVLink and no PCIe switch at `325 W/card` stock clocks.**
+**One signed CUDA-graph package that beats the public `600 W` Hyperflare TP4 reference ([`hyperflare#895`](https://github.com/NVIDIA/hyperflare-inference/issues/895)) on decode at every published rung — and beats `450 W` pure TP4 at every rung except `C=8`/`C=16` (within 3% at `125 W/card` less power; `377.5` `lil-bench` / `588.6–603.1` real coding at `C=1`, `3.3 ms` G6 / `7.2 ms` ladder TTFT) — while scaling to `14,300.4 tok/s` at `C=1024` (`9,563.9 tok/s` at `C=256`, `51,230 tok/s` 128k cold prefill, `180.0M` live KV tokens) on 4 commodity PCIe Gen4 ×16 RTX PRO 6000 Blackwell cards with no NVLink and no PCIe switch at `325 W/card` (`+250 core / +6000 mem` NVML VF offset, `16,365 MHz` P2 / `17,001 MHz` max mem).**
 
 Compiled from MIT-licensed `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522` (model weights & package artifact under **MIT**; standalone runtime & export forks under **Apache-2.0**) and served by the standalone Apache-2.0 **[Ember `v0.4.0`](https://github.com/ember-inference-engine/ember/releases/tag/v0.4.0)** Rust runtime (links only `libcuda.so.1`, zero Python/PyTorch/NCCL).
 
@@ -38,7 +38,7 @@ Compiled from MIT-licensed `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28
 | **Prefill MoE / EP / DMA** | `W4A4-MX` / `MXFP4` / `BF16` | `51,230 tok/s` (`2.509 s`) 128k cold prefill · `22/22` (`100%`) 4k–128k NIAH |
 | **Elastic Shadow EPLB** | Signed `k4` CSF (`640` allocated slots = `40L×4×4`; `34/40` layers actively swapping, `router_correction_bias`) | `15.9%–23.9%` remote deflected, `8.3%–12.8%` PCIe sends cut (`0` faults) |
 
-## Measured Benchmarks (`4× RTX PRO 6000 PCIe Gen4 ×16 Direct CPU Root Ports, No Switch/NVLink, 325 W`, `--ep-shadow auto`)
+## Measured Benchmarks (`4× RTX PRO 6000 PCIe Gen4 ×16 Direct CPU Root Ports, No Switch/NVLink, 325 W, +250/+6000 NVML VF`, `--ep-shadow auto`)
 - **Suite 1 — Unmodified public `lil-bench` (`1.7.1`) & `ctx=0` Pure-Decode Peak (`0` failures):**
   - Cold prefill: **`32k` `45,900 tok/s` (`0.703 s`)** · **`128k` `51,230 tok/s` (`2.509 s`)**
   - Decode (`0 / 64k / 128k` ctx): `C=1` **`377.5 / 314.9 / 313.6`** · `C=8` **`1,293.7 / 1,283.6 / 1,264.9`** · `C=16` **`1,819.7 / 1,775.6 / 1,759.2`** · **`C=32` `2,320.4 / 2,331.0 / 2,337.8 tok/s`**
