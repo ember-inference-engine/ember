@@ -3,6 +3,8 @@
 mod context;
 #[path = "imp/copy_order.rs"]
 mod copy_order;
+#[path = "imp/graph_pair.rs"]
+mod graph_pair;
 pub use context::Cuda;
 
     use super::*;
@@ -2335,6 +2337,7 @@ pub use context::Cuda;
 
     impl Drop for Cuda {
         fn drop(&mut self) {
+            graph_pair::destroy_context(self.instance_id);
             if self.owned {
                 // SAFETY: `owned` is true only for a context returned by
                 // `cuCtxCreate_v4` in `new_configured`; `self.ctx` is exactly

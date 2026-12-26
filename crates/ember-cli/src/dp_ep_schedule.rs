@@ -124,6 +124,155 @@ pub(crate) const DP_EP_PREFILL_STARVE_STEPS: u32 = 32;
 /// lane open so fresh short turns avoid FIFO convoy stalls.
 pub(crate) const DP_EP_PREFILL_RESCUE_PERIOD: u64 = 3;
 
+/// Period (in epoch prefill collectives) governing bounded cold-storm
+/// `Interactive` prefill jump-ahead over starved non-interactive work (`8:1`
+/// interactive:rescue, matching `DP_EP_DEFERRED_INTERACTIVE_BURST_CAP = 8`).
+///
+/// The 1-in-9 rescue slot is placed at [`DP_EP_INTERACTIVE_PREFILL_RESCUE_SLOT`]
+/// (`7 mod 9`, which satisfies `(9k + 7) % 3 == 1 != 2`) so it **never**
+/// collides with [`DP_EP_PREFILL_RESCUE_PERIOD`]'s `2 mod 3` fast slot:
+/// - On `8` of every `9` prefill collectives (`epoch_step % 9 != 7`), ready
+///   `Interactive` prefills preempt starved `Normal`/`Background` prefills
+///   across fleet election, heterogeneous rank assignment, packed cohort
+///   formation, and rank-local lane selection for immediate cold-storm TTFT.
+/// - On the `9`th collective (`epoch_step % 9 == 7`), starved non-interactive
+///   rescue takes precedence whenever any non-interactive candidate is starved,
+///   guaranteeing bounded forward progress under sustained `Interactive` floods.
+pub(crate) const DP_EP_INTERACTIVE_PREFILL_JUMP_PERIOD: u64 = 9;
+pub(crate) const DP_EP_INTERACTIVE_PREFILL_RESCUE_SLOT: u64 = 7;
+
+#[inline]
+pub(crate) const fn interactive_prefill_jump_ahead_slot(prefill_epoch_step: u64) -> bool {
+    (prefill_epoch_step % DP_EP_INTERACTIVE_PREFILL_JUMP_PERIOD)
+        != DP_EP_INTERACTIVE_PREFILL_RESCUE_SLOT
+}
+
+#[inline]
+pub(crate) fn interactive_prefill_jump_ahead_active(reports: &[DpEpRankStepReport]) -> bool {
+    let epoch_step = reports
+        .iter()
+        .map(|r| r.prefill_epoch_step)
+        .max()
+        .unwrap_or(0);
+    interactive_prefill_jump_ahead_slot(epoch_step)
+}
+
+#[inline]
+pub(crate) fn candidate_is_interactive(r: &DpEpRankStepReport, idx: usize) -> bool {
+    idx < 64 && (r.prefill_candidate_interactive_mask & (1u64 << idx)) != 0
+}
+
+#[inline]
+pub(crate) fn coexec_candidate_is_interactive(r: &DpEpRankStepReport, idx: usize) -> bool {
+    idx < 64 && (r.coexec_prefill_candidate_interactive_mask & (1u64 << idx)) != 0
+}
+
+#[inline]
+pub(crate) fn packed_trigger_is_interactive(r: &DpEpRankStepReport) -> bool {
+    r.packed_prefill.is_some() && (r.packed_prefill_interactive_mask & 1u64) != 0
+}
+
+#[inline]
+pub(crate) fn packed_candidate_is_interactive(r: &DpEpRankStepReport, idx: usize) -> bool {
+    idx < 63 && (r.packed_prefill_interactive_mask & (1u64 << (idx + 1))) != 0
+}
+
+#[inline]
+pub(crate) fn packed_graph_is_interactive(r: &DpEpRankStepReport, graph: &str) -> bool {
+    if r.packed_prefill.as_ref().is_some_and(|p| p.graph == graph)
+        && packed_trigger_is_interactive(r)
+    {
+        return true;
+    }
+    r.packed_prefill_candidates
+        .iter()
+        .enumerate()
+        .any(|(i, c)| c.graph == graph && packed_candidate_is_interactive(r, i))
+}
+
+fn any_native_interactive_single(reports: &[DpEpRankStepReport]) -> bool {
+    reports.iter().any(|r| {
+        r.prefill_candidate_interactive_mask != 0
+            && r.prefill_candidates
+                .iter()
+                .enumerate()
+                .any(|(i, c)| c.native && candidate_is_interactive(r, i))
+    })
+}
+
+fn any_electable_interactive_packed(reports: &[DpEpRankStepReport]) -> bool {
+    reports.iter().any(|r| {
+        if r.packed_prefill_interactive_mask == 0 {
+            return false;
+        }
+        if packed_trigger_is_interactive(r) {
+            return true;
+        }
+        r.packed_prefill_candidates
+            .iter()
+            .enumerate()
+            .any(|(i, c)| {
+                packed_candidate_is_interactive(r, i)
+                    && (reports.iter().any(|other| {
+                        other
+                            .packed_prefill
+                            .as_ref()
+                            .is_some_and(|p| p.graph == c.graph)
+                    }) || reports
+                        .iter()
+                        .filter(|other| packed_rank_tokens(other, &c.graph) > 0)
+                        .count()
+                        >= 2)
+            })
+    })
+}
+
+/// Compact [`DpEpRankStepReport::qos_flags`] bitmask constants governing
+/// single-box interactive QoS scheduling (`0` = all `Normal`, bit-identical
+/// legacy scheduling):
+/// - [`DP_EP_QOS_INTERACTIVE_PREFILL`]: rank owns at least one ready
+///   `Interactive` prefill lane (bypasses low-occupancy coalescing and
+///   KV-watermark deferral for immediate TTFT).
+/// - [`DP_EP_QOS_INTERACTIVE_DECODE`]: rank owns at least one active
+///   `Interactive` decode/speculative lane (tightens non-interactive prefill
+///   streaks to `1` across both prefill-only and mixed-rank waves).
+/// - [`DP_EP_QOS_BACKGROUND_ONLY_PREFILL`]: all ready prefill lanes on this
+///   rank are `Background` (yields after `1` wave whenever active decoders exist).
+pub(crate) const DP_EP_QOS_INTERACTIVE_PREFILL: u8 = 1 << 0;
+pub(crate) const DP_EP_QOS_INTERACTIVE_DECODE: u8 = 1 << 1;
+pub(crate) const DP_EP_QOS_BACKGROUND_ONLY_PREFILL: u8 = 1 << 2;
+
+#[cfg(test)]
+mod qos_tests;
+
+#[inline]
+pub(crate) fn any_interactive_prefill(reports: &[DpEpRankStepReport]) -> bool {
+    reports
+        .iter()
+        .any(|r| (r.qos_flags & DP_EP_QOS_INTERACTIVE_PREFILL) != 0)
+}
+
+#[inline]
+pub(crate) fn any_interactive_decode(reports: &[DpEpRankStepReport]) -> bool {
+    reports
+        .iter()
+        .any(|r| (r.qos_flags & DP_EP_QOS_INTERACTIVE_DECODE) != 0)
+}
+
+#[inline]
+pub(crate) fn all_ready_prefill_background_only(reports: &[DpEpRankStepReport]) -> bool {
+    let mut saw_ready = false;
+    for r in reports {
+        if rank_has_ready_prefill(r) {
+            saw_ready = true;
+            if (r.qos_flags & DP_EP_QOS_BACKGROUND_ONLY_PREFILL) == 0 {
+                return false;
+            }
+        }
+    }
+    saw_ready
+}
+
 /// Elected homogeneous prefill step before optional continuous deferral.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ElectedDpEpPrefill {
@@ -296,11 +445,29 @@ pub(crate) fn elect_dp_ep_prefill(
     let continuous = || reports.iter().any(|r| r.continuous);
     if reports.iter().any(|r| r.packed_prefill.is_some()) {
         // Packed steps run one graph across the fleet even on hetero packages,
-        // unless a rescue wave is serving an older starved single-lane prefill.
+        // unless a ready `Interactive` single-lane prefill preempts
+        // non-interactive packed work under bounded `8:1` jump-ahead or a
+        // rescue wave is serving an older starved single-lane prefill.
         let continuous = continuous();
+        let allow_interactive_jump = continuous && interactive_prefill_jump_ahead_active(reports);
+        let packed_has_interactive = continuous && any_electable_interactive_packed(reports);
+        let any_interactive_single = continuous && any_native_interactive_single(reports);
+        let any_packed_starved = any_interactive_single
+            && !packed_has_interactive
+            && !allow_interactive_jump
+            && reports.iter().any(|r| {
+                (r.packed_prefill.is_some() || !r.packed_prefill_candidates.is_empty())
+                    && (r.packed_prefill_max_wait >= DP_EP_PREFILL_STARVE_STEPS
+                        || r.prefill_bypassed >= DP_EP_PREFILL_BYPASS_CAP)
+            });
+        let interactive_single_preempts_packed = continuous
+            && any_interactive_single
+            && !packed_has_interactive
+            && (allow_interactive_jump || !any_packed_starved);
         let single_rescue_preempts_packed = continuous
             && hetero_cap > 0
             && hetero_prefill_rescue_active(reports)
+            && !(allow_interactive_jump && packed_has_interactive)
             && max_starved_single_wait(reports).is_some_and(|single_wait| {
                 let max_packed_wait = reports
                     .iter()
@@ -312,7 +479,7 @@ pub(crate) fn elect_dp_ep_prefill(
                     .unwrap_or(0);
                 single_wait > max_packed_wait
             });
-        if !single_rescue_preempts_packed {
+        if !interactive_single_preempts_packed && !single_rescue_preempts_packed {
             let packed = elect_packed_prefill(reports, continuous);
             // Both elections prioritize capped owners within their own class.
             // When a cap is in play, keep the existing precedence:
@@ -491,7 +658,14 @@ fn prefill_streak_exhausted(
     active_ranks: usize,
     single_step_encoder: bool,
 ) -> bool {
-    let cap = if active_ranks == 1 || single_step_encoder {
+    let interactive_decode_tight =
+        any_interactive_decode(reports) && !any_interactive_prefill(reports);
+    let background_only = all_ready_prefill_background_only(reports);
+    let cap = if active_ranks == 1
+        || single_step_encoder
+        || interactive_decode_tight
+        || background_only
+    {
         1
     } else {
         DP_EP_MAX_PREFILL_STREAK
@@ -499,18 +673,36 @@ fn prefill_streak_exhausted(
     reports.iter().any(|r| r.prefill_streak >= cap)
 }
 
+/// True when any rank holding both ready **non-interactive** prefill and
+/// runnable local decode lanes has crossed the `90%` GPU KV occupancy
+/// watermark (`kv_tight()`).
+///
+/// Interactive prefill bypasses KV-watermark deferral ONLY for ranks that
+/// themselves own an interactive prefill; an unrelated KV-tight rank running a
+/// non-completing `Normal`/`Background` encoder still defers so its active
+/// decoders can drain KV pages.
+fn any_non_interactive_kv_tight_with_local_decode(reports: &[DpEpRankStepReport]) -> bool {
+    reports.iter().any(|r| {
+        rank_has_ready_prefill(r)
+            && r.kv_tight()
+            && (r.qos_flags & DP_EP_QOS_INTERACTIVE_PREFILL) == 0
+            && ((r.spec_lanes > 0 && r.spec_graph.is_some())
+                || (r.decode_lanes > 0 && r.decode_graph.is_some()))
+    })
+}
+
 /// Defer a non-completing `EncoderOnly` prefill-only wave for up to
-/// [`DP_EP_KV_WATERMARK_DEFER_ROUNDS`] decode rounds while a rank holding both
-/// ready prefill and runnable local decode lanes is above the `90%` KV
-/// watermark, allowing active decoders to finish and free KV pages before
-/// allocating additional cold `EncoderOnly` chunks.
+/// [`DP_EP_KV_WATERMARK_DEFER_ROUNDS`] decode rounds while any rank holding
+/// both ready non-interactive prefill and runnable local decode lanes is above
+/// the `90%` KV watermark, allowing active decoders to finish and free KV
+/// pages before allocating additional cold `EncoderOnly` chunks.
 fn should_defer_kv_watermark_encoder(
     reports: &[DpEpRankStepReport],
     is_non_completing_encoder: bool,
 ) -> bool {
     if !is_non_completing_encoder
         || any_rank_prefill_bypassed(reports)
-        || !any_kv_tight_with_local_decode(reports)
+        || !any_non_interactive_kv_tight_with_local_decode(reports)
     {
         return false;
     }
@@ -615,7 +807,7 @@ impl DpEpStepDecision {
     }
 
     /// Next consecutive count of prefill steps on `rank` while `rank` also owns
-    /// active local decode or speculative lanes (`Refs #2516 c141094`).
+    /// active local decode or speculative lanes.
     ///
     /// Unlike `next_prefill_streak` (which resets whenever sibling ranks decode
     /// inside `HeteroMain`/`HeteroSplit`) and `next_coexec_prefill_streak`
@@ -691,7 +883,10 @@ fn should_coalesce_low_occupancy_prefill(
     active_owners: usize,
 ) -> bool {
     let total_decode = total_decode_lanes(reports);
-    if total_decode < DP_EP_COALESCE_MIN_DECODE_LANES || any_rank_prefill_bypassed(reports) {
+    if total_decode < DP_EP_COALESCE_MIN_DECODE_LANES
+        || any_interactive_prefill(reports)
+        || any_rank_prefill_bypassed(reports)
+    {
         return false;
     }
     let min_ranks = min_coalesce_ranks(reports.len());
@@ -757,7 +952,7 @@ pub(crate) fn should_defer_hetero_prefill(
         // `DP_EP_MAX_PREFILL_STREAK` (`2`) consecutive non-coexec
         // `Prefill`/`PackedPrefill` steps so the prefill rank's own local
         // unmasked decoders never starve while siblings stream tokens
-        // (`Refs #2516 c141094`). True `1P+3D`/`2P+2D` ranks with 0 local
+        // True `1P+3D`/`2P+2D` ranks with 0 local
         // decode lanes never yield here.
         if step
             .per_rank_actions
@@ -768,13 +963,21 @@ pub(crate) fn should_defer_hetero_prefill(
                     if r.decode_lanes == 0 && r.spec_lanes == 0 {
                         return false;
                     }
+                    let tight_local_cap = if ((r.qos_flags & DP_EP_QOS_INTERACTIVE_DECODE) != 0
+                        && (r.qos_flags & DP_EP_QOS_INTERACTIVE_PREFILL) == 0)
+                        || (r.qos_flags & DP_EP_QOS_BACKGROUND_ONLY_PREFILL) != 0
+                    {
+                        1
+                    } else {
+                        DP_EP_MAX_PREFILL_STREAK
+                    };
                     match action {
                         DpEpRankAction::Prefill(g) if is_coexec_chunk(g) => {
                             r.coexec_prefill_streak >= 1
-                                || r.local_prefill_streak >= DP_EP_MAX_PREFILL_STREAK
+                                || r.local_prefill_streak >= tight_local_cap
                         }
                         DpEpRankAction::Prefill(_) | DpEpRankAction::PackedPrefill(_) => {
-                            r.local_prefill_streak >= DP_EP_MAX_PREFILL_STREAK
+                            r.local_prefill_streak >= tight_local_cap
                         }
                         _ => false,
                     }
@@ -897,8 +1100,10 @@ enum PackedRate<'a> {
 struct PackedIncumbent<'a> {
     graph: &'a str,
     tokens: ElectionTokens,
-    /// Priority-mode and capped packed winners cannot be displaced by singles.
+    /// Priority-mode, jump-ahead interactive, and capped packed winners cannot
+    /// be displaced by singles.
     rate_to_beat: Option<PackedRate<'a>>,
+    serves_interactive: bool,
 }
 
 impl PackedIncumbent<'_> {
@@ -911,8 +1116,11 @@ impl PackedIncumbent<'_> {
                     trigger.capacity,
                     crate::prefill_policy::is_terminal_prefill(self.graph),
                 ),
+                self.serves_interactive,
             ),
-            Some(PackedRate::Scored { total_tokens, cost }) => (total_tokens, cost),
+            Some(PackedRate::Scored { total_tokens, cost }) => {
+                (total_tokens, cost, self.serves_interactive)
+            }
         };
         match elect_fleet_single(reports, &mut self.tokens, Some(rate)) {
             Some(single) => single,
@@ -949,9 +1157,11 @@ fn elect_packed_prefill(
                 candidate: Vec::new(),
             },
             rate_to_beat: None,
+            serves_interactive: false,
         };
     }
 
+    let allow_interactive_jump = interactive_prefill_jump_ahead_active(reports);
     // Collect distinct candidate packed graphs from all triggers and piggybacks.
     // Tuple: (graph, capacity, is_terminal, batch, is_trigger).
     let mut shapes: Vec<(&str, u64, bool, u64, bool)> = Vec::new();
@@ -966,15 +1176,19 @@ fn elect_packed_prefill(
             {
                 let mut local_live_tokens = vec![0; reports.len()];
                 local_live_tokens[rank] = t.tokens.max(1);
+                let serves_interactive = packed_trigger_is_interactive(r);
+                let interactive_jump = allow_interactive_jump && serves_interactive;
                 return PackedIncumbent {
                     graph: &t.graph,
                     tokens: ElectionTokens {
                         winner: local_live_tokens,
                         candidate: Vec::new(),
                     },
-                    rate_to_beat: (r.prefill_bypassed < DP_EP_PREFILL_BYPASS_CAP
+                    rate_to_beat: (!interactive_jump
+                        && r.prefill_bypassed < DP_EP_PREFILL_BYPASS_CAP
                         && r.packed_prefill_max_wait < DP_EP_PREFILL_STARVE_STEPS)
                         .then_some(PackedRate::Sole(t)),
+                    serves_interactive,
                 };
             }
             if let Some(existing) = shapes.iter_mut().find(|s| s.0 == t.graph.as_str()) {
@@ -1008,34 +1222,49 @@ fn elect_packed_prefill(
         capacity: u64,
         is_terminal: bool,
         batch: u64,
+        interactive_jump: bool,
+        serves_wait_starved: bool,
         serves_starved: bool,
+        serves_interactive: bool,
         total_tokens: usize,
         cost_tenths: u64,
         active_ranks: usize,
     }
 
+    let has_interactive_offers = reports.iter().any(|r| {
+        r.prefill_candidate_interactive_mask != 0 || r.packed_prefill_interactive_mask != 0
+    });
     let mut best: Option<ScoredPacked<'_>> = None;
     let mut tokens = ElectionTokens::default();
     for (graph, capacity, is_terminal, batch, is_trigger) in shapes {
-        let (active_ranks, total_tokens, mut serves_starved) =
+        let (active_ranks, total_tokens, bypass_starved) =
             tokens.score(reports, |r| packed_rank_tokens(r, graph));
-        serves_starved |= reports.iter().any(|r| {
+        let wait_starved = reports.iter().any(|r| {
             r.packed_prefill_max_wait >= DP_EP_PREFILL_STARVE_STEPS
                 && (r.packed_prefill.as_ref().is_some_and(|p| p.graph == graph)
                     || r.packed_prefill_candidates.iter().any(|c| c.graph == graph))
         });
+        let serves_starved = bypass_starved || wait_starved;
+        let serves_wait_starved = has_interactive_offers && wait_starved;
         // A non-trigger piggyback shape only competes when >= 2 ranks join it,
         // preventing a single-rank 1-lane piggyback from beating a multi-lane trigger.
         if !is_trigger && active_ranks < 2 {
             continue;
         }
+        let serves_interactive = reports
+            .iter()
+            .any(|r| packed_graph_is_interactive(r, graph));
+        let interactive_jump = allow_interactive_jump && serves_interactive;
         let cost_tenths = modeled_base_tenths_ms(capacity, is_terminal).max(1);
         let cand = ScoredPacked {
             graph,
             capacity,
             is_terminal,
             batch,
+            interactive_jump,
+            serves_wait_starved,
             serves_starved,
+            serves_interactive,
             total_tokens,
             cost_tenths,
             active_ranks,
@@ -1043,8 +1272,11 @@ fn elect_packed_prefill(
         let replace = match &best {
             None => true,
             Some(cur) => cand
-                .serves_starved
-                .cmp(&cur.serves_starved)
+                .interactive_jump
+                .cmp(&cur.interactive_jump)
+                .then_with(|| cand.serves_starved.cmp(&cur.serves_starved))
+                .then_with(|| cand.serves_wait_starved.cmp(&cur.serves_wait_starved))
+                .then_with(|| cand.serves_interactive.cmp(&cur.serves_interactive))
                 .then_with(|| {
                     cmp_rate(
                         cand.total_tokens,
@@ -1071,10 +1303,13 @@ fn elect_packed_prefill(
     PackedIncumbent {
         graph: winner.graph,
         tokens,
-        rate_to_beat: (!winner.serves_starved).then_some(PackedRate::Scored {
-            total_tokens: winner.total_tokens,
-            cost: winner.cost_tenths,
-        }),
+        rate_to_beat: (!winner.serves_starved && !winner.interactive_jump).then_some(
+            PackedRate::Scored {
+                total_tokens: winner.total_tokens,
+                cost: winner.cost_tenths,
+            },
+        ),
+        serves_interactive: winner.serves_interactive,
     }
 }
 
@@ -1136,12 +1371,30 @@ fn elect_single_prefill(
         //    matching-strip cohort occupancy and widest capacity (`4096 -> 2048 -> ...`).
         let decode_active = has_runnable_decode(reports);
         let rescue_active = hetero_prefill_rescue_active(reports);
+        let allow_interactive_jump = interactive_prefill_jump_ahead_active(reports);
         let strip_policy = crate::rank_group::dp_ep_prefill::EpStripPolicy::from_reports(reports);
         let single_full_sig = Some(crate::rank_group::dp_ep_prefill::PrefillStripSig {
             encoder: 1,
             suffix: 1,
         });
-        let (_, _, _, _, _, _, _, _, win_complete, _, winner_graph, win_cap) = reports
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        struct HeteroSingleBid<'a> {
+            interactive_jump: bool,
+            rescue_starved: bool,
+            rescue_wait: u32,
+            phase_starved: bool,
+            is_interactive: bool,
+            overlap_priority: bool,
+            cohort_ranks: usize,
+            cap_order: usize,
+            wait: u32,
+            is_terminal: bool,
+            complete: bool,
+            tokens: usize,
+            graph: &'a str,
+            capacity: usize,
+        }
+        let winner = reports
             .iter()
             .flat_map(|r| {
                 r.prefill_candidates
@@ -1152,6 +1405,8 @@ fn elect_single_prefill(
             })
             .map(|(r, idx, cand)| {
                 let wait = candidate_wait(r, idx);
+                let is_interactive = candidate_is_interactive(r, idx);
+                let interactive_jump = allow_interactive_jump && is_interactive;
                 let rescue_starved = rescue_active && wait >= DP_EP_PREFILL_STARVE_STEPS;
                 let rescue_wait = if rescue_starved { wait } else { 0 };
                 let sig = strip_policy.prefill_strip_sig(&cand.graph, cand.capacity, cand.complete);
@@ -1210,22 +1465,27 @@ fn elect_single_prefill(
                 let cap_order =
                     hetero_capacity_order(cand.capacity, can_overlap_decode, decode_active);
                 let is_terminal = crate::prefill_policy::is_terminal_prefill(&cand.graph);
-                (
+                HeteroSingleBid {
+                    interactive_jump,
                     rescue_starved,
                     rescue_wait,
                     phase_starved,
+                    is_interactive,
                     overlap_priority,
                     cohort_ranks,
                     cap_order,
                     wait,
                     is_terminal,
-                    cand.complete,
-                    cand.tokens,
-                    cand.graph.as_str(),
-                    cand.capacity,
-                )
+                    complete: cand.complete,
+                    tokens: cand.tokens,
+                    graph: cand.graph.as_str(),
+                    capacity: cand.capacity,
+                }
             })
             .max()?;
+        let winner_graph = winner.graph;
+        let win_cap = winner.capacity;
+        let win_complete = winner.complete;
         let local_live_tokens = reports
             .iter()
             .map(|r| single_rank_tokens(r, winner_graph))
@@ -1243,7 +1503,7 @@ fn elect_single_prefill(
 fn elect_fleet_single(
     reports: &[DpEpRankStepReport],
     tokens: &mut ElectionTokens,
-    packed_rate: Option<(usize, u64)>,
+    packed_rate: Option<(usize, u64, bool)>,
 ) -> Option<ElectedDpEpPrefill> {
     let mut natives = reports
         .iter()
@@ -1277,25 +1537,42 @@ fn elect_fleet_single(
         capacity: usize,
         is_terminal: bool,
         complete: bool,
+        interactive_jump: bool,
+        serves_wait_starved: bool,
         serves_starved: bool,
+        serves_interactive: bool,
         total_tokens: usize,
         cost_tenths: u64,
         active_ranks: usize,
     }
 
+    let allow_interactive_jump = interactive_prefill_jump_ahead_active(reports);
+    let has_interactive_offers = reports.iter().any(|r| {
+        r.prefill_candidate_interactive_mask != 0 || r.packed_prefill_interactive_mask != 0
+    });
     let mut best: Option<ScoredSingle<'_>> = None;
     for shape in std::iter::once(first).chain(others) {
         let graph = shape.graph.as_str();
         let capacity = shape.capacity;
         let complete = shape.complete;
         let is_terminal = crate::prefill_policy::is_terminal_prefill(graph);
-        let (active_ranks, total_tokens, mut serves_starved) =
+        let (active_ranks, total_tokens, bypass_starved) =
             tokens.score(reports, |r| single_rank_tokens(r, graph));
-        serves_starved |= reports.iter().any(|r| {
+        let wait_starved = reports.iter().any(|r| {
             r.prefill_candidates.iter().enumerate().any(|(i, c)| {
                 c.native && c.graph == graph && candidate_wait(r, i) >= DP_EP_PREFILL_STARVE_STEPS
             })
         });
+        let serves_starved = bypass_starved || wait_starved;
+        let serves_wait_starved = has_interactive_offers && wait_starved;
+        let serves_interactive = reports.iter().any(|r| {
+            r.prefill_candidate_interactive_mask != 0
+                && r.prefill_candidates
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| c.native && c.graph == graph && candidate_is_interactive(r, i))
+        });
+        let interactive_jump = allow_interactive_jump && serves_interactive;
         // `complete` is true for both `terminal_*` and complete `prefill128/256`;
         // encoder-only twins (`!complete`) save the LM head (~12.8 ms).
         let cost_tenths = modeled_base_tenths_ms(capacity as u64, is_terminal || complete).max(1);
@@ -1304,20 +1581,32 @@ fn elect_fleet_single(
             capacity,
             is_terminal,
             complete,
+            interactive_jump,
+            serves_wait_starved,
             serves_starved,
+            serves_interactive,
             total_tokens,
             cost_tenths,
             active_ranks,
         };
         let replace = match &best {
-            None => packed_rate.is_none_or(|(packed_tokens, packed_cost)| {
-                serves_starved
-                    || (!needs_capped
-                        && cmp_rate(total_tokens, cost_tenths, packed_tokens, packed_cost).is_gt())
-            }),
+            None => {
+                packed_rate.is_none_or(|(packed_tokens, packed_cost, packed_is_interactive)| {
+                    interactive_jump
+                        || serves_starved
+                        || (!needs_capped
+                            && !packed_is_interactive
+                            && (serves_interactive
+                                || cmp_rate(total_tokens, cost_tenths, packed_tokens, packed_cost)
+                                    .is_gt()))
+                })
+            }
             Some(cur) => cand
-                .serves_starved
-                .cmp(&cur.serves_starved)
+                .interactive_jump
+                .cmp(&cur.interactive_jump)
+                .then_with(|| cand.serves_starved.cmp(&cur.serves_starved))
+                .then_with(|| cand.serves_wait_starved.cmp(&cur.serves_wait_starved))
+                .then_with(|| cand.serves_interactive.cmp(&cur.serves_interactive))
                 .then_with(|| {
                     cmp_rate(
                         cand.total_tokens,

@@ -812,6 +812,88 @@ impl HostImage {
         self.payload.len()
     }
 
+    /// Borrow the raw packed logical payload bytes (plane-major KV pages
+    /// followed by the continuation row) for checksummed Tier-3 NVMe vault
+    /// spillover without copying.
+    pub(crate) fn payload_slice(&self) -> &[u8] {
+        self.payload.as_slice()
+    }
+
+    /// The sealed XXH3-128 integrity digest of [`Self::payload_slice`].
+    pub(crate) fn digest(&self) -> [u8; 16] {
+        self.digest
+    }
+
+    /// Reconstruct a sealed [`HostImage`] from a verified byte buffer (e.g.
+    /// read back from the Tier-3 NVMe KV vault), checking shape geometry, exact
+    /// byte length, and full-payload XXH3-128 integrity fail-closed.
+    pub(crate) fn from_sealed_parts(
+        mut payload: Vec<u8>,
+        plane_widths: Vec<u64>,
+        page_tokens: u32,
+        row_bytes: usize,
+        expected_digest: [u8; 16],
+    ) -> Result<Self> {
+        if page_tokens == 0 {
+            bail!("a host-transfer image needs a nonzero page token width");
+        }
+        if row_bytes == 0 {
+            bail!("a host-transfer image needs a nonempty continuation row");
+        }
+        let plain = payload
+            .len()
+            .checked_sub(row_bytes)
+            .context("a host-transfer payload is shorter than its continuation row")?;
+        let mut per_page = 0u64;
+        for (index, width) in plane_widths.iter().copied().enumerate() {
+            if width == 0 {
+                bail!("host-transfer plane {index} has zero page bytes");
+            }
+            per_page = per_page
+                .checked_add(width)
+                .context("the host-transfer page geometry overflows")?;
+        }
+        let whole_pages = if per_page == 0 {
+            if plain != 0 {
+                bail!("a host-transfer payload names pages but no plane is mapped");
+            }
+            0
+        } else {
+            if !(plain as u64).is_multiple_of(per_page) {
+                bail!(
+                    "a host-transfer payload has {plain} page byte(s), not a multiple \
+                     of the {per_page} B page"
+                );
+            }
+            usize::try_from(plain as u64 / per_page)
+                .context("a host-transfer payload names too many pages")?
+        };
+        let shape = ImageShape {
+            page_tokens,
+            whole_pages,
+            row_bytes,
+            plane_widths,
+        };
+        if shape.bytes()? != payload.len() as u64 {
+            bail!(
+                "a host-transfer payload holds {} B, its shape needs {}",
+                payload.len(),
+                shape.bytes()?
+            );
+        }
+        let actual_digest = xxhash_rust::xxh3::xxh3_128(&payload).to_le_bytes();
+        if actual_digest != expected_digest {
+            bail!("host-transfer payload digest does not match expected vault digest");
+        }
+        #[cfg(target_os = "linux")]
+        advise_hugepage_for_vec(&mut payload);
+        Ok(Self {
+            shape,
+            payload: ImagePayload::Heap(payload),
+            digest: expected_digest,
+        })
+    }
+
     /// Host bytes the payload allocation occupies: its capacity, which a
     /// recycled buffer may hold above the packed length.
     pub(crate) fn footprint(&self) -> usize {
@@ -3554,7 +3636,7 @@ pub(crate) enum GatherSourceFence {
 /// Pre-creating these handles at boot before `kv_pool_boot` claims remaining
 /// VRAM down to `POST_GRAPH_FREE_MARGIN` ensures the first host-tier park under
 /// cold high-concurrency bursts never calls `cuStreamCreate` or `cuEventCreate`
-/// under tight device memory (#2516 c140896), while deferring host-RAM pinned
+/// under tight device memory, while deferring host-RAM pinned
 /// staging allocation until first pressure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostTransferHandles {

@@ -1154,13 +1154,17 @@ ember_sa_tail_rounds_total 10\n\
 ember_sa_tail_triggered_lanes_total 24\n\
 ember_sa_tail_draft_tokens_total 180\n\
 ember_sa_tail_accepted_tokens_total 112\n\
-ember_sa_tail_h2d_bytes_total 8192\n";
+ember_sa_tail_h2d_bytes_total 8192\n\
+ember_sa_tail_prefix_cache_bytes 1048576\n\
+ember_sa_tail_slot_table_bytes 262144\n";
     let rank1 = "\
 ember_sa_tail_rounds_total 10\n\
 ember_sa_tail_triggered_lanes_total 16\n\
 ember_sa_tail_draft_tokens_total 120\n\
 ember_sa_tail_accepted_tokens_total 88\n\
-ember_sa_tail_h2d_bytes_total 4096\n";
+ember_sa_tail_h2d_bytes_total 4096\n\
+ember_sa_tail_prefix_cache_bytes 2097152\n\
+ember_sa_tail_slot_table_bytes 131072\n";
     let responses = [
         parse_response(http_response("GET", "text/plain; version=0.0.4", rank0).into_bytes())
             .unwrap(),
@@ -1187,6 +1191,14 @@ ember_sa_tail_h2d_bytes_total 4096\n";
     assert_eq!(
         prometheus_value(&merged, "ember_sa_tail_h2d_bytes_total"),
         "12288"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_sa_tail_prefix_cache_bytes"),
+        "3145728"
+    );
+    assert_eq!(
+        prometheus_value(&merged, "ember_sa_tail_slot_table_bytes"),
+        "393216"
     );
 }
 
@@ -2522,5 +2534,141 @@ fn host_tier_metrics_sum_across_dp_ep_ranks_in_prometheus_and_json() {
     assert_eq!(
         prometheus_value(&merged_partial, "ember_host_tier_headroom_trims_total"),
         "20"
+    );
+}
+
+#[test]
+fn gpu_telemetry_metrics_merge_across_local_world_and_multinode_peers() {
+    let make_prom = |reqs: u64, gpu_tail: &str| {
+        let body = format!("ember_requests_total {reqs}\n{gpu_tail}");
+        parse_response(http_response("GET", "text/plain; version=0.0.4", &body).into_bytes())
+            .unwrap()
+    };
+    let make_json = |obj: serde_json::Value| {
+        parse_response(http_response("GET", "application/json", &obj.to_string()).into_bytes())
+            .unwrap()
+    };
+
+    // Case A: Single-process `--gpus` DP-EP world where rank 0 reports all
+    // local GPUs and followers emit no GPU series.
+    let rank0_all_prom = "\
+# HELP ember_gpu_info Static hardware identity.\n\
+# TYPE ember_gpu_info gauge\n\
+ember_gpu_info{rank=\"0\",gpu=\"0\",name=\"NVIDIA RTX PRO 6000\"} 1\n\
+ember_gpu_info{rank=\"1\",gpu=\"1\",name=\"NVIDIA RTX PRO 6000\"} 1\n\
+# HELP ember_gpu_power_watts Instantaneous board power draw.\n\
+# TYPE ember_gpu_power_watts gauge\n\
+ember_gpu_power_watts{rank=\"0\",gpu=\"0\"} 324.500\n\
+ember_gpu_power_watts{rank=\"1\",gpu=\"1\"} 320.250\n\
+# HELP ember_gpu_gpc_clock_vf_offset_mhz Core VF offset.\n\
+# TYPE ember_gpu_gpc_clock_vf_offset_mhz gauge\n\
+ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"} 250\n\
+ember_gpu_gpc_clock_vf_offset_mhz{rank=\"1\",gpu=\"1\"} -50\n";
+
+    let merged_local = merge_prometheus(&[make_prom(10, rank0_all_prom), make_prom(20, "")])
+        .expect("local world rank-0 gpu telemetry must merge cleanly");
+    assert_eq!(
+        prometheus_value(&merged_local, "ember_requests_total"),
+        "30"
+    );
+    assert_eq!(
+        prometheus_value(
+            &merged_local,
+            "ember_gpu_info{rank=\"0\",gpu=\"0\",name=\"NVIDIA RTX PRO 6000\"}"
+        ),
+        "1"
+    );
+    assert_eq!(
+        prometheus_value(&merged_local, "ember_gpu_power_watts{rank=\"0\",gpu=\"0\"}"),
+        "324.5"
+    );
+    assert_eq!(
+        prometheus_value(&merged_local, "ember_gpu_power_watts{rank=\"1\",gpu=\"1\"}"),
+        "320.25"
+    );
+    assert_eq!(
+        prometheus_value(
+            &merged_local,
+            "ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"}"
+        ),
+        "250"
+    );
+    assert_eq!(
+        prometheus_value(
+            &merged_local,
+            "ember_gpu_gpc_clock_vf_offset_mhz{rank=\"1\",gpu=\"1\"}"
+        ),
+        "-50"
+    );
+
+    // Case B: Multi-node `--peer` world where each rank node emits its own GPU.
+    let rank0_peer_prom = "\
+# HELP ember_gpu_power_watts Instantaneous board power draw.\n\
+# TYPE ember_gpu_power_watts gauge\n\
+ember_gpu_power_watts{rank=\"0\",gpu=\"0\"} 310.000\n\
+# HELP ember_gpu_mem_clock_vf_offset_mhz Memory VF offset.\n\
+# TYPE ember_gpu_mem_clock_vf_offset_mhz gauge\n\
+ember_gpu_mem_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"} 6000\n";
+    let rank1_peer_prom = "\
+# HELP ember_gpu_power_watts Instantaneous board power draw.\n\
+# TYPE ember_gpu_power_watts gauge\n\
+ember_gpu_power_watts{rank=\"1\",gpu=\"0\"} 315.500\n\
+# HELP ember_gpu_mem_clock_vf_offset_mhz Memory VF offset.\n\
+# TYPE ember_gpu_mem_clock_vf_offset_mhz gauge\n\
+ember_gpu_mem_clock_vf_offset_mhz{rank=\"1\",gpu=\"0\"} 6000\n";
+
+    let merged_peer =
+        merge_prometheus(&[make_prom(5, rank0_peer_prom), make_prom(7, rank1_peer_prom)])
+            .expect("multi-node per-rank gpu telemetry must merge cleanly");
+    assert_eq!(prometheus_value(&merged_peer, "ember_requests_total"), "12");
+    assert_eq!(
+        prometheus_value(&merged_peer, "ember_gpu_power_watts{rank=\"0\",gpu=\"0\"}"),
+        "310.0"
+    );
+    assert_eq!(
+        prometheus_value(&merged_peer, "ember_gpu_power_watts{rank=\"1\",gpu=\"0\"}"),
+        "315.5"
+    );
+    assert_eq!(
+        prometheus_value(
+            &merged_peer,
+            "ember_gpu_mem_clock_vf_offset_mhz{rank=\"1\",gpu=\"0\"}"
+        ),
+        "6000"
+    );
+
+    // JSON parity including negative VF offsets and multi-node follower union.
+    let merged_json: Value = serde_json::from_str(
+        &merge_json(&[
+            make_json(serde_json::json!({
+                "ember_requests_total": 5,
+                "ember_gpu_power_watts{rank=\"0\",gpu=\"0\"}": 310.0,
+                "ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"}": 250,
+            })),
+            make_json(serde_json::json!({
+                "ember_requests_total": 7,
+                "ember_gpu_power_watts{rank=\"1\",gpu=\"0\"}": 315.5,
+                "ember_gpu_gpc_clock_vf_offset_mhz{rank=\"1\",gpu=\"0\"}": -50,
+            })),
+        ])
+        .expect("json gpu telemetry merge"),
+    )
+    .unwrap();
+    assert_eq!(merged_json["ember_requests_total"], 12);
+    assert_eq!(
+        merged_json["ember_gpu_power_watts{rank=\"0\",gpu=\"0\"}"],
+        310.0
+    );
+    assert_eq!(
+        merged_json["ember_gpu_power_watts{rank=\"1\",gpu=\"0\"}"],
+        315.5
+    );
+    assert_eq!(
+        merged_json["ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"}"],
+        250
+    );
+    assert_eq!(
+        merged_json["ember_gpu_gpc_clock_vf_offset_mhz{rank=\"1\",gpu=\"0\"}"],
+        -50
     );
 }

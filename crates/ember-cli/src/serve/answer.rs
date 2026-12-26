@@ -1040,21 +1040,20 @@ pub(crate) fn text_span_token_end(
     if text.is_empty() {
         return None;
     }
-    let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
-    let mut ends = Vec::with_capacity(ids.len());
-    let mut first_special_tool_bound: Option<usize> = None;
+    let init_cap = ids.len().min(4_096);
+    let mut raw = Vec::with_capacity(init_cap.saturating_mul(4));
+    let mut ends = Vec::with_capacity(init_cap);
     for &id in ids {
         if tokenizer.is_special(id) {
-            if first_special_tool_bound.is_none()
-                && tokenizer.token_bytes_slice(id).is_some_and(|bytes| {
-                    NATIVE_TOOL_MARKERS.iter().any(|marker| {
-                        bytes
-                            .windows(marker.len())
-                            .any(|window| window == marker.as_bytes())
-                    })
-                })
-            {
-                first_special_tool_bound = Some(raw.len());
+            if tokenizer.token_bytes_slice(id).is_some_and(|bytes| {
+                NATIVE_TOOL_MARKERS
+                    .iter()
+                    .any(|marker| memchr::memmem::find(bytes, marker.as_bytes()).is_some())
+            }) {
+                // Any match before this special tool opener ends at or before
+                // `raw.len()`, so decoding later tokens cannot affect `bound`
+                // or the returned token index.
+                break;
             }
         } else if let Some(bytes) = tokenizer.token_bytes_slice(id) {
             raw.extend_from_slice(bytes);
@@ -1064,24 +1063,24 @@ pub(crate) fn text_span_token_end(
     // Bound the search by the earliest native tool marker (whether emitted as
     // visible text or as a special token), so the same text repeated inside a
     // tool call's name or arguments is never mistaken for the reasoning.
-    let visible_bound = NATIVE_TOOL_MARKERS
-        .iter()
-        .filter_map(|marker| {
-            raw.windows(marker.len())
-                .position(|window| window == marker.as_bytes())
-        })
-        .min()
-        .unwrap_or(raw.len());
-    let bound =
-        first_special_tool_bound.map_or(visible_bound, |special| visible_bound.min(special));
+    let mut bound = raw.len();
+    for marker in NATIVE_TOOL_MARKERS {
+        let search_end = bound
+            .saturating_add(marker.len().saturating_sub(1))
+            .min(raw.len());
+        if let Some(pos) = memchr::memmem::find(&raw[..search_end], marker.as_bytes()) {
+            if pos < bound {
+                bound = pos;
+            }
+        }
+    }
     // The opener can contain the reasoning text (`<think>hi` contains "hi"
     // inside "think"); the span runs to that bound, so the last match before
     // it is the published content, not a substring of the marker.
-    let at = raw[..bound]
-        .windows(text.len())
-        .rposition(|window| window == text.as_bytes())?;
+    let at = memchr::memmem::rfind(&raw[..bound], text.as_bytes())?;
     let end = at + text.len();
-    ends.iter().position(|bytes| *bytes >= end)
+    let pos = ends.partition_point(|&bytes| bytes < end);
+    (pos < ends.len()).then_some(pos)
 }
 
 /// Chat usage's reasoning count for one reply. The reply's published
@@ -1323,4 +1322,126 @@ pub(crate) fn write_sse_headers<W: std::io::Write + ?Sized>(
     )?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod answer_span_tests {
+    use super::*;
+
+    fn legacy_text_span_token_end(
+        tokenizer: &ember_core::Tokenizer,
+        ids: &[u32],
+        text: &str,
+    ) -> Option<usize> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut raw = Vec::new();
+        let mut ends = Vec::with_capacity(ids.len());
+        let mut first_special_tool_bound: Option<usize> = None;
+        for &id in ids {
+            if tokenizer.is_special(id) {
+                if first_special_tool_bound.is_none()
+                    && tokenizer.token_bytes_slice(id).is_some_and(|bytes| {
+                        NATIVE_TOOL_MARKERS.iter().any(|marker| {
+                            bytes
+                                .windows(marker.len())
+                                .any(|window| window == marker.as_bytes())
+                        })
+                    })
+                {
+                    first_special_tool_bound = Some(raw.len());
+                }
+            } else if let Some(bytes) = tokenizer.token_bytes_slice(id) {
+                raw.extend_from_slice(bytes);
+            }
+            ends.push(raw.len());
+        }
+        let visible_bound = NATIVE_TOOL_MARKERS
+            .iter()
+            .filter_map(|marker| {
+                raw.windows(marker.len())
+                    .position(|window| window == marker.as_bytes())
+            })
+            .min()
+            .unwrap_or(raw.len());
+        let bound =
+            first_special_tool_bound.map_or(visible_bound, |special| visible_bound.min(special));
+        let at = raw[..bound]
+            .windows(text.len())
+            .rposition(|window| window == text.as_bytes())?;
+        let end = at + text.len();
+        ends.iter().position(|bytes| *bytes >= end)
+    }
+
+    #[test]
+    fn text_span_token_end_matches_legacy_oracle_and_handles_repetitive_inputs_linearly() {
+        let tok = ember_core::Tokenizer::from_json(
+            r#"{
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": {
+                        "hi": 0,
+                        " ": 1,
+                        "think": 2,
+                        "<tool_call>": 3,
+                        "<｜DSML｜": 4,
+                        "arg": 5,
+                        "aaaa": 6,
+                        "b": 7
+                    },
+                    "unk_token": "hi"
+                },
+                "added_tokens": [
+                    {"id": 8, "content": "<think>", "special": true},
+                    {"id": 9, "content": "<tool_call>", "special": true},
+                    {"id": 10, "content": "<｜DSML｜function_calls>", "special": true}
+                ]
+            }"#
+            .as_bytes(),
+        )
+        .expect("test tokenizer");
+
+        // Differential parity across empty, duplicates, special non-tool tokens,
+        // both visible tool markers (either order), and both special tool markers.
+        let cases: [(&str, Vec<u32>, &str); 10] = [
+            ("empty_text", vec![0, 1, 2], ""),
+            ("empty_ids", vec![], "hi"),
+            ("miss", vec![2, 1, 5], "hi"),
+            ("rightmost_in_opener", vec![8, 2, 1, 0, 1, 0], "hi"),
+            ("mid_token_match", vec![8, 2], "hi"),
+            ("visible_tool_call_first", vec![8, 0, 1, 3, 0, 4, 0], "hi"),
+            ("visible_dsml_first", vec![8, 0, 1, 4, 0, 3, 0], "hi"),
+            ("special_tool_call", vec![8, 0, 1, 9, 1, 0, 5], "hi"),
+            ("special_dsml", vec![8, 0, 1, 10, 1, 0, 5], "hi"),
+            ("special_tool_at_start", vec![9, 0, 1, 0], "hi"),
+        ];
+        for (name, ids, text) in cases {
+            assert_eq!(
+                text_span_token_end(&tok, &ids, text),
+                legacy_text_span_token_end(&tok, &ids, text),
+                "mismatch on case {name}"
+            );
+        }
+
+        // Adversarial repetitive input (16 KiB of 'a's + 4 KiB needle): O(N + M)
+        // Two-Way search completes instantaneously on both miss and rightmost hit.
+        let mut long_ids = vec![8u32];
+        long_ids.extend(std::iter::repeat_n(6u32, 4_096)); // 16,384 'a' bytes
+        long_ids.push(7); // 'b' at index 4_097
+        long_ids.extend(std::iter::repeat_n(6u32, 1_024));
+        long_ids.push(10); // special DSML tool opener at 5_122
+        long_ids.extend(std::iter::repeat_n(6u32, 8_192)); // huge tool call body skipped on break
+
+        let mut hit_needle = "a".repeat(4_096);
+        hit_needle.push('b');
+        assert_eq!(
+            text_span_token_end(&tok, &long_ids, &hit_needle),
+            Some(4_097)
+        );
+
+        let mut miss_needle = "a".repeat(4_096);
+        miss_needle.push('c');
+        assert_eq!(text_span_token_end(&tok, &long_ids, &miss_needle), None);
+    }
 }

@@ -601,11 +601,18 @@
             ));
             assert!(front.refusal().is_some(), "{source:?} / {marker:?}");
         }
-        // Matching legacy families still select their renderer.
-        let front = ChatFrontend::select(Some(gemma), "<start_of_turn>model", None);
+        // Retired Gemma 3 templates fail closed even with a matching marker.
+        let retired = ChatFrontend::select(Some(gemma), "<start_of_turn>model", None);
+        assert!(matches!(
+            retired.kind,
+            ChatFrontendKind::Legacy(ChatFormat::Unknown)
+        ));
+        assert!(retired.refusal().is_some());
+        // Matching supported legacy families still select their renderer.
+        let front = ChatFrontend::select(Some(im_start), "<|im_start|>assistant\n", None);
         assert!(matches!(
             front.kind,
-            ChatFrontendKind::Legacy(ChatFormat::Gemma)
+            ChatFrontendKind::Legacy(ChatFormat::ImStart)
         ));
         assert!(front.refusal().is_none());
     }
@@ -812,15 +819,20 @@
 
     #[test]
     fn a_declared_legacy_marker_carries_its_format_without_a_template() {
-        for (marker, format) in [
-            ("<start_of_turn>", ChatFormat::Gemma),
-            ("<|turn>", ChatFormat::Gemma4),
-            ("[INST]", ChatFormat::Mistral),
-        ] {
+        let front = ChatFrontend::select(None, "<|turn>", None);
+        assert!(front.refusal().is_none());
+        assert_eq!(front.style.format, ChatFormat::Gemma4);
+        assert!(matches!(front.kind, ChatFrontendKind::Legacy(_)));
+
+        // Retired Gemma 3 and Mistral markers fail closed as Unknown.
+        for marker in ["<start_of_turn>", "[INST]"] {
             let front = ChatFrontend::select(None, marker, None);
-            assert!(front.refusal().is_none(), "{marker}");
-            assert_eq!(front.style.format, format, "{marker}");
-            assert!(matches!(front.kind, ChatFrontendKind::Legacy(_)));
+            assert!(front.refusal().is_some(), "{marker}");
+            assert_eq!(front.style.format, ChatFormat::Unknown, "{marker}");
+            assert!(matches!(
+                front.kind,
+                ChatFrontendKind::Legacy(ChatFormat::Unknown)
+            ));
         }
     }
 

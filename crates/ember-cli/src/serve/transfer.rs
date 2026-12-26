@@ -697,6 +697,30 @@ impl Serving {
         cached_entry_by_slot_in(&self.resident_chain_index, &self.cached, slot, |_| true)
     }
 
+    /// Resolve a resident prefix-cache entry by exact slot matching `matches`
+    /// in O(1) when `resident_chain_index` is synchronized to `cached` without
+    /// duplicate slots, falling back to the exact linear scan otherwise.
+    #[inline]
+    pub(crate) fn cached_entry_by_slot_matching(
+        &self,
+        slot: i64,
+        matches: impl Fn(&CachedPrefix) -> bool,
+    ) -> Option<&CachedPrefix> {
+        cached_entry_by_slot_in(&self.resident_chain_index, &self.cached, slot, matches)
+    }
+
+    /// Resolve the deque index of a resident prefix-cache entry by exact slot
+    /// matching `matches` in O(1) when `resident_chain_index` is synchronized
+    /// to `cached` without duplicate slots, falling back to `position(...)`.
+    #[inline]
+    pub(crate) fn cached_slot_deque_index_matching(
+        &self,
+        slot: i64,
+        matches: impl Fn(&CachedPrefix) -> bool,
+    ) -> Option<usize> {
+        cached_slot_deque_index_in(&self.resident_chain_index, &self.cached, slot, matches)
+    }
+
     /// Publication may use any healthy alias covering the requested span,
     /// not necessarily the first diagnostic match for the slot.
     #[inline]
@@ -786,6 +810,25 @@ impl Serving {
     }
 }
 
+/// Shared slot-index lookup used by [`Serving::cached_entry_by_slot`],
+/// [`Serving::cached_entry_by_slot_matching`], and
+/// [`Serving::cached_slot_deque_index_matching`].
+#[inline]
+fn cached_slot_deque_index_in(
+    index: &ResidentChainIndex,
+    cached: &CachedRing,
+    slot: i64,
+    matches: impl Fn(&CachedPrefix) -> bool,
+) -> Option<usize> {
+    match index.try_find_slot_deque_index(cached, slot) {
+        Some(Some(idx)) => cached.get(idx).is_some_and(matches).then_some(idx),
+        Some(None) => None,
+        None => cached
+            .iter()
+            .position(|entry| entry.slot == slot && matches(entry)),
+    }
+}
+
 /// Shared slot lookup used by [`Serving::cached_entry_by_slot`] and its tests.
 #[inline]
 fn cached_entry_by_slot_in<'a>(
@@ -794,13 +837,7 @@ fn cached_entry_by_slot_in<'a>(
     slot: i64,
     matches: impl Fn(&CachedPrefix) -> bool,
 ) -> Option<&'a CachedPrefix> {
-    match index.try_find_slot_deque_index(cached, slot) {
-        Some(Some(idx)) => cached.get(idx).filter(|entry| matches(entry)),
-        Some(None) => None,
-        None => cached
-            .iter()
-            .find(|entry| entry.slot == slot && matches(entry)),
-    }
+    cached_slot_deque_index_in(index, cached, slot, matches).and_then(|idx| cached.get(idx))
 }
 
 #[inline]
@@ -970,6 +1007,40 @@ mod tests {
             Some(10)
         );
         assert!(cached_entry_by_slot_in(&duplicate_index, &duplicate, 30, |_| true).is_none());
+
+        // Predicate-filtered index & entry lookups must skip a failing first
+        // duplicate alias and find the later matching alias, while still
+        // returning O(1) hits and misses when synced without duplicates.
+        let mut poisoned_first = slot_entry(10);
+        poisoned_first.poisoned = true;
+        let healthy_second = slot_entry(10);
+        let filtered = CachedRing::from(VecDeque::from([
+            poisoned_first,
+            slot_entry(20),
+            healthy_second,
+        ]));
+        let mut filtered_index = ResidentChainIndex::default();
+        filtered_index.ensure_synced(&filtered, 16);
+        assert_eq!(
+            cached_slot_deque_index_in(&filtered_index, &filtered, 10, |e| !e.poisoned),
+            Some(2)
+        );
+        assert!(std::ptr::eq(
+            cached_entry_by_slot_in(&filtered_index, &filtered, 10, |e| !e.poisoned).unwrap(),
+            &filtered[2]
+        ));
+        assert_eq!(
+            cached_slot_deque_index_in(&index, &ring, 20, |e| !e.poisoned),
+            Some(1)
+        );
+        assert_eq!(
+            cached_slot_deque_index_in(&index, &ring, 20, |e| e.poisoned),
+            None
+        );
+        assert_eq!(
+            cached_slot_deque_index_in(&index, &ring, 30, |e| !e.poisoned),
+            None
+        );
     }
 
     /// Settle the read results `copies` in order. Returns the settled copy and

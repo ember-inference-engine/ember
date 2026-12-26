@@ -2155,173 +2155,6 @@ mod x86 {
             _mm_storeu_ps(dp.add(12), f3);
         }
     }
-
-    /// Write `(b as f64 * (1.0 / 255.0)) as f32` for arbitrary `u8` slice
-    /// directly into `dst`, bit-identical to `GEMMA4_NORM_LUT` across all 256
-    /// byte values without slow `vdivpd`.
-    ///
-    /// # Safety
-    /// Caller must verify `is_x86_feature_detected!("avx2")` and `src.len() == dst.len()`.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn write_gemma4_norm_u8_avx2(src: &[u8], dst: &mut [MaybeUninit<f32>]) {
-        let n = src.len();
-        debug_assert_eq!(n, dst.len());
-        let cinv = _mm256_set1_pd(1.0 / 255.0);
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`.
-            let raw = unsafe { _mm_loadl_epi64(sp.add(i).cast()) };
-            let f0 = _mm256_cvtpd_ps(_mm256_mul_pd(
-                _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(raw)),
-                cinv,
-            ));
-            let f1 = _mm256_cvtpd_ps(_mm256_mul_pd(
-                _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_srli_si128::<4>(raw))),
-                cinv,
-            ));
-            // SAFETY: `i + 8 <= n == dst.len()`.
-            unsafe {
-                _mm_storeu_ps(dp.add(i), f0);
-                _mm_storeu_ps(dp.add(i + 4), f1);
-            }
-            i += 8;
-        }
-        while i < n {
-            // SAFETY: `i < n`.
-            unsafe {
-                dst.get_unchecked_mut(i)
-                    .write((f64::from(*sp.add(i)) * (1.0 / 255.0)) as f32);
-            }
-            i += 1;
-        }
-    }
-
-    /// Interleave `(r / 255.0, g / 255.0, b / 255.0) as f32` HWC patch rows
-    /// using 4-wide AVX2 `vdivpd` -> `vcvtpd2ps` (`0.0 ULP` bit-exact).
-    ///
-    /// # Safety
-    /// Caller must verify `is_x86_feature_detected!("avx2")` and
-    /// `r.len() == g.len() == b.len()` and `dst.len() == r.len() * 3`.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn write_gemma4_f64_hwc_avx2(
-        r: &[f64],
-        g: &[f64],
-        b: &[f64],
-        dst: &mut [MaybeUninit<f32>],
-    ) {
-        let n = r.len();
-        debug_assert!(g.len() == n && b.len() == n && dst.len() == n * 3);
-        let c255 = _mm256_set1_pd(255.0);
-        let rp = r.as_ptr();
-        let gp = g.as_ptr();
-        let bp = b.as_ptr();
-        let dp = dst.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n`.
-            let (fr, fg, fb) = unsafe {
-                (
-                    _mm256_cvtpd_ps(_mm256_div_pd(_mm256_loadu_pd(rp.add(i)), c255)),
-                    _mm256_cvtpd_ps(_mm256_div_pd(_mm256_loadu_pd(gp.add(i)), c255)),
-                    _mm256_cvtpd_ps(_mm256_div_pd(_mm256_loadu_pd(bp.add(i)), c255)),
-                )
-            };
-            let mut ar = [0.0f32; 4];
-            let mut ag = [0.0f32; 4];
-            let mut ab = [0.0f32; 4];
-            // SAFETY: Stack `[f32; 4]` has 16 writable bytes.
-            unsafe {
-                _mm_storeu_ps(ar.as_mut_ptr(), fr);
-                _mm_storeu_ps(ag.as_mut_ptr(), fg);
-                _mm_storeu_ps(ab.as_mut_ptr(), fb);
-                let out = dp.add(i * 3);
-                for k in 0..4 {
-                    *out.add(k * 3) = ar[k];
-                    *out.add(k * 3 + 1) = ag[k];
-                    *out.add(k * 3 + 2) = ab[k];
-                }
-            }
-            i += 4;
-        }
-        while i < n {
-            // SAFETY: `i < n`.
-            unsafe {
-                *dp.add(i * 3) = (*rp.add(i) / 255.0) as f32;
-                *dp.add(i * 3 + 1) = (*gp.add(i) / 255.0) as f32;
-                *dp.add(i * 3 + 2) = (*bp.add(i) / 255.0) as f32;
-            }
-            i += 1;
-        }
-    }
-
-    /// Write `((v / 255.0 - mean) * inv_std) as f32` (or `/ std`) for a SigLIP
-    /// patch row using 4-wide AVX2 `vdivpd` -> `vcvtpd2ps` (`0.0 ULP` bit-exact).
-    ///
-    /// # Safety
-    /// Caller must verify `is_x86_feature_detected!("avx2")` and `src.len() == dst.len()`.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn write_siglip_f64_row_avx2(
-        src: &[f64],
-        mean: f64,
-        std: f64,
-        inv_std: Option<f64>,
-        dst: &mut [MaybeUninit<f32>],
-    ) {
-        let n = src.len();
-        debug_assert_eq!(n, dst.len());
-        let c255 = _mm256_set1_pd(255.0);
-        let cmean = _mm256_set1_pd(mean);
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr().cast::<f32>();
-        let mut i = 0usize;
-        if let Some(inv) = inv_std {
-            let cinv = _mm256_set1_pd(inv);
-            while i + 4 <= n {
-                // SAFETY: `i + 4 <= n`.
-                let v = unsafe { _mm256_loadu_pd(sp.add(i)) };
-                let f = _mm256_cvtpd_ps(_mm256_mul_pd(
-                    _mm256_sub_pd(_mm256_div_pd(v, c255), cmean),
-                    cinv,
-                ));
-                // SAFETY: `i + 4 <= n == dst.len()`.
-                unsafe {
-                    _mm_storeu_ps(dp.add(i), f);
-                }
-                i += 4;
-            }
-            while i < n {
-                // SAFETY: `i < n`.
-                unsafe {
-                    *dp.add(i) = ((*sp.add(i) / 255.0 - mean) * inv) as f32;
-                }
-                i += 1;
-            }
-        } else {
-            let cstd = _mm256_set1_pd(std);
-            while i + 4 <= n {
-                // SAFETY: `i + 4 <= n`.
-                let v = unsafe { _mm256_loadu_pd(sp.add(i)) };
-                let f = _mm256_cvtpd_ps(_mm256_div_pd(
-                    _mm256_sub_pd(_mm256_div_pd(v, c255), cmean),
-                    cstd,
-                ));
-                // SAFETY: `i + 4 <= n == dst.len()`.
-                unsafe {
-                    _mm_storeu_ps(dp.add(i), f);
-                }
-                i += 4;
-            }
-            while i < n {
-                // SAFETY: `i < n`.
-                unsafe {
-                    *dp.add(i) = ((*sp.add(i) / 255.0 - mean) / std) as f32;
-                }
-                i += 1;
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -2493,50 +2326,6 @@ pub(super) fn try_horiz_detail_4rows_direct_tap4(
 }
 
 #[inline]
-pub(super) fn write_gemma4_f64_hwc(r: &[f64], g: &[f64], b: &[f64], dst: &mut [MaybeUninit<f32>]) {
-    #[cfg(target_arch = "x86_64")]
-    if r.len() >= 4 && has_avx2() {
-        // SAFETY: `has_avx2()` checked and slice lengths match `r.len()`.
-        unsafe {
-            x86::write_gemma4_f64_hwc_avx2(r, g, b, dst);
-        }
-        return;
-    }
-    for (dst_px, ((&rv, &gv), &bv)) in dst.chunks_exact_mut(3).zip(r.iter().zip(g).zip(b)) {
-        dst_px[0].write((rv / 255.0) as f32);
-        dst_px[1].write((gv / 255.0) as f32);
-        dst_px[2].write((bv / 255.0) as f32);
-    }
-}
-
-#[inline]
-pub(super) fn write_siglip_f64_row(
-    src: &[f64],
-    mean: f64,
-    std: f64,
-    inv_std: Option<f64>,
-    dst: &mut [MaybeUninit<f32>],
-) {
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= 4 && has_avx2() {
-        // SAFETY: `has_avx2()` checked and `src.len() == dst.len()`.
-        unsafe {
-            x86::write_siglip_f64_row_avx2(src, mean, std, inv_std, dst);
-        }
-        return;
-    }
-    if let Some(inv) = inv_std {
-        for (d, &v) in dst.iter_mut().zip(src) {
-            d.write(((v / 255.0 - mean) * inv) as f32);
-        }
-    } else {
-        for (d, &v) in dst.iter_mut().zip(src) {
-            d.write(((v / 255.0 - mean) / std) as f32);
-        }
-    }
-}
-
-#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_horiz_detail_4rows(
     src: [&[u8]; 4],
@@ -2632,27 +2421,11 @@ pub(super) fn write_qwen_norm16(src: &[u8], dst: &mut [MaybeUninit<f32>], lut: &
     }
 }
 
-#[inline]
-pub(super) fn write_gemma4_norm_u8(src: &[u8], dst: &mut [MaybeUninit<f32>], lut: &[f32; 256]) {
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= 8 && has_avx2() {
-        // SAFETY: `has_avx2()` checked and `src.len() == dst.len()`.
-        unsafe {
-            x86::write_gemma4_norm_u8_avx2(src, dst);
-        }
-        return;
-    }
-    for (d, &b) in dst.iter_mut().zip(src) {
-        d.write(lut[b as usize]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{
-        deinterleave_rgb, preprocess, preprocess_gemma4, preprocess_row_major, preprocess_siglip,
-        round_clamped_u8, row_major_geometry, Axis, Gemma4, Profile, RowMajorTokens, Siglip,
-        GEMMA4_NORM_LUT, QWEN_NORM_LUT, ROW_MAJOR_NORM_LUT,
+        deinterleave_rgb, preprocess, preprocess_row_major, round_clamped_u8, row_major_geometry,
+        Axis, Profile, RowMajorTokens, QWEN_NORM_LUT, ROW_MAJOR_NORM_LUT,
     };
     use super::*;
 
@@ -2680,7 +2453,7 @@ mod tests {
         assert!(split_weight_i16(i32::MAX).is_none());
         assert!(split_weight_i16(i32::MIN).is_none());
 
-        // Verify all 256 byte values bit-for-bit across ROW_MAJOR, QWEN, and GEMMA4.
+        // Verify all 256 byte values bit-for-bit across ROW_MAJOR and QWEN.
         let all_bytes: Vec<u8> = (0u8..=255).collect();
         for start in (0..=242).step_by(14) {
             let mut out = [MaybeUninit::uninit(); 14];
@@ -2719,17 +2492,6 @@ mod tests {
                     "qwen byte {b}"
                 );
             }
-        }
-        let mut g_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); 256];
-        write_gemma4_norm_u8(&all_bytes, &mut g_out, &GEMMA4_NORM_LUT);
-        for (i, &b) in all_bytes.iter().enumerate() {
-            // SAFETY: `write_gemma4_norm_u8` initialized all 256 elements.
-            let got = unsafe { g_out[i].assume_init() };
-            assert_eq!(
-                got.to_bits(),
-                GEMMA4_NORM_LUT[b as usize].to_bits(),
-                "gemma4 byte {b}"
-            );
         }
     }
 
@@ -2905,40 +2667,6 @@ mod tests {
                 }
             }
 
-            // Verify Gemma4 HWC and SigLIP f64->f32 AVX2 packers (0.0 ULP)
-            let f_r: Vec<f64> = (0..19).map(|i| i as f64 * 13.7 - 1.25).collect();
-            let f_g: Vec<f64> = (0..19).map(|i| i as f64 * 9.3 + 0.5).collect();
-            let f_b: Vec<f64> = (0..19).map(|i| i as f64 * 11.1).collect();
-            let mut hwc: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); 19 * 3];
-            write_gemma4_f64_hwc(&f_r, &f_g, &f_b, &mut hwc);
-            for i in 0..19 {
-                // SAFETY: `write_gemma4_f64_hwc` initialized all `19 * 3` floats.
-                let (gr, gg, gb) = unsafe {
-                    (
-                        hwc[i * 3].assume_init(),
-                        hwc[i * 3 + 1].assume_init(),
-                        hwc[i * 3 + 2].assume_init(),
-                    )
-                };
-                assert_eq!(gr.to_bits(), ((f_r[i] / 255.0) as f32).to_bits());
-                assert_eq!(gg.to_bits(), ((f_g[i] / 255.0) as f32).to_bits());
-                assert_eq!(gb.to_bits(), ((f_b[i] / 255.0) as f32).to_bits());
-            }
-            for &(mean, std, inv) in &[(0.5, 0.5, Some(2.0)), (0.485, 0.229, None)] {
-                let mut sig_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); 19];
-                write_siglip_f64_row(&f_r, mean, std, inv, &mut sig_out);
-                for (i, &v) in f_r.iter().enumerate() {
-                    // SAFETY: `write_siglip_f64_row` initialized all 19 floats.
-                    let got = unsafe { sig_out[i].assume_init() };
-                    let want = if let Some(iv) = inv {
-                        ((v / 255.0 - mean) * iv) as f32
-                    } else {
-                        ((v / 255.0 - mean) / std) as f32
-                    };
-                    assert_eq!(got.to_bits(), want.to_bits());
-                }
-            }
-
             // Vertical detail parity on the 4-row ring against pure-scalar oracle
             let ring_mask = 3usize;
             for weights in [
@@ -3090,14 +2818,6 @@ mod tests {
             end_token: 129281,
             interior_token: 129282,
         };
-        let gemma = Gemma4::default();
-        let siglip = Siglip {
-            side: 896,
-            patch: 14,
-            patches_per_feature: 16,
-            mean: 0.5,
-            std: 0.5,
-        };
 
         for &(label, w, h, iters) in &[
             ("720p  1280x720 ", 1280usize, 720usize, 24usize),
@@ -3127,24 +2847,8 @@ mod tests {
             }
             let qwen_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
 
-            let _ = preprocess_gemma4(&img, w, h, gemma, 4104).unwrap();
-            let t2 = Instant::now();
-            for _ in 0..iters {
-                let out = preprocess_gemma4(black_box(&img), w, h, gemma, 4104).unwrap();
-                sink += out.pixel_values[0];
-            }
-            let gemma_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
-
-            let _ = preprocess_siglip(&img, w, h, siglip).unwrap();
-            let t3 = Instant::now();
-            for _ in 0..iters {
-                let out = preprocess_siglip(black_box(&img), w, h, siglip).unwrap();
-                sink += out.pixel_values[0];
-            }
-            let sig_ms = t3.elapsed().as_secs_f64() * 1e3 / iters as f64;
-
             println!(
-                "VISION_BENCH {label} DSV41({}x{}): {dsv_ms:6.2} ms | Qwen: {qwen_ms:6.2} ms | Gemma4: {gemma_ms:6.2} ms | SigLIP: {sig_ms:6.2} ms [sink={sink:.2}]",
+                "VISION_BENCH {label} DSV41({}x{}): {dsv_ms:6.2} ms | Qwen: {qwen_ms:6.2} ms [sink={sink:.2}]",
                 g.width, g.height
             );
         }

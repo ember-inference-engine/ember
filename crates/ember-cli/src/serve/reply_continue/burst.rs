@@ -746,7 +746,7 @@ impl Serving {
                     continue;
                 }
 
-                let stale = stale_reply_leaves(&self.cached, plan.parent);
+                let stale = self.stale_reply_leaves_indexed(plan.parent);
                 self.retire_reply_slots(&stale, "superseded");
                 let Some(row) =
                     self.reply_row_with_pending(Some(plan.parent), sub_burst.len() as u64)

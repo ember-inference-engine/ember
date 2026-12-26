@@ -17,6 +17,52 @@ pub(super) const AFFINITY_USER_BYTES: usize = 512;
 /// Maximum JSON container nesting depth (matches `serde_json`'s 128 default).
 const MAX_JSON_DEPTH: usize = 128;
 
+/// Compact wire-side QoS priority tier values shared by the proxy admission
+/// queue and DP-EP rank router (`Background < Normal < Interactive`).
+pub(super) const PROXY_PRIORITY_BACKGROUND: u8 = 0;
+pub(super) const PROXY_PRIORITY_NORMAL: u8 = 1;
+pub(super) const PROXY_PRIORITY_INTERACTIVE: u8 = 2;
+
+/// Parse an explicit `"priority"` / `X-Ember-Priority` token into a compact
+/// proxy priority tier (`0 = background`, `1 = normal`, `2 = interactive`).
+pub(super) fn parse_proxy_priority_str(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(PROXY_PRIORITY_NORMAL);
+    }
+    if trimmed.eq_ignore_ascii_case("interactive")
+        || trimmed.eq_ignore_ascii_case("high")
+        || trimmed.eq_ignore_ascii_case("priority")
+    {
+        Some(PROXY_PRIORITY_INTERACTIVE)
+    } else if trimmed.eq_ignore_ascii_case("normal")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        Some(PROXY_PRIORITY_NORMAL)
+    } else if trimmed.eq_ignore_ascii_case("background")
+        || trimmed.eq_ignore_ascii_case("low")
+        || trimmed.eq_ignore_ascii_case("flex")
+        || trimmed.eq_ignore_ascii_case("batch")
+    {
+        Some(PROXY_PRIORITY_BACKGROUND)
+    } else {
+        None
+    }
+}
+
+/// Soft fallback parser for OpenAI `"service_tier"` (`"priority"` / `"flex"`).
+fn parse_proxy_service_tier_str(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("priority") {
+        Some(PROXY_PRIORITY_INTERACTIVE)
+    } else if trimmed.eq_ignore_ascii_case("flex") {
+        Some(PROXY_PRIORITY_BACKGROUND)
+    } else {
+        None
+    }
+}
+
 /// Metadata extracted from a request JSON body in one pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RequestJsonSummary {
@@ -39,6 +85,10 @@ pub(super) struct RequestJsonSummary {
     /// Effective combined (`X-Ember-Cache-Salt` header + JSON `"cache_salt"`)
     /// isolation salt extracted during the same pass.
     pub(super) cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    /// Optional top-level JSON `"priority"` (or soft `"service_tier"`) tier
+    /// extracted during the same pass (`0 = background`, `1 = normal`,
+    /// `2 = interactive`).
+    pub(super) priority_tier: Option<u8>,
 }
 
 /// 64-bit FNV-1a hasher used for session-header and prefix-affinity keys.
@@ -165,6 +215,7 @@ fn scan_request_json_with_continuation_base_inner(
         has_explicit_prompt_cache_key: false,
         continuation_id: None,
         cache_salt,
+        priority_tier: None,
     };
     if body.is_empty() {
         return (empty_summary(header_salt), None);
@@ -394,6 +445,8 @@ enum TopKey {
     PromptCacheKey,
     ContinuationId,
     CacheSalt,
+    Priority,
+    ServiceTier,
     System,
     Instructions,
     Messages,
@@ -868,6 +921,28 @@ impl<'a> JsonScanner<'a> {
             }
             i = run_end;
         }
+    }
+
+    /// Read a short unescaped ASCII JSON string into a fixed 16-byte stack buffer
+    /// (zero heap allocation; oversized or escaped strings skip cleanly and return `Ok(None)`).
+    fn read_short_ascii_string(&mut self, buf: &mut [u8; 16]) -> Result<Option<usize>, ()> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let special = Self::find_string_special_ascii(bytes, start);
+        if special >= bytes.len() {
+            return Err(());
+        }
+        if bytes[special] == b'"' {
+            self.pos = special + 1;
+            let raw = &bytes[start..special];
+            if raw.len() <= buf.len() && raw.is_ascii() {
+                buf[..raw.len()].copy_from_slice(raw);
+                return Ok(Some(raw.len()));
+            }
+            return Ok(None);
+        }
+        self.skip_string()?;
+        Ok(None)
     }
 
     /// Decode a full JSON string (opening `"` already consumed). Used only for
@@ -1586,6 +1661,8 @@ impl<'a> JsonScanner<'a> {
             b"prompt_cache_key" => TopKey::PromptCacheKey,
             b"continuation_id" => TopKey::ContinuationId,
             b"cache_salt" => TopKey::CacheSalt,
+            b"priority" => TopKey::Priority,
+            b"service_tier" => TopKey::ServiceTier,
             b"system" => TopKey::System,
             b"instructions" => TopKey::Instructions,
             b"messages" => TopKey::Messages,
@@ -1616,6 +1693,7 @@ impl<'a> JsonScanner<'a> {
                     has_explicit_prompt_cache_key: false,
                     continuation_id: None,
                     cache_salt: header_salt,
+                    priority_tier: None,
                 },
                 None,
             ));
@@ -1626,6 +1704,8 @@ impl<'a> JsonScanner<'a> {
         let mut prompt_cache_key: Option<String> = None;
         let mut continuation_id: Option<String> = None;
         let mut body_cache_salt: Option<String> = None;
+        let mut explicit_priority: Option<u8> = None;
+        let mut service_tier_priority: Option<u8> = None;
         let mut system: Option<BoundedPrefix> = None;
         let mut instructions: Option<BoundedPrefix> = None;
         let mut sys_raw: Option<(u64, u32)> = None;
@@ -1678,6 +1758,34 @@ impl<'a> JsonScanner<'a> {
                         } else {
                             self.skip_value(1)?;
                             body_cache_salt = None;
+                        }
+                    }
+                    TopKey::Priority => {
+                        self.skip_ws();
+                        if self.peek() == Some(b'"') {
+                            self.pos += 1;
+                            let mut buf = [0u8; 16];
+                            explicit_priority = self
+                                .read_short_ascii_string(&mut buf)?
+                                .and_then(|n| std::str::from_utf8(&buf[..n]).ok())
+                                .and_then(parse_proxy_priority_str);
+                        } else {
+                            self.skip_value(1)?;
+                            explicit_priority = None;
+                        }
+                    }
+                    TopKey::ServiceTier => {
+                        self.skip_ws();
+                        if self.peek() == Some(b'"') {
+                            self.pos += 1;
+                            let mut buf = [0u8; 16];
+                            service_tier_priority = self
+                                .read_short_ascii_string(&mut buf)?
+                                .and_then(|n| std::str::from_utf8(&buf[..n]).ok())
+                                .and_then(parse_proxy_service_tier_str);
+                        } else {
+                            self.skip_value(1)?;
+                            service_tier_priority = None;
                         }
                     }
                     TopKey::System => {
@@ -1902,6 +2010,7 @@ impl<'a> JsonScanner<'a> {
                 has_explicit_prompt_cache_key,
                 continuation_id,
                 cache_salt: effective_salt,
+                priority_tier: explicit_priority.or(service_tier_priority),
             },
             body_salt,
         ))
@@ -2280,6 +2389,7 @@ mod tests {
                     has_explicit_prompt_cache_key: false,
                     continuation_id: None,
                     cache_salt: None,
+                    priority_tier: None,
                 },
                 "expected invalid JSON to produce (false, None): {:?}",
                 String::from_utf8_lossy(body)
@@ -2302,6 +2412,7 @@ mod tests {
                 has_explicit_prompt_cache_key: false,
                 continuation_id: None,
                 cache_salt: None,
+                priority_tier: None,
             }
         );
 
@@ -2687,5 +2798,18 @@ mod tests {
         assert!(s1.affinity_hash.is_some());
         assert_eq!(s1.affinity_hash, s2.affinity_hash);
         assert_ne!(s1.affinity_hash, s_other.affinity_hash);
+    }
+
+    #[test]
+    fn explicit_blank_priority_resolves_normal_over_service_tier() {
+        let blank_over_tier = br#"{"service_tier":"priority","priority":"","messages":[{"role":"user","content":"hi"}]}"#;
+        let s = scan_request_json(blank_over_tier);
+        assert_eq!(s.priority_tier, Some(PROXY_PRIORITY_NORMAL));
+
+        let null_clears_priority = br#"{"priority":"interactive","priority":null,"messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(scan_request_json(null_clears_priority).priority_tier, None);
+
+        let auto_clears_tier = br#"{"service_tier":"priority","service_tier":"auto","messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(scan_request_json(auto_clears_tier).priority_tier, None);
     }
 }

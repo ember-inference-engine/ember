@@ -690,6 +690,9 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
                         dma_unsynced: true,
                     });
                 }
+                if test_backend.is_some() || serving.s.session.is_some() {
+                    serving.note_overflow_stream_synced();
+                }
             }
             dst_tx.release(serving);
             Err(recoverable(err))
@@ -699,7 +702,7 @@ fn hydrate_helper_warm_cp_prefix_with_backend<B: PeerCopyBackend>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1148,7 +1151,7 @@ mod tests {
                         let mut refused = BTreeSet::new();
                         let mut warm_refused = BTreeSet::new();
                         let mut lives: Vec<Live> = Vec::new();
-                        let mut first_seen: HashMap<u64, u64> = HashMap::new();
+                        let mut first_seen = crate::serve::dp_ep_wave::prefill_select::FastU64Map::default();
                         let mut _peers = Vec::new();
 
                         if rank == 0 {
@@ -1419,7 +1422,7 @@ mod tests {
                         let mut refused = BTreeSet::new();
                         let mut warm_refused = BTreeSet::new();
                         let mut lives = Vec::new();
-                        let mut first_seen = HashMap::new();
+                        let mut first_seen = crate::serve::dp_ep_wave::prefill_select::FastU64Map::default();
                         let mut _peer = None;
                         if rank == 0 {
                             let lease = pool.lease(prefix_pages).expect("owner lease");
@@ -1563,7 +1566,7 @@ mod tests {
                         let mut refused = BTreeSet::new();
                         let mut warm_refused = BTreeSet::new();
                         let mut lives: Vec<Live> = Vec::new();
-                        let mut first_seen: HashMap<u64, u64> = HashMap::new();
+                        let mut first_seen = crate::serve::dp_ep_wave::prefill_select::FastU64Map::default();
                         let mut _peers = Vec::new();
                         let mut last_world_step = 0u64;
                         let mut r1_wave1_pages: Vec<i32> = Vec::new();
@@ -1813,7 +1816,7 @@ mod tests {
                 &BTreeSet::new(),
                 &BTreeSet::new(),
                 &helpers,
-                &HashMap::new(),
+                &crate::serve::dp_ep_wave::prefill_select::FastU64Map::default(),
                 1,
                 0,
                 &mut rep,
@@ -1872,7 +1875,8 @@ mod tests {
                             let mut helpers = WideCpHelperPool::default();
                             let mut refused = BTreeSet::new();
                             let mut warm_refused = BTreeSet::new();
-                            let mut first_seen = HashMap::new();
+                            let mut first_seen =
+                                crate::serve::dp_ep_wave::prefill_select::FastU64Map::default();
                             let mut lives = Vec::new();
                             let mut _peers = Vec::new();
 
@@ -2507,7 +2511,7 @@ mod tests {
         let helpers_pool = WideCpHelperPool::default();
         let refused_upcast = BTreeSet::new();
         let warm_refused = BTreeSet::new();
-        let first_seen = std::collections::HashMap::new();
+        let first_seen = crate::serve::dp_ep_wave::prefill_select::FastU64Map::default();
         let mut owner_rep = DpEpRankStepReport::default();
         owner.prepare_wide_cp_prefill_report(
             &world,

@@ -1,0 +1,34 @@
+suite,benchmark,concurrency,context_tokens,power_cap_w_per_card,clock_offset_mhz,throughput_tok_s,ttft_p50_ms,cached_pct,failed_turns,notes
+lil-bench_1.7.1,cold_prefill,1,4096,325,+250/+6000,22731,,,0,public unmodified lil-bench
+lil-bench_1.7.1,cold_prefill,1,16384,325,+250/+6000,36934,,,0,public unmodified lil-bench
+lil-bench_1.7.1,cold_prefill,1,32768,325,+250/+6000,45900,703,,0,20 samples
+lil-bench_1.7.1,cold_prefill,1,65536,325,+250/+6000,49184,,,0,public unmodified lil-bench
+lil-bench_1.7.1,cold_prefill,1,131072,325,+250/+6000,51230,2509,,0,8 samples; 1.51x tok/s/W vs 600W TP4 ref
+lil-bench_1.7.1,decode,1,0,325,+250/+6000,377.5,,,0,empty-ctx random prompt (SA-16 inactive)
+lil-bench_1.7.1,decode,8,0,325,+250/+6000,1293.7,,,0,public unmodified lil-bench
+lil-bench_1.7.1,decode,16,0,325,+250/+6000,1819.7,,,0,public unmodified lil-bench
+lil-bench_1.7.1,decode,32,0,325,+250/+6000,2320.4,,,0,public unmodified lil-bench
+lil-bench_1.7.1,decode,32,65536,325,+250/+6000,2331.0,,,0,public unmodified lil-bench
+lil-bench_1.7.1,decode,32,131072,325,+250/+6000,2337.8,,,0,+0.7% vs ctx=0 (flat across 128k)
+llm_decode_bench,pure_decode,1,0,325,+250/+6000,369.1,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,32,0,325,+250/+6000,2283.6,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,128,0,325,+250/+6000,5531.3,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,256,0,325,+250/+6000,8044.0,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,512,0,325,+250/+6000,10669.2,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,1024,0,325,+250/+6000,13530.3,,,0,10.89 tok/s/W GPU board avg (10.41 tok/s/W TDP)
+real_agent_ladder,ember_v0.4.0,1,multi_turn,325,+250/+6000,588.6,7.2,100.00,0,603.1 tok/s G6 / 3.3ms TTFT
+real_agent_ladder,ember_v0.4.0,4,multi_turn,325,+250/+6000,1195.9,15.8,99.75,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,8,multi_turn,325,+250/+6000,1504.6,18.3,99.75,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,16,multi_turn,325,+250/+6000,1940.5,27.0,99.31,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,32,multi_turn,325,+250/+6000,2848.5,35.4,100.00,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,64,multi_turn,325,+250/+6000,4524.7,46.1,100.00,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,128,multi_turn,325,+250/+6000,6847.0,57.1,99.98,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,256,multi_turn,325,+250/+6000,9563.9,82.4,99.97,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,512,multi_turn,325,+250/+6000,11696.5,108.6,99.92,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.0,1024,multi_turn,325,+250/+6000,14300.4,179.5,99.96,0,warm pass 2; pass 1 = 13740.0 at 99.92% cached
+real_agent_ladder,pure_tp4_ref,1,multi_turn,450,+250/+6000,469.6,,,0,same-host compiled-graph static TP4 baseline
+real_agent_ladder,pure_tp4_ref,64,multi_turn,450,+250/+6000,3774.6,,,0,same-host compiled-graph static TP4 baseline
+real_agent_ladder,pure_tp4_ref,128,multi_turn,450,+250/+6000,4100.6,,,0,KV saturation wall (cannot run C>=256)
+real_agent_ladder,pure_dp4_ep4_ref,1,multi_turn,450,+250/+6000,221.5,,,0,same-host compiled-graph static DP4-EP4 baseline
+real_agent_ladder,pure_dp4_ep4_ref,128,multi_turn,450,+250/+6000,6794.0,,,0,same-host compiled-graph static DP4-EP4 baseline
+real_agent_ladder,pure_dp4_ep4_ref,256,multi_turn,450,+250/+6000,6980.2,,,0,same-host compiled-graph static DP4-EP4 baseline

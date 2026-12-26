@@ -99,6 +99,8 @@ pub(crate) struct PhaseCounters {
     sa_tail_draft_tokens: AtomicU64,
     sa_tail_accepted_tokens: AtomicU64,
     sa_tail_h2d_bytes: AtomicU64,
+    sa_tail_prefix_cache_bytes: AtomicU64,
+    sa_tail_slot_table_bytes: AtomicU64,
     shadow_armed: AtomicBool,
     shadow_mode: AtomicU64,
     shadow_slots_per_rank: AtomicU64,
@@ -179,6 +181,8 @@ impl PhaseCounters {
                 self.sa_tail_draft_tokens.load(Ordering::Relaxed),
                 self.sa_tail_accepted_tokens.load(Ordering::Relaxed),
                 self.sa_tail_h2d_bytes.load(Ordering::Relaxed),
+                self.sa_tail_prefix_cache_bytes.load(Ordering::Relaxed),
+                self.sa_tail_slot_table_bytes.load(Ordering::Relaxed),
             ],
         );
         if self.shadow_armed.load(Ordering::Acquire) {
@@ -262,6 +266,25 @@ impl PhaseCounters {
     #[inline]
     pub(crate) fn arm_sa_tail(&self) {
         self.sa_tail_armed.store(true, Ordering::Relaxed);
+    }
+
+    /// True once `ember_sa_tail_*` telemetry is armed for this boot.
+    #[inline]
+    pub(crate) fn is_sa_tail_armed(&self) -> bool {
+        self.sa_tail_armed.load(Ordering::Relaxed)
+    }
+
+    /// Publish live per-rank SA-tail host memory gauges without arming SA
+    /// telemetry on non-SA boots (Class A isolated).
+    #[inline]
+    pub(crate) fn set_sa_tail_memory_bytes(&self, prefix_cache_bytes: u64, slot_table_bytes: u64) {
+        if !self.sa_tail_armed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.sa_tail_prefix_cache_bytes
+            .store(prefix_cache_bytes, Ordering::Relaxed);
+        self.sa_tail_slot_table_bytes
+            .store(slot_table_bytes, Ordering::Relaxed);
     }
 
     /// Record one completed SA-extended split speculative round's telemetry.
@@ -441,6 +464,8 @@ impl PhaseCounters {
                 draft_tokens: self.sa_tail_draft_tokens.load(Ordering::Relaxed),
                 accepted_tokens: self.sa_tail_accepted_tokens.load(Ordering::Relaxed),
                 h2d_bytes: self.sa_tail_h2d_bytes.load(Ordering::Relaxed),
+                prefix_cache_bytes: self.sa_tail_prefix_cache_bytes.load(Ordering::Relaxed),
+                slot_table_bytes: self.sa_tail_slot_table_bytes.load(Ordering::Relaxed),
             });
         let shadow = if self.shadow_armed.load(Ordering::Acquire) {
             let remote_routed_tokens = self.shadow_remote_routed_tokens.load(Ordering::Relaxed);
@@ -528,6 +553,8 @@ pub(crate) struct SaTailMetricsSnapshot {
     pub(crate) draft_tokens: u64,
     pub(crate) accepted_tokens: u64,
     pub(crate) h2d_bytes: u64,
+    pub(crate) prefix_cache_bytes: u64,
+    pub(crate) slot_table_bytes: u64,
 }
 
 /// Pure-value snapshot of EP shadow-expert gauges and probe counters (Class A
@@ -1022,6 +1049,18 @@ pub(crate) fn render_prometheus(
              ember_sa_tail_h2d_bytes_total ",
         );
         push_u64_str(body, sa.h2d_bytes);
+        body.push_str(
+            "\n# HELP ember_sa_tail_prefix_cache_bytes Tracked live host bytes in per-rank SharedPrefixSaCache.\n\
+             # TYPE ember_sa_tail_prefix_cache_bytes gauge\n\
+             ember_sa_tail_prefix_cache_bytes ",
+        );
+        push_u64_str(body, sa.prefix_cache_bytes);
+        body.push_str(
+            "\n# HELP ember_sa_tail_slot_table_bytes Live heap bytes in mutable per-slot PromptSelfSuffixAutomaton buffers.\n\
+             # TYPE ember_sa_tail_slot_table_bytes gauge\n\
+             ember_sa_tail_slot_table_bytes ",
+        );
+        push_u64_str(body, sa.slot_table_bytes);
         body.push('\n');
     }
 
@@ -1370,6 +1409,10 @@ pub(crate) fn write_json_fields(
         push_u64_str(out, sa.accepted_tokens);
         out.push_str(",\"ember_sa_tail_h2d_bytes_total\":");
         push_u64_str(out, sa.h2d_bytes);
+        out.push_str(",\"ember_sa_tail_prefix_cache_bytes\":");
+        push_u64_str(out, sa.prefix_cache_bytes);
+        out.push_str(",\"ember_sa_tail_slot_table_bytes\":");
+        push_u64_str(out, sa.slot_table_bytes);
     }
 
     if let Some(sh) = resolve_shadow_metrics(phase, dual_mode) {
@@ -1544,6 +1587,14 @@ pub(crate) fn render_json(
             sa.accepted_tokens.into(),
         );
         map.insert("ember_sa_tail_h2d_bytes_total".into(), sa.h2d_bytes.into());
+        map.insert(
+            "ember_sa_tail_prefix_cache_bytes".into(),
+            sa.prefix_cache_bytes.into(),
+        );
+        map.insert(
+            "ember_sa_tail_slot_table_bytes".into(),
+            sa.slot_table_bytes.into(),
+        );
     }
 
     if let Some(sh) = resolve_shadow_metrics(phase, dual_mode) {
@@ -1944,11 +1995,16 @@ mod tests {
     #[test]
     fn sa_tail_metrics_are_class_a_isolated_and_render_identically_in_prometheus_and_json() {
         let m = Metrics::default();
-        // Class A isolation: unarmed boot emits zero `ember_sa_tail_*` series.
+        // Class A isolation: unarmed boot emits zero `ember_sa_tail_*` series,
+        // even if memory bytes are synced on a non-SA boot.
+        m.phase.set_sa_tail_memory_bytes(12_345, 6_789);
         let prom_unarmed = metrics_body(&m);
         assert!(!prom_unarmed.contains("ember_sa_tail_"));
         assert!(metrics_json(&m, None)
             .get("ember_sa_tail_rounds_total")
+            .is_none());
+        assert!(metrics_json(&m, None)
+            .get("ember_sa_tail_prefix_cache_bytes")
             .is_none());
 
         m.phase
@@ -1959,12 +2015,21 @@ mod tests {
                 accepted_tokens: 21,
                 h2d_bytes: 4096,
             });
+        let sig_before_mem = m.phase.live_scrape_sig();
+        m.phase.set_sa_tail_memory_bytes(16_777_216, 524_288);
+        assert_ne!(
+            m.phase.live_scrape_sig(),
+            sig_before_mem,
+            "updating SA memory gauges must invalidate cached /metrics renders"
+        );
         let prom = metrics_body(&m);
         assert!(prom.contains("ember_sa_tail_rounds_total 2\n"));
         assert!(prom.contains("ember_sa_tail_triggered_lanes_total 5\n"));
         assert!(prom.contains("ember_sa_tail_draft_tokens_total 34\n"));
         assert!(prom.contains("ember_sa_tail_accepted_tokens_total 21\n"));
         assert!(prom.contains("ember_sa_tail_h2d_bytes_total 4096\n"));
+        assert!(prom.contains("ember_sa_tail_prefix_cache_bytes 16777216\n"));
+        assert!(prom.contains("ember_sa_tail_slot_table_bytes 524288\n"));
 
         let (direct_str, dom_full) = render_metrics_json_parity_pair(
             &m,
@@ -1983,6 +2048,11 @@ mod tests {
         assert_eq!(direct_parsed["ember_sa_tail_draft_tokens_total"], 34);
         assert_eq!(direct_parsed["ember_sa_tail_accepted_tokens_total"], 21);
         assert_eq!(direct_parsed["ember_sa_tail_h2d_bytes_total"], 4096);
+        assert_eq!(
+            direct_parsed["ember_sa_tail_prefix_cache_bytes"],
+            16_777_216
+        );
+        assert_eq!(direct_parsed["ember_sa_tail_slot_table_bytes"], 524_288);
 
         let snap =
             MetricsSnapshotInput::capture(&m, None, None, HygieneCounters::default(), None, None);
@@ -2155,6 +2225,8 @@ mod tests {
             "ember_sa_tail_draft_tokens_total 0\n",
             "ember_sa_tail_accepted_tokens_total 0\n",
             "ember_sa_tail_h2d_bytes_total 0\n",
+            "ember_sa_tail_prefix_cache_bytes 0\n",
+            "ember_sa_tail_slot_table_bytes 0\n",
         ] {
             assert!(prom.contains(metric), "missing zero SA series: {metric}");
         }
@@ -2164,6 +2236,8 @@ mod tests {
         assert_eq!(json["ember_sa_tail_draft_tokens_total"], 0);
         assert_eq!(json["ember_sa_tail_accepted_tokens_total"], 0);
         assert_eq!(json["ember_sa_tail_h2d_bytes_total"], 0);
+        assert_eq!(json["ember_sa_tail_prefix_cache_bytes"], 0);
+        assert_eq!(json["ember_sa_tail_slot_table_bytes"], 0);
 
         assert!(!sa_tail_boot_supported(false, 10, 10, 10));
         assert!(!sa_tail_boot_supported(true, 0, 0, 0));

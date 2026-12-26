@@ -422,25 +422,30 @@ fn prepare_batch_lane_local(
                         &decoded,
                         protocol,
                     )?;
-                    let saved_cont = match serving.continuations.expand_chat_request_measured(
-                        &mut req,
-                        &files::scope(headers),
-                        headers,
-                        serving.continuation_now_ms(headers),
-                    ) {
-                        Ok(saved) => saved,
-                        Err(error) => {
-                            reply_generation_error(
-                                conn,
-                                &mut serving.metrics,
-                                protocol,
-                                error.status,
-                                &error.message,
-                                "invalid_request_error",
-                                error.code.unwrap_or("invalid_request"),
-                            );
-                            return None;
+                    // Keep clock and scope resolution off ordinary chat requests.
+                    let saved_cont = if req.get(continuations::CONTINUATION_ID_FIELD).is_some() {
+                        match serving.continuations.expand_chat_request_measured(
+                            &mut req,
+                            &files::scope(headers),
+                            headers,
+                            serving.continuation_now_ms(headers),
+                        ) {
+                            Ok(saved) => saved,
+                            Err(error) => {
+                                reply_generation_error(
+                                    conn,
+                                    &mut serving.metrics,
+                                    protocol,
+                                    error.status,
+                                    &error.message,
+                                    "invalid_request_error",
+                                    error.code.unwrap_or("invalid_request"),
+                                );
+                                return None;
+                            }
                         }
+                    } else {
+                        None
                     };
                     let expanded_cont = saved_cont.is_some();
                     delta_tokens_saved = saved_cont.unwrap_or(0);
@@ -464,22 +469,20 @@ fn prepare_batch_lane_local(
                             return None;
                         }
                     };
-                    if !expanded_cont {
-                        if let Err(refusal) =
-                            ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                                &req, &decoded,
-                            )
-                        {
-                            let error = anyhow::Error::new(
-                                crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
-                            );
-                            crate::serve_log::log_request_rejected(format_args!("{error:#}"));
-                            reject_generation_input(conn, &mut serving.metrics, protocol, &error);
-                            return None;
-                        }
+                    if let Err(refusal) =
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &req, &decoded,
+                        )
+                    {
+                        let error = anyhow::Error::new(
+                            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+                        );
+                        crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                        reject_generation_input(conn, &mut serving.metrics, protocol, &error);
+                        return None;
                     }
                     let shared_req = if expanded_cont {
-                        compact_shared_req(req, keep_payload || input.grammar.is_some())
+                        compact_shared_req(req, keep_payload || input.has_grammar())
                     } else {
                         super::raw_body_cache::record_chat_raw_body_and_compact(
                             &serving.raw_body_cache,
@@ -511,8 +514,7 @@ fn prepare_batch_lane_local(
                 super::raw_body_cache::RawMessagesAdmit::Admitted {
                     req, input, plan, ..
                 } => {
-                    let shared_req =
-                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    let shared_req = compact_shared_req(req, keep_payload || input.has_grammar());
                     (
                         input,
                         shared_req,
@@ -538,11 +540,9 @@ fn prepare_batch_lane_local(
                     // refused the block the upload was made for (`unsupported
                     // content block type document`), because only `handle` called
                     // the resolver.
-                    if let Err(error) = files::resolve_message_blocks(
-                        &mut req,
-                        &serving.files,
-                        &files::scope(headers),
-                    ) {
+                    if let Err(error) =
+                        files::resolve_message_blocks_for_headers(&mut req, &serving.files, headers)
+                    {
                         reject_lane_plan(conn, &mut serving.metrics, protocol, error);
                         return None;
                     }
@@ -603,7 +603,7 @@ fn prepare_batch_lane_local(
                         );
                     }
                     let shared_req =
-                        compact_shared_req(canonical, keep_payload || input.grammar.is_some());
+                        compact_shared_req(canonical, keep_payload || input.has_grammar());
                     (
                         input,
                         shared_req,
@@ -626,8 +626,7 @@ fn prepare_batch_lane_local(
                 super::raw_body_cache::RawResponsesAdmit::Admitted {
                     req, input, plan, ..
                 } => {
-                    let shared_req =
-                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    let shared_req = compact_shared_req(req, keep_payload || input.has_grammar());
                     (
                         input,
                         shared_req,
@@ -685,10 +684,8 @@ fn prepare_batch_lane_local(
                             keep_payload,
                         );
                     }
-                    let shared_req = compact_shared_req(
-                        parsed.chat,
-                        keep_payload || parsed.input.grammar.is_some(),
-                    );
+                    let shared_req =
+                        compact_shared_req(parsed.chat, keep_payload || parsed.input.has_grammar());
                     (
                         parsed.input,
                         shared_req,
@@ -702,8 +699,10 @@ fn prepare_batch_lane_local(
         }
     };
     let mut input = input;
+    let mut req = req;
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
+    apply_header_priority_to_shared_req(&mut req, headers);
     if let Err(msg) = apply_header_prefix_requirement(&mut input, headers) {
         reply_generation_error(
             conn,
@@ -806,8 +805,10 @@ pub(crate) fn lpt_worksteal_order(
 }
 
 /// A raw-cache miss must render the same complete chat on a TP shard and
-/// on a DP-EP worker. The wire bytes of a delta never describe the expanded
-/// prompt, so they cannot supply schema spans or seed the raw prefix cache.
+/// on a DP-EP worker. The wire bytes of a continuation delta never describe
+/// the expanded messages, so they cannot seed the raw prefix cache, while any
+/// delta-supplied `response_format` or `tools` still undergo exact numeric
+/// schema-bound validation.
 pub(super) fn pre_prepare_chat_fallback(
     context: &impl super::dp_ep_prep::ChatInputContext,
     tokenizer: &ember_core::Tokenizer,
@@ -846,10 +847,10 @@ pub(super) fn pre_prepare_chat_fallback(
     else {
         return None;
     };
+    ember_core::grammar_schema::validate_raw_request_schema_bounds(&req, decoded).ok()?;
     let shared_req = if expanded {
-        compact_shared_req(req, keep_payload || input.grammar.is_some())
+        compact_shared_req(req, keep_payload || input.has_grammar())
     } else {
-        ember_core::grammar_schema::validate_raw_request_schema_bounds(&req, decoded).ok()?;
         super::raw_body_cache::record_chat_raw_body_and_compact(
             context.raw_body_cache(),
             decoded,
@@ -972,8 +973,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
                 super::raw_body_cache::RawMessagesAdmit::Admitted {
                     req, input, plan, ..
                 } => {
-                    let shared_req =
-                        compact_shared_req(req, keep_payload || input.grammar.is_some());
+                    let shared_req = compact_shared_req(req, keep_payload || input.has_grammar());
                     Some((
                         shared_req,
                         input,
@@ -1025,7 +1025,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
                                     }
                                     let shared_req = compact_shared_req(
                                         canonical,
-                                        keep_payload || input.grammar.is_some(),
+                                        keep_payload || input.has_grammar(),
                                     );
                                     Some((
                                         shared_req,
@@ -1051,7 +1051,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
             super::raw_body_cache::RawResponsesAdmit::Admitted {
                 req, input, plan, ..
             } => {
-                let shared_req = compact_shared_req(req, keep_payload || input.grammar.is_some());
+                let shared_req = compact_shared_req(req, keep_payload || input.has_grammar());
                 Some((
                     shared_req,
                     input,
@@ -1089,7 +1089,7 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
                         }
                         let shared_req = compact_shared_req(
                             parsed.chat,
-                            keep_payload || parsed.input.grammar.is_some(),
+                            keep_payload || parsed.input.has_grammar(),
                         );
                         Some((
                             shared_req,
@@ -1100,11 +1100,12 @@ pub(crate) fn pre_prepare_batch_lane_for_cache(
             }
         },
     };
-    let Some((shared_req, mut input, reply)) = prepared else {
+    let Some((mut shared_req, mut input, reply)) = prepared else {
         return;
     };
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
+    apply_header_priority_to_shared_req(&mut shared_req, headers);
     if apply_header_prefix_requirement(&mut input, headers).is_err() {
         return;
     }

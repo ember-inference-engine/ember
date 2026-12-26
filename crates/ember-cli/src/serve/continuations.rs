@@ -8,7 +8,8 @@
 //!    `POST /v1/continuations` with `"pinned": true`, protecting matching
 //!    `CachedPrefix` entries in VRAM and Host-VMM from LRU eviction and
 //!    `CACHE_PROTECTED_WINDOW_MS` expiry until explicitly unpinned or TTL-expired.
-//! 2. Fork/append immutable CoW branches via `POST /v1/continuations/{id}/append`
+//! 2. Fork/append immutable CoW branches via `POST /v1/continuations/{id}/append`,
+//!    `POST /v1/continuations/{id}/fork` (atomic N-way CoW batch fork),
 //!    or `parent_id` without resending the shared prefix over HTTP.
 //! 3. Send compact delta turns on `POST /v1/chat/completions` carrying
 //!    `"continuation_id": "<id-or-name>"` and only the new delta `messages`:
@@ -21,6 +22,7 @@
 //! multi-rank DP-EP / TP worlds return byte-identical responses on every rank.
 
 pub(crate) mod dispatch;
+pub(crate) mod fork;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -169,12 +171,12 @@ struct SharedTools {
 #[derive(Debug)]
 struct StoreInner {
     records: BTreeMap<String, ContinuationRecord>,
-    /// `(scope, alias_name) -> continuation_id`.
-    names: HashMap<(String, String), String>,
+    /// `scope -> (alias_name -> continuation_id)` for zero-allocation alias lookups.
+    names: HashMap<String, HashMap<String, String>>,
     /// Deduplicated live message-chunk refcounts: `chunk_id -> (refcount, bytes)`.
-    chunk_refs: HashMap<u64, (usize, usize)>,
+    chunk_refs: HashMap<u64, (usize, usize), crate::serve::SlotBuildHasher>,
     /// Deduplicated live tool-menu refcounts: `tools_id -> (refcount, bytes)`.
-    tools_refs: HashMap<u64, (usize, usize)>,
+    tools_refs: HashMap<u64, (usize, usize), crate::serve::SlotBuildHasher>,
     bytes: usize,
     max_continuations: usize,
     max_bytes: usize,
@@ -204,8 +206,8 @@ impl StoreInner {
         Self {
             records: BTreeMap::new(),
             names: HashMap::new(),
-            chunk_refs: HashMap::new(),
-            tools_refs: HashMap::new(),
+            chunk_refs: HashMap::default(),
+            tools_refs: HashMap::default(),
             bytes: 0,
             max_continuations: max_continuations.max(1),
             max_bytes: max_bytes.max(1),
@@ -320,8 +322,28 @@ fn valid_alias_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'@'))
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_approx_bytes(values: &[Value]) -> usize {
-    serde_json::to_vec(values).map_or(0, |v| v.len())
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, values).is_ok() {
+        counter.0
+    } else {
+        0
+    }
 }
 
 fn pin_keys_from_tokens(
@@ -355,6 +377,17 @@ fn pin_keys_from_tokens(
 
 /// Compute tokenized length and cryptographic `BlockChain` pin keys for a
 /// continuation without running any GPU work.
+pub(super) fn unsupported_schema_protocol_error(
+    refusal: &ember_core::grammar_schema::SchemaRefusal,
+) -> ProtocolError {
+    let grammar_err = crate::grammar_serve::GrammarRefusal::unsupported_schema(refusal);
+    ProtocolError {
+        status: 400,
+        message: grammar_err.message().to_string(),
+        code: Some(grammar_err.code()),
+    }
+}
+
 pub(crate) fn compute_pin_basis(
     serving: &Serving,
     messages: &[Value],
@@ -705,6 +738,12 @@ impl ContinuationStore {
                 Some(arr.clone())
             }
         };
+        if explicit_tools.is_some() {
+            if let Some(raw) = raw_body {
+                ember_core::grammar_schema::validate_raw_request_schema_bounds(body, raw)
+                    .map_err(|refusal| unsupported_schema_protocol_error(&refusal))?;
+            }
+        }
         let explicit_pin_tokens: Option<Vec<u32>> =
             match obj.get("pin_token_ids").filter(|v| !v.is_null()) {
                 None => None,
@@ -712,6 +751,7 @@ impl ContinuationStore {
                     let arr = v.as_array().ok_or_else(|| {
                         ProtocolError::bad_request("pin_token_ids must be an array of integers")
                     })?;
+                    fork::validate_explicit_pin_token_count(arr.len(), "")?;
                     let mut ids = Vec::with_capacity(arr.len());
                     for item in arr {
                         let id = item
@@ -781,18 +821,32 @@ impl ContinuationStore {
         let tools_bytes = explicit_tools_bytes
             .or_else(|| parent_tools.as_ref().map(|t| t.bytes))
             .unwrap_or(0);
-        let expanded_approx_bytes = total_msg_bytes.saturating_add(tools_bytes);
+        let pin_tokens_bytes = explicit_pin_tokens.as_deref().map_or(0, |ids| {
+            ids.len().saturating_mul(std::mem::size_of::<u32>())
+        });
+        let expanded_approx_bytes = total_msg_bytes
+            .saturating_add(tools_bytes)
+            .saturating_add(pin_tokens_bytes);
         if expanded_approx_bytes > MAX_EXPANDED_BYTES {
             return Err(ProtocolError::bad_request(format!(
                 "continuation size ({expanded_approx_bytes} bytes) exceeds {MAX_EXPANDED_BYTES}-byte limit"
             )));
         }
 
-        let mut merged_messages = Vec::with_capacity(total_msg_len);
-        if let Some(parent) = parent_node.as_deref() {
-            parent.flatten_into(&mut merged_messages);
-        }
-        merged_messages.extend(delta_messages.iter().cloned());
+        // Borrow root delta (or single-chunk parent on empty-delta append)
+        // directly instead of deep-cloning up to 32 MiB of `Value` trees into a
+        // transient buffer before hashing and basis measurement.
+        let mut merged_owned = Vec::new();
+        let merged_messages: &[Value] = match parent_node.as_deref() {
+            None => &delta_messages,
+            Some(parent) if delta_messages.is_empty() && parent.parent.is_none() => &parent.delta,
+            Some(parent) => {
+                merged_owned.reserve_exact(total_msg_len);
+                parent.flatten_into(&mut merged_owned);
+                merged_owned.extend(delta_messages.iter().cloned());
+                &merged_owned
+            }
+        };
         let tools_slice: Option<&[Value]> = explicit_tools
             .as_deref()
             .or_else(|| parent_tools.as_deref().map(|t| t.values.as_ref()));
@@ -802,7 +856,7 @@ impl ContinuationStore {
         let effective_salt = CacheSalt::combine(header_salt, body_salt);
 
         let basis = compute_basis(
-            &merged_messages,
+            merged_messages,
             tools_slice,
             effective_salt,
             pinned,
@@ -813,11 +867,11 @@ impl ContinuationStore {
             scope,
             resolved_parent_id.as_deref(),
             name.as_deref(),
-            &merged_messages,
+            merged_messages,
             tools_slice,
             merged_salt_raw.as_deref(),
         );
-        drop(merged_messages);
+        drop(merged_owned);
 
         let cursor = raw_body
             .and_then(|raw| {
@@ -851,6 +905,24 @@ impl ContinuationStore {
 
         let mut inner = self.lock();
         let purged = inner.purge_expired(now_ms);
+        if let Some(pid) = resolved_parent_id.as_deref() {
+            let parent_still_valid = inner
+                .records
+                .get(pid)
+                .is_some_and(|r| r.scope == scope && !r.is_expired(now_ms));
+            if !parent_still_valid {
+                if purged {
+                    inner.rebuild_pinned_anchors();
+                    self.has_pins
+                        .store(!inner.pinned_anchors.is_empty(), Ordering::Relaxed);
+                    self.publish_anchors(&inner);
+                }
+                return Err(ProtocolError::not_found(format!(
+                    "continuation {:?} not found",
+                    parent_ref.unwrap_or(pid)
+                )));
+            }
+        }
         // Idempotent refresh of an existing content-addressed record reuses its
         // stored Arc chunks in place with zero extra byte or slot pressure.
         if inner.records.contains_key(&id) {
@@ -880,7 +952,7 @@ impl ContinuationStore {
                 existing.routing = routing;
             }
             if let Some(alias) = name {
-                inner.names.insert((scope.to_string(), alias), id);
+                inner.insert_alias(scope, alias, id);
             }
             inner.rebuild_pinned_anchors();
             self.has_pins
@@ -916,7 +988,9 @@ impl ContinuationStore {
             None => parent_tools,
         };
 
-        let needed_bytes = inner.additional_bytes_for(&messages, tools.as_deref());
+        let mut seen_chunks = HashSet::with_hasher(crate::serve::SlotBuildHasher::default());
+        let needed_bytes =
+            inner.additional_bytes_for_with(&messages, tools.as_deref(), &mut seen_chunks);
         let needs_eviction = inner.records.len() >= inner.max_continuations
             || inner.bytes.saturating_add(needed_bytes) > inner.max_bytes;
         if needs_eviction {
@@ -965,7 +1039,8 @@ impl ContinuationStore {
             victims.sort_unstable();
             let mut evicted = 0u64;
             for (_, victim_id) in victims {
-                let add = inner.additional_bytes_for(&messages, tools.as_deref());
+                let add =
+                    inner.additional_bytes_for_with(&messages, tools.as_deref(), &mut seen_chunks);
                 if inner.records.len() < inner.max_continuations
                     && inner.bytes.saturating_add(add) <= inner.max_bytes
                 {
@@ -1100,6 +1175,23 @@ impl ContinuationStore {
         headers: &str,
         now_ms: u64,
     ) -> Result<Option<u64>, ProtocolError> {
+        self.expand_chat_request_measured_with_limit(
+            req,
+            scope,
+            headers,
+            now_ms,
+            MAX_EXPANDED_BYTES,
+        )
+    }
+
+    fn expand_chat_request_measured_with_limit(
+        &self,
+        req: &mut Value,
+        scope: &str,
+        headers: &str,
+        now_ms: u64,
+        max_expanded_bytes: usize,
+    ) -> Result<Option<u64>, ProtocolError> {
         let Some(obj) = req.as_object_mut() else {
             return Ok(None);
         };
@@ -1140,12 +1232,27 @@ impl ContinuationStore {
                 "expanded continuation exceeds maximum of {MAX_EXPANDED_MESSAGES} messages"
             )));
         }
+        // Measure only the tiny delta array first: mathematically,
+        // `json_bytes(prefix ++ delta) <= prefix.total_bytes + json_bytes(delta)`
+        // always holds (each separate chunk contributes at least 1 extra byte of
+        // `[]`/`,` framing), so steady-state delta turns never re-serialize a
+        // 40k-200k token parent prefix, while boundary cases near
+        // `max_expanded_bytes` fall back to the exact merged measurement.
+        let delta_bytes = json_approx_bytes(&delta_msgs);
+        if delta_bytes > max_expanded_bytes {
+            return Err(ProtocolError::bad_request(format!(
+                "expanded continuation exceeds {max_expanded_bytes}-byte limit"
+            )));
+        }
+        let upper_bound_bytes = prefix_msgs.total_bytes.saturating_add(delta_bytes);
         let mut combined = Vec::with_capacity(prefix_msgs.len() + delta_msgs.len());
         prefix_msgs.flatten_into(&mut combined);
         combined.extend(delta_msgs);
-        if json_approx_bytes(&combined) > MAX_EXPANDED_BYTES {
+        if upper_bound_bytes > max_expanded_bytes
+            && json_approx_bytes(&combined) > max_expanded_bytes
+        {
             return Err(ProtocolError::bad_request(format!(
-                "expanded continuation exceeds {MAX_EXPANDED_BYTES}-byte limit"
+                "expanded continuation exceeds {max_expanded_bytes}-byte limit"
             )));
         }
         obj.insert("messages".into(), Value::Array(combined));
@@ -1189,6 +1296,35 @@ impl ContinuationStore {
 }
 
 impl StoreInner {
+    #[inline]
+    fn resolve_alias(&self, scope: &str, alias: &str) -> Option<&str> {
+        self.names.get(scope)?.get(alias).map(String::as_str)
+    }
+
+    pub(super) fn insert_alias(&mut self, scope: &str, alias: String, id: String) {
+        if let Some(scoped) = self.names.get_mut(scope) {
+            scoped.insert(alias, id);
+        } else {
+            let mut scoped = HashMap::new();
+            scoped.insert(alias, id);
+            self.names.insert(scope.to_string(), scoped);
+        }
+    }
+
+    fn remove_alias_if_matching(&mut self, scope: &str, alias: &str, id: &str) {
+        let remove_scope = if let Some(scoped) = self.names.get_mut(scope) {
+            if scoped.get(alias).map(String::as_str) == Some(id) {
+                scoped.remove(alias);
+            }
+            scoped.is_empty()
+        } else {
+            false
+        };
+        if remove_scope {
+            self.names.remove(scope);
+        }
+    }
+
     fn resolve_scoped(
         &self,
         id_or_name: &str,
@@ -1198,16 +1334,19 @@ impl StoreInner {
         if let Some(rec) = self.records.get(id_or_name) {
             return (rec.scope == scope && !rec.is_expired(now_ms)).then_some(rec);
         }
-        let id = self
-            .names
-            .get(&(scope.to_string(), id_or_name.to_string()))?;
+        let id = self.resolve_alias(scope, id_or_name)?;
         let rec = self.records.get(id)?;
         (rec.scope == scope && !rec.is_expired(now_ms)).then_some(rec)
     }
 
-    fn additional_bytes_for(&self, messages: &MessageNode, tools: Option<&SharedTools>) -> usize {
+    fn additional_bytes_for_with(
+        &self,
+        messages: &MessageNode,
+        tools: Option<&SharedTools>,
+        seen_chunks: &mut HashSet<u64, crate::serve::SlotBuildHasher>,
+    ) -> usize {
+        seen_chunks.clear();
         let mut added = 0usize;
-        let mut seen_chunks = HashSet::new();
         let mut cur = Some(messages);
         while let Some(node) = cur {
             if seen_chunks.insert(node.chunk_id) && !self.chunk_refs.contains_key(&node.chunk_id) {
@@ -1229,8 +1368,8 @@ impl StoreInner {
         tools: Option<&SharedTools>,
     ) -> usize {
         let mut total = 0usize;
-        let mut seen_chunks = HashSet::new();
-        let mut seen_tools = HashSet::new();
+        let mut seen_chunks = HashSet::with_hasher(crate::serve::SlotBuildHasher::default());
+        let mut seen_tools = HashSet::with_hasher(crate::serve::SlotBuildHasher::default());
         let mut charge_chain = |head: &MessageNode, t_opt: Option<&SharedTools>| {
             let mut cur = Some(head);
             while let Some(node) = cur {
@@ -1276,8 +1415,7 @@ impl StoreInner {
             entry.0 += 1;
         }
         if let Some(alias) = record.name.as_ref() {
-            self.names
-                .insert((record.scope.clone(), alias.clone()), record.id.clone());
+            self.insert_alias(&record.scope, alias.clone(), record.id.clone());
         }
         self.records.insert(record.id.clone(), record);
     }
@@ -1307,10 +1445,7 @@ impl StoreInner {
             }
         }
         if let Some(alias) = removed.name.as_ref() {
-            let key = (removed.scope.clone(), alias.clone());
-            if self.names.get(&key).map(String::as_str) == Some(id) {
-                self.names.remove(&key);
-            }
+            self.remove_alias_if_matching(&removed.scope, alias, id);
         }
         Some(removed)
     }
@@ -2405,5 +2540,343 @@ mod tests {
         assert_eq!(bytes_h.load(Ordering::Relaxed), 0);
         assert_eq!(evict_h.load(Ordering::Relaxed), 1);
         assert_eq!(reject_h.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn json_approx_bytes_matches_serde_and_expand_enforces_exact_cap_boundary() {
+        let samples = vec![
+            vec![],
+            vec![json!({"role": "user", "content": "hello"})],
+            vec![
+                json!({"role": "system", "content": "escaped \"quotes\" & \n utf8 🚀"}),
+                json!({"role": "user", "content": "second"}),
+            ],
+        ];
+        for sample in &samples {
+            assert_eq!(
+                json_approx_bytes(sample),
+                serde_json::to_vec(sample).unwrap().len()
+            );
+        }
+
+        // Verify upper-bound invariant across a multi-chunk CoW append chain:
+        // merged exact length is strictly <= sum of chunk lengths, so delta turns
+        // whose `prefix.total_bytes + delta_bytes > limit` by 2 bytes of chunk
+        // framing still succeed via the exact slow-path check, while deltas
+        // genuinely exceeding `limit` (or whose delta alone exceeds `limit`) fail
+        // closed with 400.
+        let store = ContinuationStore::default();
+        let basis =
+            |_: &[Value], _: Option<&[Value]>, _: Option<CacheSalt>, _: bool, _: Option<&[u32]>| {
+                PinBasis {
+                    token_count: 100,
+                    pin_keys: Vec::new(),
+                }
+            };
+        const TEST_LIMIT: usize = 512;
+        let chunk_payload = "a".repeat(160);
+        let root_id = store
+            .create_or_append(
+                &json!({"messages": [{"role": "system", "content": &chunk_payload}]}),
+                None,
+                "s",
+                "",
+                1_000,
+                basis,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let child_id = store
+            .create_or_append(
+                &json!({"messages": [{"role": "user", "content": &chunk_payload}]}),
+                Some(&root_id),
+                "s",
+                "",
+                1_001,
+                basis,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Compute exact remaining budget for a single delta message so merged
+        // bytes == TEST_LIMIT (while `prefix.total_bytes + delta_bytes` is
+        // `TEST_LIMIT + 2` due to separate chunk framing).
+        let base_combined = vec![
+            json!({"role": "system", "content": &chunk_payload}),
+            json!({"role": "user", "content": &chunk_payload}),
+            json!({"role": "user", "content": ""}),
+        ];
+        let base_len = json_approx_bytes(&base_combined);
+        let pad = TEST_LIMIT - base_len;
+        let exact_fit_delta = "b".repeat(pad);
+        let mut req_exact = json!({
+            "continuation_id": &child_id,
+            "messages": [{"role": "user", "content": exact_fit_delta}],
+        });
+        assert_eq!(
+            store
+                .expand_chat_request_measured_with_limit(&mut req_exact, "s", "", 1_002, TEST_LIMIT)
+                .unwrap(),
+            Some(100)
+        );
+        assert_eq!(req_exact["messages"].as_array().unwrap().len(), 3);
+
+        // One byte past TEST_LIMIT must fail closed with 400.
+        let over_by_one_delta = "b".repeat(pad + 1);
+        let mut req_over = json!({
+            "continuation_id": &child_id,
+            "messages": [{"role": "user", "content": over_by_one_delta}],
+        });
+        let err = store
+            .expand_chat_request_measured_with_limit(&mut req_over, "s", "", 1_003, TEST_LIMIT)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+
+        // Delta alone exceeding TEST_LIMIT fails fast with 400 before flattening prefix.
+        let huge_delta = "c".repeat(TEST_LIMIT);
+        let mut req_huge = json!({
+            "continuation_id": &child_id,
+            "messages": [{"role": "user", "content": huge_delta}],
+        });
+        let err_huge = store
+            .expand_chat_request_measured_with_limit(&mut req_huge, "s", "", 1_004, TEST_LIMIT)
+            .unwrap_err();
+        assert_eq!(err_huge.status, 400);
+    }
+
+    #[test]
+    fn create_or_append_fails_404_when_parent_deleted_during_off_lock_basis() {
+        let store = ContinuationStore::default();
+        let basis =
+            |_: &[Value], _: Option<&[Value]>, _: Option<CacheSalt>, _: bool, _: Option<&[u32]>| {
+                PinBasis {
+                    token_count: 32,
+                    pin_keys: Vec::new(),
+                }
+            };
+        let parent_id = store
+            .create_or_append(
+                &json!({
+                    "name": "ephemeral-parent",
+                    "messages": [{"role": "system", "content": "parent-payload"}],
+                    "tools": [{"type": "function", "function": {"name": "read"}}]
+                }),
+                None,
+                "scope-race",
+                "",
+                1_000,
+                basis,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate concurrent deletion of the parent while off-lock tokenization runs.
+        let err = store
+            .create_or_append(
+                &json!({"messages": [{"role": "user", "content": "child-delta"}]}),
+                Some("ephemeral-parent"),
+                "scope-race",
+                "",
+                1_001,
+                |_, _, _, _, _| {
+                    store.delete(&parent_id, "scope-race", 1_001).unwrap();
+                    PinBasis {
+                        token_count: 64,
+                        pin_keys: Vec::new(),
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(store.stored_count(), 0);
+        assert_eq!(store.stored_bytes(), 0);
+    }
+
+    #[test]
+    fn scoped_alias_index_reclaims_empty_scopes_and_preserves_rebound_aliases() {
+        let store = ContinuationStore::default();
+        let basis =
+            |_: &[Value], _: Option<&[Value]>, _: Option<CacheSalt>, _: bool, _: Option<&[u32]>| {
+                PinBasis::default()
+            };
+
+        let id1 = store
+            .create_or_append(
+                &json!({"name": "latest", "messages": [{"role": "user", "content": "v1"}]}),
+                None,
+                "tenant-a",
+                "",
+                1_000,
+                basis,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id2 = store
+            .create_or_append(
+                &json!({"name": "latest", "messages": [{"role": "user", "content": "v2"}]}),
+                None,
+                "tenant-a",
+                "",
+                1_001,
+                basis,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(id1, id2);
+
+        // Deleting v1 must NOT disturb the rebound alias pointing at v2.
+        store.delete(&id1, "tenant-a", 1_002).unwrap();
+        assert_eq!(
+            store.get("latest", "tenant-a", 1_002).unwrap()["id"],
+            json!(id2)
+        );
+        assert_eq!(
+            store.get("latest", "tenant-b", 1_002).unwrap_err().status,
+            404
+        );
+
+        // Deleting the final aliased record in tenant-a prunes the empty scope bucket.
+        store.delete("latest", "tenant-a", 1_003).unwrap();
+        assert!(store.lock().names.is_empty());
+    }
+
+    #[test]
+    fn create_and_append_enforce_exact_tool_schema_bounds_and_pin_token_cap() {
+        let store = ContinuationStore::default();
+        let mut basis_calls = 0usize;
+
+        // 1. Root create with inverted exact decimal tool bounds fails closed
+        //    with `unsupported_schema` before basis computation or mutation.
+        let bad_create_raw = br#"{"name":"bad-root","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1000000000000000000001,"maximum":1000000000000000000000}}}}}]}"#;
+        let bad_create_val: Value = serde_json::from_slice(bad_create_raw).unwrap();
+        let err = store
+            .create_or_append_with_raw(
+                &bad_create_val,
+                Some(bad_create_raw),
+                None,
+                "scope-schema",
+                "",
+                1_000,
+                |_, _, _, _, _| {
+                    basis_calls += 1;
+                    PinBasis::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, Some("unsupported_schema"));
+        assert!(
+            err.message.contains("#/properties/x/minimum"),
+            "{}",
+            err.message
+        );
+        assert_eq!(basis_calls, 0);
+        assert_eq!(store.stored_count(), 0);
+
+        // 2. Valid root create (zero-clone root delta borrow) + single-chunk
+        //    empty-delta append (zero-clone parent delta borrow).
+        let ok_root_raw = br#"{"name":"ok-root","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"start"}]}"#;
+        let ok_root_val: Value = serde_json::from_slice(ok_root_raw).unwrap();
+        let root_meta = store
+            .create_or_append_with_raw(
+                &ok_root_val,
+                Some(ok_root_raw),
+                None,
+                "scope-schema",
+                "",
+                1_001,
+                |msgs, _, _, _, _| {
+                    basis_calls += 1;
+                    assert_eq!(msgs.len(), 2);
+                    PinBasis {
+                        token_count: 16,
+                        pin_keys: Vec::new(),
+                    }
+                },
+            )
+            .unwrap();
+        let root_id = root_meta["id"].as_str().unwrap().to_string();
+        assert_eq!(basis_calls, 1);
+
+        let empty_delta_raw = br#"{"name":"ok-root-aliased"}"#;
+        let empty_delta_val: Value = serde_json::from_slice(empty_delta_raw).unwrap();
+        let aliased = store
+            .create_or_append_with_raw(
+                &empty_delta_val,
+                Some(empty_delta_raw),
+                Some(&root_id),
+                "scope-schema",
+                "",
+                1_002,
+                |msgs, _, _, _, _| {
+                    basis_calls += 1;
+                    assert_eq!(msgs.len(), 2);
+                    PinBasis {
+                        token_count: 16,
+                        pin_keys: Vec::new(),
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(aliased["message_count"], 2);
+        assert_eq!(basis_calls, 2);
+
+        // 3. Append overriding `tools` with inverted exact bounds fails closed.
+        let bad_append_raw = br#"{"messages":[{"role":"user","content":"next"}],"tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1000000000000000000001,"maximum":1000000000000000000000}}}}}]}"#;
+        let bad_append_val: Value = serde_json::from_slice(bad_append_raw).unwrap();
+        let append_err = store
+            .create_or_append_with_raw(
+                &bad_append_val,
+                Some(bad_append_raw),
+                Some(&root_id),
+                "scope-schema",
+                "",
+                1_003,
+                |_, _, _, _, _| {
+                    basis_calls += 1;
+                    PinBasis::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(append_err.status, 400);
+        assert_eq!(append_err.code, Some("unsupported_schema"));
+        assert!(append_err.message.contains("#/properties/x/minimum"));
+        assert_eq!(basis_calls, 2);
+        assert_eq!(store.stored_count(), 2);
+
+        // 4. Oversized `pin_token_ids` (> MAX_FORK_PIN_TOKENS) fails closed
+        //    on create/append matching `/fork`.
+        let too_many_pins = json!({
+            "messages": [{"role": "user", "content": "pin"}],
+            "pinned": true,
+            "pin_token_ids": vec![1u32; fork::MAX_FORK_PIN_TOKENS + 1],
+        });
+        let pin_err = store
+            .create_or_append_with_raw(
+                &too_many_pins,
+                None,
+                None,
+                "scope-schema",
+                "",
+                1_004,
+                |_, _, _, _, _| {
+                    basis_calls += 1;
+                    PinBasis::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(pin_err.status, 400);
+        assert!(pin_err.message.contains("pin_token_ids length"));
+        assert_eq!(basis_calls, 2);
     }
 }

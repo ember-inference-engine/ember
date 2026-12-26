@@ -144,15 +144,25 @@ pub(crate) fn parse_prefix_requirement_headers(headers: &str) -> Result<PrefixRe
         .filter(|s| !s.is_empty())
     {
         None => false,
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => {
+        Some(raw) => {
+            if raw.eq_ignore_ascii_case("1")
+                || raw.eq_ignore_ascii_case("true")
+                || raw.eq_ignore_ascii_case("yes")
+                || raw.eq_ignore_ascii_case("on")
+            {
+                true
+            } else if raw.eq_ignore_ascii_case("0")
+                || raw.eq_ignore_ascii_case("false")
+                || raw.eq_ignore_ascii_case("no")
+                || raw.eq_ignore_ascii_case("off")
+            {
+                false
+            } else {
                 return Err(
                     "X-Ember-Require-Exact-Prefix must be a boolean (1/0, true/false)".into(),
                 );
             }
-        },
+        }
     };
     let min_cached_tokens = match header_value(headers, MIN_CACHED_TOKENS_HEADER)
         .map(str::trim)

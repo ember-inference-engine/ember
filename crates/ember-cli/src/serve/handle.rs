@@ -320,15 +320,9 @@ impl Serving {
         // absent version is accepted there while a present wrong version is
         // still refused on both surfaces.
         if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
-            let version = headers.lines().find_map(|line| {
-                let (field, value) = line.split_once(':')?;
-                field
-                    .trim()
-                    .eq_ignore_ascii_case("anthropic-version")
-                    .then(|| value.trim().to_string())
-            });
+            let version = header_value(&headers, "anthropic-version");
             let version_ok =
-                version.as_deref() == Some("2023-06-01") || (deepseek_surface && version.is_none());
+                version == Some("2023-06-01") || (deepseek_surface && version.is_none());
             if !version_ok {
                 reply_protocol_error(
                     conn,
@@ -716,7 +710,7 @@ impl Serving {
                     }
                 };
                 if let Err(error) =
-                    files::resolve_message_blocks(&mut req, &serving.files, &files::scope(&headers))
+                    files::resolve_message_blocks_for_headers(&mut req, &serving.files, &headers)
                 {
                     reply_protocol_error(
                         conn,
@@ -764,6 +758,7 @@ impl Serving {
                 TestControls::carry(&req, &mut canonical);
                 carry_cache_salt(&req, &mut canonical);
                 carry_prefix_requirement(&req, &mut canonical);
+                carry_priority(&req, &mut canonical);
                 drop(req);
                 match chat_input(serving, &tokenizer, &canonical, "/v1/messages") {
                     Ok(input) => {
@@ -920,6 +915,60 @@ impl Serving {
                     &parsed,
                     Some(raw_body),
                     Some(&parent_id),
+                    &scope,
+                    &headers,
+                    now_ms,
+                    |msgs, tools, salt, pin, explicit_ids| {
+                        continuations::compute_pin_basis(
+                            serving,
+                            msgs,
+                            tools,
+                            salt,
+                            pin,
+                            explicit_ids,
+                        )
+                    },
+                ) {
+                    Ok(meta) => conn.reply("201 Created", &meta.to_string()),
+                    Err(error) => reply_generation_error(
+                        conn,
+                        &mut serving.metrics,
+                        WireProtocol::Chat,
+                        error.status,
+                        &error.message,
+                        "invalid_request_error",
+                        error.code.unwrap_or("invalid_request"),
+                    ),
+                }
+            }
+            ("POST", name) if name.starts_with("/v1/continuations/") && name.ends_with("/fork") => {
+                let parent_raw = &name["/v1/continuations/".len()..name.len() - "/fork".len()];
+                let parent_id = percent_decode(parent_raw);
+                let raw_body: &[u8] = if body_in_direct {
+                    conn.direct.as_ref().map_or(&body[..], |d| &d.body[..])
+                } else {
+                    &body[..]
+                };
+                let parsed: serde_json::Value = match serde_json::from_slice(raw_body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        reject_request(
+                            conn,
+                            &mut serving.metrics,
+                            "400 Bad Request",
+                            &format!("invalid JSON request: {e}"),
+                            "invalid_json",
+                        );
+                        return Ok(());
+                    }
+                };
+                let scope = files::scope(&headers);
+                let now_ms = serving.continuation_now_ms(&headers);
+                let store = std::sync::Arc::clone(&serving.continuations);
+                match store.fork_batch_with_raw(
+                    &parent_id,
+                    &parsed,
+                    Some(raw_body),
                     &scope,
                     &headers,
                     now_ms,
@@ -1161,7 +1210,11 @@ impl Serving {
                 };
                 let mut expanded_continuation = false;
                 let mut continuation_delta_tokens_saved = 0u64;
-                if chat_only_route && preadmitted_chat.is_none() {
+                // Keep clock and scope resolution off ordinary chat requests.
+                if chat_only_route
+                    && preadmitted_chat.is_none()
+                    && req.get(continuations::CONTINUATION_ID_FIELD).is_some()
+                {
                     match serving.continuations.expand_chat_request_measured(
                         &mut req,
                         &files::scope(&headers),
@@ -1190,10 +1243,10 @@ impl Serving {
                     // A `document` block that names a Files API upload becomes
                     // a text block before the Messages parser and tokenizer see
                     // it; a stale id or a PDF is the Anthropic-shaped 400.
-                    if let Err(error) = files::resolve_message_blocks(
+                    if let Err(error) = files::resolve_message_blocks_for_headers(
                         &mut req,
                         &serving.files,
-                        &files::scope(&headers),
+                        &headers,
                     ) {
                         reply_protocol_error(
                             conn,
@@ -1333,6 +1386,7 @@ impl Serving {
                     TestControls::carry(&req, &mut canonical);
                     carry_cache_salt(&req, &mut canonical);
                     carry_prefix_requirement(&req, &mut canonical);
+                    carry_priority(&req, &mut canonical);
                     req = canonical;
                 }
                 // No SSE `id:` is emitted, so a `Last-Event-ID` cannot name
@@ -1469,32 +1523,27 @@ impl Serving {
                         !keep_payload && !expanded_continuation,
                     ) {
                         Ok(super::raw_body_cache::ChatInputRawOutcome::Admitted(input, hint)) => {
+                            if let Err(refusal) =
+                                ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                    &req, raw_body,
+                                )
+                            {
+                                prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
+                                let error = anyhow::Error::new(
+                                    crate::grammar_serve::GrammarRefusal::unsupported_schema(
+                                        &refusal,
+                                    ),
+                                );
+                                crate::serve_log::log_request_rejected(format_args!("{error:#}"));
+                                reject_generation_input(
+                                    conn,
+                                    &mut serving.metrics,
+                                    protocol,
+                                    &error,
+                                );
+                                return Ok(());
+                            }
                             if !expanded_continuation {
-                                if let Err(refusal) =
-                                    ember_core::grammar_schema::validate_raw_request_schema_bounds(
-                                        &req, raw_body,
-                                    )
-                                {
-                                    prof.add(
-                                        "tokenize_template",
-                                        t_input.elapsed().as_micros() as u64,
-                                    );
-                                    let error = anyhow::Error::new(
-                                        crate::grammar_serve::GrammarRefusal::unsupported_schema(
-                                            &refusal,
-                                        ),
-                                    );
-                                    crate::serve_log::log_request_rejected(format_args!(
-                                        "{error:#}"
-                                    ));
-                                    reject_generation_input(
-                                        conn,
-                                        &mut serving.metrics,
-                                        protocol,
-                                        &error,
-                                    );
-                                    return Ok(());
-                                }
                                 if let Some(hint) = hint.as_ref() {
                                     super::raw_body_cache::record_chat_raw_body_from_full(
                                         &serving.raw_body_cache,
@@ -1616,6 +1665,7 @@ impl Serving {
                 prof.add("tokenize_template", t_input.elapsed().as_micros() as u64);
                 apply_header_cache_salt(&mut input, &headers);
                 apply_header_timings(&mut input, &headers);
+                apply_header_priority_to_req(&mut req, &headers);
                 if let Err(msg) = apply_header_prefix_requirement(&mut input, &headers) {
                     reply_generation_error(
                         conn,
@@ -2038,7 +2088,8 @@ impl Serving {
                         ) {
                             Ok(admission) => Some(admission),
                             Err(e) => {
-                                serving.prefix_abandon(
+                                serving.prefix_abandon_prelaunch_lane(
+                                    0,
                                     prefix_ticket,
                                     resume.prefix_slot,
                                     resume.snapshot_slot,
@@ -2058,7 +2109,8 @@ impl Serving {
                         Some(admission) => match serving.compose_pool_pages(&resume, admission) {
                             Ok((pages, lease)) => (pages, Some(lease)),
                             Err(e) => {
-                                serving.prefix_abandon(
+                                serving.prefix_abandon_prelaunch_lane(
+                                    0,
                                     prefix_ticket,
                                     resume.prefix_slot,
                                     resume.snapshot_slot,
@@ -2095,7 +2147,8 @@ impl Serving {
                             &mut resume,
                             serving.backed_pages(),
                         ) {
-                            serving.prefix_abandon(
+                            serving.prefix_abandon_prelaunch_lane(
+                                0,
                                 prefix_ticket,
                                 resume.prefix_slot,
                                 resume.snapshot_slot,
@@ -2125,7 +2178,8 @@ impl Serving {
                         match serving.feature_slots.acquire() {
                             Some(slot) => slot,
                             None => {
-                                serving.prefix_abandon(
+                                serving.prefix_abandon_prelaunch_lane(
+                                    0,
                                     prefix_ticket,
                                     resume.prefix_slot,
                                     resume.snapshot_slot,
@@ -2195,7 +2249,8 @@ impl Serving {
                         if feature_slot >= 0 {
                             let _ = serving.feature_slots.release(feature_slot);
                         }
-                        serving.prefix_abandon(
+                        serving.prefix_abandon_prelaunch_lane(
+                            0,
                             prefix_ticket,
                             resume.prefix_slot,
                             resume.snapshot_slot,
@@ -2272,7 +2327,8 @@ impl Serving {
                                 if feature_slot >= 0 {
                                     let _ = serving.feature_slots.release(feature_slot);
                                 }
-                                serving.prefix_abandon(
+                                serving.prefix_abandon_prelaunch_lane(
+                                    0,
                                     prefix_ticket,
                                     resume.prefix_slot,
                                     resume.snapshot_slot,
@@ -2289,7 +2345,8 @@ impl Serving {
                         if feature_slot >= 0 {
                             let _ = serving.feature_slots.release(feature_slot);
                         }
-                        serving.prefix_abandon(
+                        serving.prefix_abandon_prelaunch_lane(
+                            0,
                             prefix_ticket,
                             resume.prefix_slot,
                             resume.snapshot_slot,
@@ -2308,7 +2365,8 @@ impl Serving {
                                     if feature_slot >= 0 {
                                         let _ = serving.feature_slots.release(feature_slot);
                                     }
-                                    serving.prefix_abandon(
+                                    serving.prefix_abandon_prelaunch_lane(
+                                        0,
                                         prefix_ticket,
                                         resume.prefix_slot,
                                         resume.snapshot_slot,
@@ -2345,7 +2403,8 @@ impl Serving {
                                     if feature_slot >= 0 {
                                         let _ = serving.feature_slots.release(feature_slot);
                                     }
-                                    serving.prefix_abandon(
+                                    serving.prefix_abandon_prelaunch_lane(
+                                        0,
                                         prefix_ticket,
                                         resume.prefix_slot,
                                         resume.snapshot_slot,
@@ -2416,7 +2475,8 @@ impl Serving {
                             if feature_slot >= 0 {
                                 let _ = serving.feature_slots.release(feature_slot);
                             }
-                            serving.prefix_abandon(
+                            serving.prefix_abandon_prelaunch_lane(
+                                0,
                                 prefix_ticket,
                                 resume.prefix_slot,
                                 resume.snapshot_slot,

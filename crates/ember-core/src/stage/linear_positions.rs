@@ -103,20 +103,13 @@
         assert_eq!(layout.next_position, 116);
     }
 
-    /// The processor and the layout agree on a partial final pool window: a
-    /// 512x512 Gemma 4 image reports 114 span tokens and 113 published rows, and
-    /// the layout leaves exactly the 114th token uninjected.
+    /// A partial final pool window (`image_tokens = 114`, `published_features = 113`)
+    /// leaves exactly the 114th token uninjected while keeping span distances intact.
     #[test]
-    fn the_gemma4_processor_reports_the_tail_the_layout_skips() {
-        let img = crate::vision::preprocess_gemma4(
-            &vec![0u8; 512 * 512 * 3],
-            512,
-            512,
-            crate::vision::Gemma4::default(),
-            1026,
-        )
-        .unwrap();
-        assert_eq!((img.image_tokens, img.published_features), (114, 113));
+    fn a_partial_pool_window_leaves_the_unwritten_tail_uninjected() {
+        let mut img = image(ImagePositions::Linear, 114);
+        img.num_patches = 1024;
+        img.published_features = 113;
         let mut tokens = vec![7u32];
         tokens.extend(std::iter::repeat_n(1000, 114));
         tokens.push(8);

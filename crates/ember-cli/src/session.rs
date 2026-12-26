@@ -4018,6 +4018,7 @@ mod construction;
 mod feedback;
 mod graph;
 pub(crate) mod graph_batch;
+pub(crate) mod graph_pair;
 pub(crate) mod graph_parallel;
 pub(crate) mod host_transfer;
 mod layout;

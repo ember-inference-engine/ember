@@ -910,9 +910,9 @@ impl Serving {
         // become ready later. Once eligible, try only once: a duplicate head
         // must not rebuild the same store keys and touch its LRU every round.
         lane.early_prefix_attempted = true;
-        let Some(boot) = self.prefix_boot.as_ref() else {
+        if self.prefix_boot.is_none() {
             return false;
-        };
+        }
         let state_arm = if lane.mtp_prefill.is_some() {
             StateArm::Speculative
         } else {
@@ -959,34 +959,19 @@ impl Serving {
             // drops the duplicate `0..parent_pages` from `lane.pool_lease`, which
             // this still-decoding lane's device page table is actively reading.
             // A sub-page entry (`stored_pages == 0`) drops 0 pages and is always safe.
-            if self.session_cache && stored_pages > 0 {
-                let Some(key) = store_key_with_salt_shared(
-                    boot,
-                    &lane.ids,
-                    lane.reasoning_expected,
-                    &self.render,
-                    usable,
-                    lane.cache_salt,
-                ) else {
-                    return false;
-                };
-                let chain = crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-                    &self.prompt_tokens,
-                    key.prefix.tokens.as_slice(),
-                    page_tokens.max(1),
-                    key.domain_digest(),
-                );
-                if chain_parent_slot_with_chain(
-                    &self.cached,
-                    &key,
-                    &lane.ids[..usable],
-                    state_arm,
-                    Some(chain.as_ref()),
-                )
-                .is_some()
-                {
-                    return false;
-                }
+            if self.session_cache
+                && stored_pages > 0
+                && self
+                    .has_chain_parent_for_span(
+                        &lane.ids,
+                        usable,
+                        lane.reasoning_expected,
+                        state_arm,
+                        lane.cache_salt,
+                    )
+                    .unwrap_or(true)
+            {
+                return false;
             }
             let cache_owner = lane.per_request.cache_owner;
             if cache_owner != 0 {
@@ -1039,9 +1024,7 @@ impl Serving {
                 );
                 if let Some(started) = store_started {
                     let (span, origin) = self
-                        .cached
-                        .iter()
-                        .find(|entry| entry.slot == stored_slot)
+                        .cached_entry_by_slot(stored_slot)
                         .map_or((lane.cache_boundary, None), |entry| {
                             (entry.key.span(), entry.host_origin)
                         });
@@ -1073,10 +1056,8 @@ impl Serving {
             return false;
         }
         let Some(source_pages) = self
-            .cached
-            .iter()
-            .find(|entry| {
-                entry.slot == lane.resume.prefix_slot && !entry.poisoned && entry.in_chain()
+            .cached_entry_by_slot_matching(lane.resume.prefix_slot, |entry| {
+                !entry.poisoned && entry.in_chain()
             })
             .map(|entry| entry.pages.len())
         else {
@@ -1302,9 +1283,7 @@ impl Serving {
                         .map(|(reason, _)| reason)
                 };
                 let (span, origin) = self
-                    .cached
-                    .iter()
-                    .find(|entry| entry.slot == lane.resume.snapshot_slot)
+                    .cached_entry_by_slot(lane.resume.snapshot_slot)
                     .map_or((lane.cache_boundary, None), |entry| {
                         (entry.key.span(), entry.host_origin)
                     });
@@ -1340,6 +1319,62 @@ impl Serving {
         if cache_owner != 0 {
             self.cache_events.end_owner(cache_owner);
         }
+    }
+
+    /// Whether `self.cached` currently holds any chain parent strictly shorter
+    /// than `span` for `ids[..span]`, using `ResidentChainIndex::find_chain_parent_slot`
+    /// (`O(P)`) and reusing the admission `BlockChain` for `&ids` when present in
+    /// `prompt_tokens` so no redundant SHA-256 hashing runs on the prefix.
+    ///
+    /// Returns `None` if `store_key_with_salt_shared` refuses the store key
+    /// (e.g. missing/unknown boot identity or invalid `span`); otherwise `Some(has_parent)`.
+    pub(crate) fn has_chain_parent_for_span(
+        &mut self,
+        ids: &std::sync::Arc<Vec<u32>>,
+        span: usize,
+        reasoning_expected: bool,
+        state_arm: StateArm,
+        cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    ) -> Option<bool> {
+        let boot = self.prefix_boot.as_ref()?;
+        let key = store_key_with_salt_shared(
+            boot,
+            ids,
+            reasoning_expected,
+            &self.render,
+            span,
+            cache_salt,
+        )?;
+        if self.cached.is_empty() {
+            return Some(false);
+        }
+        let page = self.page_tokens.max(1);
+        let domain = key.domain_digest();
+        let chain = self
+            .prompt_tokens
+            .try_lock()
+            .ok()
+            .and_then(|cache| cache.exact_chain(ids, page, domain))
+            .unwrap_or_else(|| {
+                crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
+                    &self.prompt_tokens,
+                    key.prefix.tokens.as_slice(),
+                    page,
+                    domain,
+                )
+            });
+        Some(
+            self.resident_chain_index
+                .find_chain_parent_slot(
+                    &self.cached,
+                    page,
+                    &key,
+                    &ids[..span],
+                    state_arm,
+                    Some(chain.as_ref()),
+                )
+                .is_some(),
+        )
     }
 
     pub(super) fn stamp_snapshot_writer(&mut self, row: i64, slot: i64, generation: i64) {
@@ -1499,9 +1534,7 @@ impl Serving {
                         .map(|(reason, _)| reason)
                 };
                 let (span, origin) = self
-                    .cached
-                    .iter()
-                    .find(|entry| entry.slot == resume.snapshot_slot)
+                    .cached_entry_by_slot(resume.snapshot_slot)
                     .map_or((cache_boundary, None), |entry| {
                         (entry.key.span(), entry.host_origin)
                     });
@@ -4126,5 +4159,90 @@ mod completion_dedup_tests {
             trace["source"]["token_provenance"]["summary"]["dsml_mask_retired_at_token"].is_null()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn has_chain_parent_for_span_uses_indexed_probe_and_reuses_prompt_chain() {
+        use std::sync::Arc;
+
+        let mut serving = crate::serve::tests::pooled_hit_serving(4, 32);
+        serving.session_cache = true;
+        let pool = serving.kv_pool.as_ref().expect("kv pool").clone();
+        let boot = serving.prefix_boot.as_ref().expect("boot").clone();
+        let render = prefix_render(false, &serving.render);
+        let domain = boot.key_with_salt(Vec::new(), render, None).domain_digest();
+
+        // 1. Empty cache: fails closed on invalid spans (`0` / `> len`), returns
+        //    `Some(false)` on valid span without touching `resident_chain_index`.
+        let ids16 = crate::prompt_token_cache::PromptTokenCache::encode_plain_shared(
+            &serving.prompt_tokens,
+            &serving.tokenizer,
+            "abcdefghijklmnop".to_string(),
+        )
+        .expect("encode 16 tokens");
+        assert_eq!(ids16.len(), 16);
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 0, false, StateArm::Dense, None),
+            None
+        );
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 20, false, StateArm::Dense, None),
+            None
+        );
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 12, false, StateArm::Dense, None),
+            Some(false)
+        );
+
+        // 2. Seed a root checkpoint at span 8 (slot 1) and pre-seed `exact_chain`
+        //    for the full 16-token prompt (mirroring admission).
+        let _full_chain = serving
+            .prompt_tokens
+            .lock()
+            .unwrap()
+            .chain_for(&ids16, 4, domain);
+        let mut lease1 = pool.lease(3).expect("lease 3");
+        let pages1: Vec<i32> = lease1.pages().iter().map(|&p| p as i32).collect();
+        assert!(serving.prefix_store_with_dense_and_salt_shared(
+            &ids16,
+            8,
+            8,
+            false,
+            1,
+            0,
+            &pages1,
+            Some(&mut lease1),
+            pages1.len(),
+            StateArm::Dense,
+            &[],
+            false,
+            false,
+            None,
+        ));
+
+        // Longer span (12 > 8) finds the resident parent in O(P) and syncs the index.
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 12, false, StateArm::Dense, None),
+            Some(true)
+        );
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring_for_page(&serving.cached, 4));
+        // Speculative arm cannot continue a Dense parent.
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 12, false, StateArm::Speculative, None),
+            Some(false)
+        );
+        // Equal span (8 == 8) is not strictly shorter -> no parent.
+        assert_eq!(
+            serving.has_chain_parent_for_span(&ids16, 8, false, StateArm::Dense, None),
+            Some(false)
+        );
+        // Unrelated prompt without cached `prompt_tokens` entry falls back cleanly.
+        let other = Arc::new((500u32..516).collect::<Vec<u32>>());
+        assert_eq!(
+            serving.has_chain_parent_for_span(&other, 12, false, StateArm::Dense, None),
+            Some(false)
+        );
     }
 }

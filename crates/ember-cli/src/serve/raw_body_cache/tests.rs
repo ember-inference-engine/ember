@@ -2055,3 +2055,319 @@ fn raw_body_cache_shared_system_burst_matches_cold_chat_input_bit_for_bit() {
         cold(&parse_batch_json(&bodies[1]).unwrap()).ids
     );
 }
+
+fn tiny_packed_grammar_request() -> ember_core::grammar::GrammarRequest {
+    let tok = Arc::new(
+        ember_core::Tokenizer::from_json(
+            br#"{
+              "version":"1.0",
+              "added_tokens":[],
+              "model":{"vocab":{"{":1,"}":2,"\"":3,":":4,",":5,"a":6,"0":7," ":8,"<eos>":9},"merges":[]}
+            }"#,
+        )
+        .expect("tiny grammar tokenizer"),
+    );
+    let words = tok.id_bound().div_ceil(32);
+    let eng = ember_core::grammar::GrammarEngine::from_tokenizer(&tok, &[9], words)
+        .expect("grammar engine");
+    crate::grammar_serve::compile_speculative_grammar(&eng, json!({"type": "object"}))
+        .expect("compile packed grammar")
+}
+
+#[test]
+fn raw_body_cache_rejects_inverted_exact_bounds_and_packed_grammar_skips_caching() {
+    const PATH: &str = "/v1/chat/completions";
+    let (mut serving, _) = agent_conformance::trace_serving_at_dsv41(128);
+    let body0 = serde_json::to_vec(&agent_conformance::trace_bodies("real-01")[0]).unwrap();
+    let req0 = parse_batch_json(&body0).unwrap();
+    let ChatInputRawOutcome::Admitted(mut in0, h0) =
+        chat_input_with_raw(&serving, &serving.tokenizer, &req0, PATH, None, true).unwrap()
+    else {
+        panic!("expected cold admit");
+    };
+
+    // 1. A packed_grammar-constrained request (`grammar == None && packed_grammar == Some(..)`)
+    //    must neither populate RawChatPrefixCache nor strip `"messages"` during compaction.
+    in0.packed_grammar = Some(tiny_packed_grammar_request());
+    assert!(in0.has_grammar());
+    record_chat_raw_body_from_full(
+        serving.raw_body_cache(),
+        &body0,
+        &req0,
+        h0.as_ref().expect("hint"),
+        &in0,
+        false,
+    );
+    assert_eq!(
+        serving.raw_body_cache().stats(),
+        (0, 0),
+        "record_chat_raw_body_from_full must skip packed_grammar requests"
+    );
+    let compacted_packed = record_chat_raw_body_and_compact(
+        serving.raw_body_cache(),
+        &body0,
+        req0.clone(),
+        h0.as_ref(),
+        &in0,
+        false,
+    );
+    assert_eq!(
+        serving.raw_body_cache().stats(),
+        (0, 0),
+        "record_chat_raw_body_and_compact must skip packed_grammar requests"
+    );
+    assert!(
+        compacted_packed.get("messages").is_some(),
+        "compact_shared_req must preserve payload when packed_grammar is active"
+    );
+    in0.packed_grammar = None;
+
+    // 2. Seed cache with the unconstrained Turn-0 request (caches both messages and tools).
+    record_chat_raw_body_from_full(
+        serving.raw_body_cache(),
+        &body0,
+        &req0,
+        h0.as_ref().expect("hint"),
+        &in0,
+        false,
+    );
+    let (msgs_cached, tools_cached) = serving.raw_body_cache().stats();
+    assert_eq!((msgs_cached, tools_cached), (1, 1));
+
+    // 3. Single-path `admit_chat_raw_bytes` hitting cached `tools` with an
+    //    inverted exact-decimal numeric bound in `response_format` must reject
+    //    (not silently admit with f64-rounded bounds).
+    let words = serving.tokenizer.id_bound().div_ceil(32);
+    let eng = ember_core::grammar::GrammarEngine::from_tokenizer(&serving.tokenizer, &[1], words)
+        .expect("dsv41 grammar engine");
+    let mut masks = crate::serve::mtp::packed_mask::PackedMasks::new(
+        crate::packed_mask_contract::Layout {
+            drafts_va: 0x1000_0000,
+            mask_va: 0x2000_0000,
+            batch: 4,
+            depth: 1,
+            width: 2,
+            words,
+        },
+        Arc::clone(&serving.tokenizer),
+    )
+    .expect("packed masks");
+    masks.attach_grammar_engine(eng);
+    serving.packed_masks = Some(masks);
+    serving.mtp_catalog = Some(crate::serve::tests::mtp_seam_catalog());
+    serving.mtp = true;
+    serving.contract = true;
+
+    let model = req0["model"].as_str().unwrap_or("deepseek-flash");
+    let tools_range = scan_chat_raw_spans(&body0)
+        .and_then(|s| s.tools_range)
+        .expect("trace body0 has tools span");
+    let cached_tools_json = std::str::from_utf8(&body0[tools_range]).expect("utf8 tools");
+    let bad_rf_raw = format!(
+        "{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"return json\"}}],\"tools\":{cached_tools_json},\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"s\",\"schema\":{{\"type\":\"object\",\"properties\":{{\"x\":{{\"type\":\"number\",\"minimum\":1000000000000000000001,\"maximum\":1000000000000000000000}}}}}}}}}},\"max_tokens\":32}}"
+    );
+    match admit_chat_raw_bytes(
+        &serving,
+        &serving.tokenizer,
+        "",
+        bad_rf_raw.as_bytes(),
+        PATH,
+        false,
+        true,
+    ) {
+        RawAdmit::Rejected(err) => {
+            let refusal = err
+                .downcast_ref::<crate::grammar_serve::GrammarRefusal>()
+                .unwrap_or_else(|| {
+                    panic!("must reject with GrammarRefusal::unsupported_schema, got: {err:#}")
+                });
+            assert_eq!(refusal.code(), "unsupported_schema");
+        }
+        RawAdmit::Admitted { .. } => {
+            panic!(
+                "admit_chat_raw_bytes must reject inverted exact decimal bounds in response_format"
+            )
+        }
+        RawAdmit::Fallback => panic!("cached tools path should hit and reject directly"),
+        RawAdmit::StreamResume => panic!("unexpected StreamResume"),
+    }
+    assert_eq!(
+        serving.raw_body_cache().stats(),
+        (1, 1),
+        "rejected schema-bounds request must not pollute RawChatPrefixCache"
+    );
+
+    // 4. A valid packed_grammar structured-output request hitting cached `tools`
+    //    must admit with `packed_grammar.is_some()` and NOT insert its
+    //    response_format-rendered messages into RawChatPrefixCache.
+    let ok_rf_raw = format!(
+        "{{\"model\":\"{model}\",\"messages\":[{{\"role\":\"user\",\"content\":\"return valid json\"}}],\"tools\":{cached_tools_json},\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"s\",\"schema\":{{\"type\":\"object\",\"properties\":{{\"x\":{{\"type\":\"integer\",\"minimum\":1,\"maximum\":10}}}}}}}}}},\"max_tokens\":32}}"
+    );
+    match admit_chat_raw_bytes(
+        &serving,
+        &serving.tokenizer,
+        "",
+        ok_rf_raw.as_bytes(),
+        PATH,
+        false,
+        true,
+    ) {
+        RawAdmit::Admitted { input, .. } => {
+            assert!(input.grammar.is_none());
+            assert!(input.packed_grammar.is_some());
+        }
+        RawAdmit::Fallback => {}
+        RawAdmit::Rejected(err) => panic!("valid response_format must admit: {err:#}"),
+        RawAdmit::StreamResume => panic!("unexpected StreamResume"),
+    }
+    assert_eq!(
+        serving.raw_body_cache().stats(),
+        (1, 1),
+        "packed_grammar response_format admission must not pollute RawChatPrefixCache"
+    );
+}
+
+#[test]
+fn side_table_record_fast_exits_stay_read_parallel_and_promote_cold_entries() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let make_draft = |name: &str| -> (Vec<u8>, CachedToolsDraft) {
+        let req = json!({
+            "tools": [{
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}}
+            }]
+        });
+        let raw = serde_json::to_vec(&req["tools"]).unwrap();
+        let plan = crate::grammar_serve::tool_plan(&req).unwrap().unwrap();
+        let draft = CachedToolsDraft::from_native_plan(&plan, Arc::new(serde_json::Map::new()));
+        (raw, draft)
+    };
+
+    let cache = Arc::new(RawChatPrefixCache::default());
+
+    // Seed 3 controls shells and 3 tools entries (all hot: pos < SIDE_TABLE_PROMOTE_MIN_POS).
+    let mut shells = Vec::new();
+    let mut tools = Vec::new();
+    for i in 0..3usize {
+        let shell_bytes =
+            format!("{{\"model\":\"dsv41\",\"temperature\":0.{i},\"stream\":true}}").into_bytes();
+        let shell_fp = xxhash_rust::xxh3::xxh3_64(&shell_bytes);
+        let compacted = Arc::new(json!({"model": "dsv41", "stream": true}));
+        cache.record_controls_shell(&shell_bytes, shell_fp, (i + 1) as u64, compacted);
+        shells.push((shell_bytes, shell_fp, (i + 1) as u64));
+
+        let (raw_tools, draft) = make_draft(&format!("hot_tool_{i}"));
+        let id = cache
+            .record_tools_draft(&raw_tools, draft)
+            .expect("insert hot tool");
+        tools.push((raw_tools, id, format!("hot_tool_{i}")));
+    }
+
+    let (shell0_ptr, shell2_ptr, tool0_ptr, tool2_ptr, shells_bytes_before, tools_bytes_before) = {
+        let g = cache.state.read().unwrap();
+        assert_eq!(g.controls_shells.len(), 3);
+        assert_eq!(g.tools.len(), 3);
+        (
+            Arc::as_ptr(&g.controls_shells[0]),
+            Arc::as_ptr(&g.controls_shells[2]),
+            Arc::as_ptr(&g.tools[0]),
+            Arc::as_ptr(&g.tools[2]),
+            g.controls_shells_bytes,
+            g.tools_bytes,
+        )
+    };
+
+    // Hold a shared read lock on this thread while a worker calls both record
+    // methods on MRU-front (pos=0) and hot non-front (pos=2) entries. Any
+    // exclusive write-lock escalation would block until timeout.
+    let reader = cache.state.read().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker_cache = Arc::clone(&cache);
+    let hot_shells = shells.clone();
+    let hot_tools = tools.clone();
+    let worker = std::thread::spawn(move || {
+        for idx in [0usize, 2usize] {
+            let (ref sb, fp, tid) = hot_shells[idx];
+            worker_cache.record_controls_shell(
+                sb,
+                fp,
+                tid,
+                Arc::new(json!({"model": "dsv41", "stream": true})),
+            );
+            let (ref raw_t, expected_id, ref name) = hot_tools[idx];
+            let (_, draft) = make_draft(name);
+            let got_id = worker_cache
+                .record_tools_draft(raw_t, draft)
+                .expect("hot tool hit");
+            assert_eq!(got_id, expected_id);
+        }
+        let _ = tx.send(());
+    });
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(reader);
+    worker.join().expect("worker joined cleanly");
+    assert!(
+        completed.is_ok(),
+        "hot record_controls_shell/record_tools_draft must stay read-parallel without write locks"
+    );
+
+    // Order, Arc identity, and byte charges stayed untouched on hot hits.
+    {
+        let g = cache.state.read().unwrap();
+        assert_eq!(Arc::as_ptr(&g.controls_shells[0]), shell0_ptr);
+        assert_eq!(Arc::as_ptr(&g.controls_shells[2]), shell2_ptr);
+        assert_eq!(Arc::as_ptr(&g.tools[0]), tool0_ptr);
+        assert_eq!(Arc::as_ptr(&g.tools[2]), tool2_ptr);
+        assert_eq!(g.controls_shells_bytes, shells_bytes_before);
+        assert_eq!(g.tools_bytes, tools_bytes_before);
+    }
+
+    // Push enough newer entries so entry 0 becomes cold (pos >= SIDE_TABLE_PROMOTE_MIN_POS).
+    for i in 3..=SIDE_TABLE_PROMOTE_MIN_POS {
+        let sb =
+            format!("{{\"model\":\"dsv41\",\"temperature\":0.{i},\"stream\":true}}").into_bytes();
+        let fp = xxhash_rust::xxh3::xxh3_64(&sb);
+        cache.record_controls_shell(
+            &sb,
+            fp,
+            (i + 1) as u64,
+            Arc::new(json!({"model": "dsv41", "stream": true})),
+        );
+        let (raw_t, draft) = make_draft(&format!("hot_tool_{i}"));
+        cache.record_tools_draft(&raw_t, draft).expect("insert");
+    }
+    let (cold_shell_ptr, cold_tool_ptr, shells_bytes_cold, tools_bytes_cold) = {
+        let g = cache.state.read().unwrap();
+        let last = SIDE_TABLE_PROMOTE_MIN_POS;
+        (
+            Arc::as_ptr(&g.controls_shells[last]),
+            Arc::as_ptr(&g.tools[last]),
+            g.controls_shells_bytes,
+            g.tools_bytes,
+        )
+    };
+
+    // Re-recording the cold entry promotes it to MRU head without reallocating.
+    let (ref cold_sb, cold_fp, cold_tid) = shells[0];
+    cache.record_controls_shell(
+        cold_sb,
+        cold_fp,
+        cold_tid,
+        Arc::new(json!({"model": "dsv41", "stream": true})),
+    );
+    let (ref cold_raw_t, cold_expected_id, ref cold_name) = tools[0];
+    let (_, cold_draft) = make_draft(cold_name);
+    assert_eq!(
+        cache.record_tools_draft(cold_raw_t, cold_draft),
+        Some(cold_expected_id)
+    );
+    {
+        let g = cache.state.read().unwrap();
+        assert_eq!(Arc::as_ptr(&g.controls_shells[0]), cold_shell_ptr);
+        assert_eq!(Arc::as_ptr(&g.tools[0]), cold_tool_ptr);
+        assert_eq!(g.controls_shells_bytes, shells_bytes_cold);
+        assert_eq!(g.tools_bytes, tools_bytes_cold);
+    }
+}

@@ -14,7 +14,8 @@
 
 use super::{
     InlineSuffixExtension, PromptSelfSuffixAutomaton, DEFAULT_MAX_QUERY_CONTEXT,
-    MAX_INLINE_SUFFIX_EXT, NONE_U32,
+    FLEET_CORPUS_SEPARATOR, FLEET_FALLBACK_MATCH_LEN, FLEET_MIN_MATCH_LEN, MAX_INLINE_SUFFIX_EXT,
+    NONE_U32,
 };
 
 /// Default shared head-prefix length (`32k` tokens) retained via `Arc` on
@@ -42,6 +43,9 @@ pub enum BatchSaSource {
     /// Lane's attached `[0..32k]` shared head-prefix automaton (only attached
     /// when `prompt.len() > max_window_tokens`).
     HeadPrefix,
+    /// Tenant-scoped cross-session fleet coding corpus fallback (probed only
+    /// when per-request sources produce `< FLEET_FALLBACK_MATCH_LEN` tokens).
+    FleetCorpus,
 }
 
 /// One lane's multi-source SA query descriptor for [`query_batch_multi_source_inline_consistent`].
@@ -50,6 +54,7 @@ pub struct BatchSaQuery<'a> {
     pub local: &'a PromptSelfSuffixAutomaton,
     pub shared: Option<&'a PromptSelfSuffixAutomaton>,
     pub head: Option<&'a PromptSelfSuffixAutomaton>,
+    pub corpus: Option<&'a PromptSelfSuffixAutomaton>,
     pub dspark_drafts: &'a [u32],
     pub max_ext: usize,
     pub min_match_len: usize,
@@ -133,6 +138,32 @@ pub fn query_multi_source_after_dspark_inline_consistent(
     max_ext: usize,
     min_match_len: usize,
 ) -> (InlineSuffixExtension, BatchSaSource) {
+    query_multi_source_with_corpus_inline_consistent(
+        local_sa,
+        shared_prefix,
+        head_prefix,
+        None,
+        dspark_drafts,
+        max_ext,
+        min_match_len,
+    )
+}
+
+/// Exact 4-source single-lane SA tail lookup (`local` -> `shared` -> optional
+/// `head` -> optional tenant-scoped `fleet_corpus`), using exact tail-first
+/// SAM walking, consistent-bigram fallback on per-request sources, and
+/// separator-safe cross-session fallback on `fleet_corpus`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn query_multi_source_with_corpus_inline_consistent(
+    local_sa: &PromptSelfSuffixAutomaton,
+    shared_prefix: Option<&PromptSelfSuffixAutomaton>,
+    head_prefix: Option<&PromptSelfSuffixAutomaton>,
+    fleet_corpus: Option<&PromptSelfSuffixAutomaton>,
+    dspark_drafts: &[u32],
+    max_ext: usize,
+    min_match_len: usize,
+) -> (InlineSuffixExtension, BatchSaSource) {
     let (best_dual, from_shared) = super::query_dual_source_after_dspark_inline_consistent(
         local_sa,
         shared_prefix,
@@ -148,23 +179,18 @@ pub fn query_multi_source_after_dspark_inline_consistent(
         BatchSaSource::Local
     };
 
-    let Some(head) = head_prefix else {
-        return (best, source);
-    };
     let cap = max_ext.min(MAX_INLINE_SUFFIX_EXT);
     if cap == 0 || dspark_drafts.is_empty() {
         return (best, source);
     }
-    let best_ml = usize::from(best.match_len);
-    if !best.is_empty() && best_ml >= HEAD_FALLBACK_MATCH_LEN {
+    let need_head = head_prefix.is_some()
+        && (best.is_empty() || usize::from(best.match_len) < HEAD_FALLBACK_MATCH_LEN);
+    let need_corpus = fleet_corpus.is_some()
+        && (best.is_empty() || usize::from(best.match_len) < FLEET_FALLBACK_MATCH_LEN);
+    if !need_head && !need_corpus {
         return (best, source);
     }
 
-    let (head_min, head_allow_bigram) = if best.is_empty() {
-        (min_match_len, true)
-    } else {
-        (min_match_len.max(best_ml.saturating_add(1)), false)
-    };
     let stack_q = StackQueryBuf::from_dual(local_sa, shared_prefix, dspark_drafts);
     let mut heap_q = Vec::new();
     let query: &[u32] = if let Some(ref sq) = stack_q {
@@ -190,18 +216,55 @@ pub fn query_multi_source_after_dspark_inline_consistent(
         heap_q.extend_from_slice(dspark_drafts);
         &heap_q
     };
-    let head_ext =
-        head.query_inline_with_grammar_opt(query, cap, head_min, head_allow_bigram, |_, _| true);
-    if !head_ext.is_empty() && (best.is_empty() || head_ext.match_len > best.match_len) {
-        best = head_ext;
-        source = BatchSaSource::HeadPrefix;
+
+    if let Some(head) = head_prefix {
+        let best_ml = usize::from(best.match_len);
+        if best.is_empty() || best_ml < HEAD_FALLBACK_MATCH_LEN {
+            let (head_min, head_allow_bigram) = if best.is_empty() {
+                (min_match_len, true)
+            } else {
+                (min_match_len.max(best_ml.saturating_add(1)), false)
+            };
+            let head_ext = head.query_inline_with_grammar_opt(
+                query,
+                cap,
+                head_min,
+                head_allow_bigram,
+                |_, _| true,
+            );
+            if !head_ext.is_empty() && (best.is_empty() || head_ext.match_len > best.match_len) {
+                best = head_ext;
+                source = BatchSaSource::HeadPrefix;
+            }
+        }
+    }
+
+    if let Some(corpus) = fleet_corpus {
+        let best_ml = usize::from(best.match_len);
+        if best.is_empty() || best_ml < FLEET_FALLBACK_MATCH_LEN {
+            let base_min = min_match_len.max(FLEET_MIN_MATCH_LEN);
+            let corpus_min = if best.is_empty() {
+                base_min
+            } else {
+                base_min.max(best_ml.saturating_add(1))
+            };
+            let corpus_ext =
+                corpus.query_inline_with_grammar_opt(query, cap, corpus_min, false, |_, tok| {
+                    tok != FLEET_CORPUS_SEPARATOR
+                });
+            if !corpus_ext.is_empty() && (best.is_empty() || corpus_ext.match_len > best.match_len)
+            {
+                best = corpus_ext;
+                source = BatchSaSource::FleetCorpus;
+            }
+        }
     }
     (best, source)
 }
 
 /// Batched multi-source SA tail lookup using dense 16-way interleaved MLP
-/// across `local` -> `shared` -> `head` automatons (`100%` bit-for-bit
-/// identical to calling [`query_multi_source_after_dspark_inline_consistent`]
+/// across `local` -> `shared` -> `head` -> `corpus` automatons (`100%`
+/// bit-for-bit identical to calling [`query_multi_source_with_corpus_inline_consistent`]
 /// per lane, with zero `unsafe`, zero threads, and zero heap allocations for
 /// any batch size via `256`-lane stack tiles).
 pub fn query_batch_multi_source_inline_consistent(
@@ -215,10 +278,11 @@ pub fn query_batch_multi_source_inline_consistent(
     }
     if n == 1 {
         let q = &queries[0];
-        out[0] = query_multi_source_after_dspark_inline_consistent(
+        out[0] = query_multi_source_with_corpus_inline_consistent(
             q.local,
             q.shared,
             q.head,
+            q.corpus,
             q.dspark_drafts,
             q.max_ext,
             q.min_match_len,
@@ -270,10 +334,11 @@ fn query_batch_chunk(
         }
         let Some(sq) = StackQueryBuf::from_dual(q.local, q.shared, q.dspark_drafts) else {
             // Rare oversized draft slice (> 32 tokens): exact single-lane fallback.
-            out[i] = query_multi_source_after_dspark_inline_consistent(
+            out[i] = query_multi_source_with_corpus_inline_consistent(
                 q.local,
                 q.shared,
                 q.head,
+                q.corpus,
                 q.dspark_drafts,
                 q.max_ext,
                 q.min_match_len,
@@ -395,6 +460,51 @@ fn query_batch_chunk(
             &items_buf[..item_count],
             qbufs,
             BatchSaSource::HeadPrefix,
+            out,
+        );
+    }
+
+    // Pass 4: Dense 16-way MLP over tenant-scoped `fleet_corpus` SAMs (only
+    // when per-request sources matched `< FLEET_FALLBACK_MATCH_LEN`, requiring
+    // `>= FLEET_MIN_MATCH_LEN` and strictly disabling bigrams).
+    item_count = 0;
+    for (i, q) in queries.iter().enumerate() {
+        let Some(corpus) = q.corpus else {
+            continue;
+        };
+        let qlen = usize::from(qbufs[i].len);
+        if qlen == 0 {
+            continue;
+        }
+        let best = &out[i].0;
+        let best_ml = usize::from(best.match_len);
+        if !best.is_empty() && best_ml >= FLEET_FALLBACK_MATCH_LEN {
+            continue;
+        }
+        let base_min = q.min_match_len.max(FLEET_MIN_MATCH_LEN);
+        let corpus_min = if best.is_empty() {
+            base_min
+        } else {
+            base_min.max(best_ml.saturating_add(1))
+        };
+        if qlen >= corpus_min && corpus.tokens.len() > corpus_min {
+            let cap = q.max_ext.min(MAX_INLINE_SUFFIX_EXT);
+            items_buf[item_count] = Some(WalkItem {
+                sam: corpus,
+                query_idx: i as u16,
+                search_min: corpus_min.min(usize::from(u8::MAX)) as u8,
+                min_len: corpus_min.min(usize::from(u8::MAX)) as u8,
+                cap: cap as u8,
+                allow_bigram: false,
+            });
+            item_count += 1;
+        }
+    }
+    if item_count > 0 {
+        run_mlp_pass(
+            &items_buf[..item_count],
+            qbufs,
+            BatchSaSource::FleetCorpus,
             out,
         );
     }
@@ -556,7 +666,7 @@ fn run_mlp_pass(
             usize::from(item.min_len),
             smin,
             item.allow_bigram,
-            |_, _| true,
+            |_, tok| source != BatchSaSource::FleetCorpus || tok != FLEET_CORPUS_SEPARATOR,
         );
         if !ext.is_empty() {
             let qi = usize::from(item.query_idx);
@@ -699,6 +809,7 @@ mod tests {
                     local: &locals[lane],
                     shared: shareds[lane].as_ref(),
                     head: heads[lane].as_ref(),
+                    corpus: None,
                     dspark_drafts: q,
                     max_ext,
                     min_match_len: min_ml,
@@ -780,6 +891,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &shared_hit_draft,
                     max_ext: 5,
                     min_match_len: 3,
@@ -788,6 +900,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &head_hit_draft,
                     max_ext: 5,
                     min_match_len: 3,
@@ -796,6 +909,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &shared_hit_draft,
                     max_ext: 5,
                     min_match_len: 3,
@@ -805,6 +919,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &[],
                     max_ext: 5,
                     min_match_len: 3,
@@ -814,6 +929,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &head_hit_draft,
                     max_ext: 0,
                     min_match_len: 3,
@@ -825,6 +941,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &oversized_draft,
                     max_ext: 5,
                     min_match_len: 3,
@@ -835,6 +952,7 @@ mod tests {
                     local: &diverged_local,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &diverged_bigram_draft,
                     max_ext: 5,
                     min_match_len: 258,
@@ -845,6 +963,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: &shared_hit_draft,
                     max_ext: 5,
                     min_match_len: 259,
@@ -853,6 +972,7 @@ mod tests {
                     local: &local_sam,
                     shared: Some(&shared_sam),
                     head: Some(&head_sam),
+                    corpus: None,
                     dspark_drafts: if idx % 2 == 0 {
                         &shared_hit_draft
                     } else {
@@ -975,6 +1095,7 @@ mod tests {
                         local: sam,
                         shared: None,
                         head: None,
+                        corpus: None,
                         dspark_drafts: lane_draft,
                         max_ext: 10,
                         min_match_len: 3,

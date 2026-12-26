@@ -61,10 +61,11 @@ pub(crate) fn parse_timings_header(headers: &str) -> bool {
     let Some(raw) = super::header_value(headers, TIMINGS_HEADER) else {
         return false;
     };
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
 }
 
 /// Apply `X-Ember-Timings` onto a prepared [`ChatInput`].

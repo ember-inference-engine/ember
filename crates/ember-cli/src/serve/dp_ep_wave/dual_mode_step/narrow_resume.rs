@@ -19,14 +19,27 @@ use anyhow::{Context, Result};
 
 use super::transfer_index::SnapshotPageAliasIndex as SnapshotAliasIndex;
 use super::{
-    dual_mode_lane_id, lane_device_eos_count, lane_remaining_budget, next_prefill_report,
-    DualModeEpochState, Live, ResolvedPageCopy, Serving,
+    dual_mode_lane_id, fast_u64_map, lane_device_eos_count, lane_remaining_budget,
+    next_prefill_report, DualModeEpochState, FastU64Map, Live, ResolvedPageCopy, Serving,
 };
 use crate::dual_mode::live::{DualModeOutcomeReport, NarrowJoinAnnouncement, NarrowResumeLane};
 use crate::dual_mode::peer_block_cache::PinnedBlockSource;
 use crate::dual_mode::runtime::NarrowStepOutcome;
 use crate::dual_mode::PeerPageCopy;
 use crate::session_cache::BlockDigest;
+
+/// Build a fast `lane_id -> lives index` map over active (`!lane.done`) lanes
+/// owned by `rank`, preserving first-match order (`entry().or_insert(idx)`).
+pub(super) fn build_active_live_index(rank: usize, lives: &[Live]) -> FastU64Map<usize> {
+    let mut map = fast_u64_map(lives.len());
+    for (idx, lane) in lives.iter().enumerate() {
+        if !lane.done {
+            map.entry(dual_mode_lane_id(rank, lane.lane_uid))
+                .or_insert(idx);
+        }
+    }
+    map
+}
 
 /// Intra-wave deduplication state for `Serving::apply_narrow_joins`.
 ///
@@ -511,58 +524,92 @@ impl Serving {
         if stored_pages == 0 || lane.pages.len() < stored_pages {
             return None;
         }
-        let boot = self.prefix_boot.as_ref()?;
+        self.prefix_boot.as_ref()?;
         let state_arm = if lane.mtp_prefill.is_some() {
             crate::prefix_cache::StateArm::Speculative
         } else {
             crate::serve::lane_state_arm(lane)
         };
-        let render = crate::serve::prefix_render(lane.reasoning_expected, &self.render);
-        let head = &lane.ids[..hydrated_tokens];
-        let last = head[hydrated_tokens - 1];
-        let already_resident = self.cached.iter().any(|entry| {
-            !entry.poisoned
-                && entry.lease.is_some()
-                && (entry.arm == state_arm || state_arm == crate::prefix_cache::StateArm::Dense)
-                && entry.key.prefix.render == render
-                && entry.key.cache_salt() == lane.cache_salt
-                && entry.key.span() >= hydrated_tokens
-                && entry.key.prefix.tokens.get(hydrated_tokens - 1) == Some(&last)
-                && entry.key.prefix.tokens.starts_with(head)
-        });
-        if already_resident {
-            return None;
-        }
         let wave_key = Self::hydrated_partial_prefix_key(lane, hydrated_tokens);
         if wave_retained_heads.contains(&wave_key) {
             return None;
+        }
+        let render = crate::serve::prefix_render(lane.reasoning_expected, &self.render);
+        if !self.cached.is_empty() {
+            let boot = self.prefix_boot.as_ref()?;
+            let head = &lane.ids[..hydrated_tokens];
+            let last = head[hydrated_tokens - 1];
+            let mid = hydrated_tokens >> 1;
+            let mid_tok = head[mid];
+            let local_domain = boot.unknown_reason().is_none().then(|| {
+                boot.key_with_salt(Vec::new(), render, lane.cache_salt)
+                    .domain_digest()
+            });
+            let expected_block_hash = local_domain.and_then(|domain| {
+                self.prompt_tokens
+                    .try_lock()
+                    .ok()
+                    .and_then(|cache| cache.exact_chain(&lane.ids, page, domain))
+                    .filter(|lc| lc.blocks() >= stored_pages)
+                    .map(|lc| lc.hashes()[stored_pages - 1])
+            });
+            self.resident_chain_index.ensure_synced(&self.cached, page);
+            let matches_entry = |entry: &crate::serve::cache::CachedPrefix| {
+                if entry.poisoned
+                    || entry.lease.is_none()
+                    || (state_arm != crate::prefix_cache::StateArm::Dense && entry.arm != state_arm)
+                    || entry.key.prefix.render != render
+                    || entry.key.cache_salt() != lane.cache_salt
+                    || entry.key.span() < hydrated_tokens
+                    || entry.key.prefix.tokens.get(hydrated_tokens - 1) != Some(&last)
+                    || entry.key.prefix.tokens.get(mid) != Some(&mid_tok)
+                {
+                    return false;
+                }
+                if let (Some(expected), Some(domain), Some(ec)) =
+                    (expected_block_hash, local_domain, entry.chain.as_deref())
+                {
+                    if ec.block_tokens() == page
+                        && ec.domain() == domain
+                        && ec.blocks() >= stored_pages
+                    {
+                        if ec.hashes()[stored_pages - 1] != expected {
+                            return false;
+                        }
+                        debug_assert_eq!(entry.key.prefix.tokens[..hydrated_tokens], *head);
+                        return true;
+                    }
+                }
+                entry.key.prefix.tokens.starts_with(head)
+            };
+            let already_resident = self
+                .resident_chain_index
+                .try_has_resident_prefix(
+                    &self.cached,
+                    page,
+                    hydrated_tokens,
+                    local_domain,
+                    expected_block_hash.as_ref(),
+                    matches_entry,
+                )
+                .unwrap_or_else(|| self.cached.iter().any(matches_entry));
+            if already_resident {
+                return None;
+            }
         }
         // Only retain directly from a cold miss when no shorter local chain
         // parent exists: `prefix_store_with_dense` would otherwise release the
         // duplicate leading pages from `lane.pool_lease` while `lane` still
         // reads them during narrow prefill and decode.
-        let key = crate::serve::store_key_with_salt_shared(
-            boot,
-            &lane.ids,
-            lane.reasoning_expected,
-            &self.render,
-            hydrated_tokens,
-            lane.cache_salt,
-        )?;
-        let chain = crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-            &self.prompt_tokens,
-            key.prefix.tokens.as_slice(),
-            page,
-            key.domain_digest(),
-        );
-        if crate::serve::chain_parent_slot_with_chain(
-            &self.cached,
-            &key,
-            head,
-            state_arm,
-            Some(chain.as_ref()),
-        )
-        .is_some()
+        if self
+            .has_chain_parent_for_span(
+                &lane.ids,
+                hydrated_tokens,
+                lane.reasoning_expected,
+                state_arm,
+                lane.cache_salt,
+            )
+            .unwrap_or(true)
         {
             return None;
         }
@@ -639,36 +686,15 @@ impl Serving {
         };
         let dense_structural =
             lane.prefill_cohort > 1 && state_arm == crate::prefix_cache::StateArm::Dense;
-        let head = &lane.ids[..hydrated_tokens];
-        let Some(boot) = self.prefix_boot.as_ref() else {
-            self.reserved_snapshots.remove(&hyd_snap_slot);
-            return false;
-        };
-        let Some(key) = crate::serve::store_key_with_salt_shared(
-            boot,
-            &lane.ids,
-            lane.reasoning_expected,
-            &self.render,
-            hydrated_tokens,
-            lane.cache_salt,
-        ) else {
-            self.reserved_snapshots.remove(&hyd_snap_slot);
-            return false;
-        };
-        let chain = crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
-            &self.prompt_tokens,
-            key.prefix.tokens.as_slice(),
-            page,
-            key.domain_digest(),
-        );
-        if crate::serve::chain_parent_slot_with_chain(
-            &self.cached,
-            &key,
-            head,
-            state_arm,
-            Some(chain.as_ref()),
-        )
-        .is_some()
+        if self
+            .has_chain_parent_for_span(
+                &lane.ids,
+                hydrated_tokens,
+                lane.reasoning_expected,
+                state_arm,
+                lane.cache_salt,
+            )
+            .unwrap_or(true)
         {
             self.reserved_snapshots.remove(&hyd_snap_slot);
             return false;
@@ -883,15 +909,8 @@ impl Serving {
             .iter()
             .filter(|item| item.owner_rank == self.rank)
             .count();
-        let owned_index_map: Option<HashMap<u64, usize>> = if owned_count > 2 && lives.len() > 16 {
-            let mut map = HashMap::with_capacity(lives.len());
-            for (idx, lane) in lives.iter().enumerate() {
-                if !lane.done {
-                    map.entry(dual_mode_lane_id(self.rank, lane.lane_uid))
-                        .or_insert(idx);
-                }
-            }
-            Some(map)
+        let owned_index_map: Option<FastU64Map<usize>> = if owned_count > 2 && lives.len() > 16 {
+            Some(build_active_live_index(self.rank, lives))
         } else {
             None
         };
@@ -1043,7 +1062,7 @@ impl Serving {
         let launched_at = Instant::now();
         let launch_res = (|| -> Result<()> {
             let ticket = self.launch_with_engram(exec, graph, cohort_seq, 0, 0)?;
-            let sync_res = self.s.cuda.stream_sync(self.stream);
+            let sync_res = self.sync_serving_stream();
             let final_res = if ticket.is_some() {
                 self.finish_engram_after(sync_res)
             } else {
@@ -2709,5 +2728,34 @@ mod tests {
         assert_eq!(full, None);
         s.reserved_snapshots.remove(&11);
         s.reserved_snapshots.remove(&10);
+    }
+
+    #[test]
+    fn build_active_live_index_matches_linear_position_and_preserves_first_match() {
+        let rank = 2usize;
+        let mut lives = Vec::with_capacity(24);
+        for i in 0..24u64 {
+            let (conn, _client) = crate::serve::tests::deferred_pair();
+            let mut lane = crate::serve::tests::test_live(conn);
+            // Include duplicate active lane_uid (7 at indices 6 and 21) and done lanes (multiples of 4).
+            lane.lane_uid = if i == 21 { 7 } else { i + 1 };
+            lane.done = i % 4 == 0;
+            lives.push(lane);
+        }
+        let map = build_active_live_index(rank, &lives);
+        for probe_uid in 0..26u64 {
+            let lid = dual_mode_lane_id(rank, probe_uid);
+            let linear = lives
+                .iter()
+                .position(|l| !l.done && dual_mode_lane_id(rank, l.lane_uid) == lid);
+            assert_eq!(
+                map.get(&lid).copied(),
+                linear,
+                "indexed lookup must match linear position for lane_uid={probe_uid}"
+            );
+        }
+        // Duplicate active uid=7 (indices 6 and 21, both !done) resolves to first match (index 6).
+        let dup_lid = dual_mode_lane_id(rank, 7);
+        assert_eq!(map.get(&dup_lid).copied(), Some(6));
     }
 }

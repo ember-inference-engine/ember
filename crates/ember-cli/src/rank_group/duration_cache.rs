@@ -1102,6 +1102,106 @@ pub(crate) fn save_dp_ep_duration_cache_on_exit(
     Some(world.save_dp_ep_graph_durations_cache(&binding.path, &binding.key))
 }
 
+impl super::DpEpGraphDurationTracker {
+    /// Snapshot all non-expired graph duration entries in deterministic
+    /// graph-name order for persistence by [`save_duration_cache`].
+    ///
+    /// Both `homog_ema_us` and `hetero_min_us` carry their own per-observation
+    /// timestamps (stamped when observed, never re-dated at shutdown) and are
+    /// independently pruned once past `ttl_secs` or forward clock skew.
+    pub(crate) fn export_cached_entries(
+        &self,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Vec<CachedGraphDuration> {
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for k in self.homog_entries.keys() {
+            names.insert(k.as_str());
+        }
+        for k in self.hetero_entries.keys() {
+            names.insert(k.as_str());
+        }
+        names
+            .into_iter()
+            .filter_map(|graph| {
+                let (homog_ema_us, homog_observed_at_secs) = self
+                    .homog_entries
+                    .get(graph)
+                    .copied()
+                    .filter(|&(v, ts)| {
+                        v.is_finite() && v > 0.0 && is_fresh_timestamp(ts, now_secs, ttl_secs)
+                    })
+                    .map_or((None, None), |(v, ts)| {
+                        (Some(v.round().max(1.0) as u64), Some(ts))
+                    });
+                let (hetero_min_us, hetero_observed_at_secs) = self
+                    .hetero_entries
+                    .get(graph)
+                    .copied()
+                    .filter(|&(v, ts)| v > 0 && is_fresh_timestamp(ts, now_secs, ttl_secs))
+                    .map_or((None, None), |(v, ts)| (Some(v), Some(ts)));
+                // Conservative combined timestamp for legacy v1 readers.
+                let observed_at_secs = match (homog_observed_at_secs, hetero_observed_at_secs) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                (homog_ema_us.is_some() || hetero_min_us.is_some()).then(|| CachedGraphDuration {
+                    graph: graph.to_owned(),
+                    homog_ema_us,
+                    hetero_min_us,
+                    observed_at_secs,
+                    homog_observed_at_secs,
+                    hetero_observed_at_secs,
+                })
+            })
+            .collect()
+    }
+
+    /// Seed missing graph duration entries from a verified on-disk cache without
+    /// overwriting any fresher live in-process measurement. Returns the count of
+    /// graphs that gained at least one seeded timing.
+    pub(crate) fn import_cached_entries(
+        &mut self,
+        entries: &[CachedGraphDuration],
+        fallback_saved_at_secs: u64,
+    ) -> usize {
+        let mut seeded = 0usize;
+        for entry in entries {
+            if entry.graph.is_empty() {
+                continue;
+            }
+            let mut updated = false;
+            if let Some(homog) = entry.homog_ema_us.filter(|&v| v > 0) {
+                if !self.homog_entries.contains_key(&entry.graph) {
+                    let ts = entry
+                        .homog_observed_at_secs
+                        .or(entry.observed_at_secs)
+                        .unwrap_or(fallback_saved_at_secs);
+                    self.homog_entries
+                        .insert(entry.graph.clone(), (homog as f64, ts));
+                    updated = true;
+                }
+            }
+            if let Some(hetero) = entry.hetero_min_us.filter(|&v| v > 0) {
+                if !self.hetero_entries.contains_key(&entry.graph) {
+                    let ts = entry
+                        .hetero_observed_at_secs
+                        .or(entry.observed_at_secs)
+                        .unwrap_or(fallback_saved_at_secs);
+                    self.hetero_entries
+                        .insert(entry.graph.clone(), (hetero, ts));
+                    updated = true;
+                }
+            }
+            if updated {
+                seeded += 1;
+            }
+        }
+        seeded
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};

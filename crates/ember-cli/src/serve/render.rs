@@ -785,7 +785,7 @@ impl NativePreambleScan {
         if self.seen != text.len() && self.first_tool.is_none() {
             let from = self.seen - self.held;
             self.held = 0;
-            for (rel, _) in text[from..].match_indices('<') {
+            for rel in memchr::memchr_iter(b'<', &text.as_bytes()[from..]) {
                 let at = from + rel;
                 let suffix = &text[at..];
                 let opener = match added {
@@ -1784,23 +1784,31 @@ impl MarkerStripper {
             self.carry.clear();
             self.after_marker = false;
         }
-        let mut buf = std::mem::take(&mut self.carry);
-        buf.push_str(text.get(self.consumed..).unwrap_or(""));
+        let delta = text.get(self.consumed..).unwrap_or("");
         self.consumed = text.len();
+        let mut owned_buf = if self.carry.is_empty() {
+            None
+        } else {
+            let mut buf = std::mem::take(&mut self.carry);
+            buf.push_str(delta);
+            Some(buf)
+        };
+        let src: &str = owned_buf.as_deref().unwrap_or(delta);
         let mut at = 0;
+        let mut hold_from: Option<usize> = None;
         loop {
             if self.after_marker {
-                while at < buf.len() && buf.as_bytes()[at] == b'\n' {
+                while at < src.len() && src.as_bytes()[at] == b'\n' {
                     at += 1;
                 }
-                if at == buf.len() {
+                if at == src.len() {
                     break;
                 }
                 self.after_marker = false;
             }
-            match earliest_text_marker(&buf[at..]) {
+            match earliest_text_marker(&src[at..]) {
                 Some((marker_at, len)) => {
-                    self.out.push_str(&buf[at..at + marker_at]);
+                    self.out.push_str(&src[at..at + marker_at]);
                     at += marker_at + len;
                     self.after_marker = true;
                 }
@@ -1811,13 +1819,30 @@ impl MarkerStripper {
                     let hold = if finalizing {
                         0
                     } else {
-                        partial_marker_prefix_len(&buf[at..])
+                        partial_marker_prefix_len(&src[at..])
                     };
-                    self.out.push_str(&buf[at..buf.len() - hold]);
-                    self.carry = buf[buf.len() - hold..].to_string();
+                    let keep_end = src.len() - hold;
+                    self.out.push_str(&src[at..keep_end]);
+                    if hold > 0 {
+                        hold_from = Some(keep_end);
+                    }
                     break;
                 }
             }
+        }
+        if let Some(mut buf) = owned_buf.take() {
+            match hold_from {
+                Some(start) => {
+                    buf.drain(..start);
+                }
+                None => buf.clear(),
+            }
+            if buf.capacity() > 256 {
+                buf.shrink_to(256);
+            }
+            self.carry = buf;
+        } else if let Some(start) = hold_from {
+            self.carry.push_str(&delta[start..]);
         }
         if finalizing {
             self.out.push_str(&self.carry);
@@ -1829,13 +1854,15 @@ impl MarkerStripper {
             // publication too.
             let keep = partial_marker_prefix_len(&self.out);
             if keep > 0 {
-                let mut tail = self.out.split_off(self.out.len() - keep);
-                tail.push_str(&self.carry);
+                let keep_start = self.out.len() - keep;
+                self.carry.insert_str(0, &self.out[keep_start..]);
+                self.out.truncate(keep_start);
                 // The two pieces share one suffix search: "<<" holds one byte,
                 // not one from each piece.
-                let hold = partial_marker_prefix_len(&tail);
-                self.out.push_str(&tail[..tail.len() - hold]);
-                self.carry = tail[tail.len() - hold..].to_string();
+                let hold = partial_marker_prefix_len(&self.carry);
+                let flush_end = self.carry.len() - hold;
+                self.out.push_str(&self.carry[..flush_end]);
+                self.carry.drain(..flush_end);
             }
         }
         &self.out
@@ -2544,5 +2571,173 @@ mod stop_cursor_tests {
         println!(
             "BENCH_STOP_CURSOR checksum={checksum} agent4={ns_agent4:.2}ns/tok long4x1k={ns_long4x1k:.2}ns/tok multi16={ns_multi16:.2}ns/tok clean64_swar={ns_clean64:.2}ns/tok"
         );
+    }
+
+    #[test]
+    fn marker_stripper_zero_alloc_steady_and_matches_legacy_oracle_across_splits() {
+        #[derive(Default)]
+        struct LegacyMarkerStripper {
+            consumed: usize,
+            out: String,
+            carry: String,
+            after_marker: bool,
+        }
+
+        impl LegacyMarkerStripper {
+            fn update(&mut self, text: &str, finalizing: bool) -> &str {
+                if self.consumed > text.len() {
+                    self.consumed = 0;
+                    self.out.clear();
+                    self.carry.clear();
+                    self.after_marker = false;
+                }
+                let mut buf = std::mem::take(&mut self.carry);
+                buf.push_str(text.get(self.consumed..).unwrap_or(""));
+                self.consumed = text.len();
+                let mut at = 0;
+                loop {
+                    if self.after_marker {
+                        while at < buf.len() && buf.as_bytes()[at] == b'\n' {
+                            at += 1;
+                        }
+                        if at == buf.len() {
+                            break;
+                        }
+                        self.after_marker = false;
+                    }
+                    match earliest_text_marker(&buf[at..]) {
+                        Some((marker_at, len)) => {
+                            self.out.push_str(&buf[at..at + marker_at]);
+                            at += marker_at + len;
+                            self.after_marker = true;
+                        }
+                        None => {
+                            let hold = if finalizing {
+                                0
+                            } else {
+                                partial_marker_prefix_len(&buf[at..])
+                            };
+                            self.out.push_str(&buf[at..buf.len() - hold]);
+                            self.carry = buf[buf.len() - hold..].to_string();
+                            break;
+                        }
+                    }
+                }
+                if finalizing {
+                    self.out.push_str(&self.carry);
+                    self.carry.clear();
+                    self.after_marker = false;
+                } else {
+                    let keep = partial_marker_prefix_len(&self.out);
+                    if keep > 0 {
+                        let mut tail = self.out.split_off(self.out.len() - keep);
+                        tail.push_str(&self.carry);
+                        let hold = partial_marker_prefix_len(&tail);
+                        self.out.push_str(&tail[..tail.len() - hold]);
+                        self.carry = tail[tail.len() - hold..].to_string();
+                    }
+                }
+                &self.out
+            }
+        }
+
+        // 1. Differential parity across split markers, consecutive newlines after
+        //    markers, exposed `<<` marker prefixes, retraction reset, and finalization.
+        let streams: [&[&str]; 6] = [
+            &["Hello", " world", "!", " plain text."],
+            &["a<", "/thi", "nk>", "\n", "\n", "b"],
+            &["<", "</think>", "/think>", "ok"],
+            &["x<", "<", "/think>", "y<", "/th"],
+            &["<<", "/thi", "nk>\n\n", "<", "/th", "ink>", "done"],
+            &["foo<｜DSML｜", "bar", "</think>\n", "end<"],
+        ];
+        for (si, chunks) in streams.iter().enumerate() {
+            let mut fast = MarkerStripper::default();
+            let mut legacy = LegacyMarkerStripper::default();
+            let mut text = String::new();
+            for (ci, piece) in chunks.iter().enumerate() {
+                text.push_str(piece);
+                let got = fast.update(&text, false).to_owned();
+                let want = legacy.update(&text, false).to_owned();
+                assert_eq!(got, want, "stream {si} chunk {ci} mismatch");
+                assert_eq!(
+                    fast.carry, legacy.carry,
+                    "stream {si} chunk {ci} carry mismatch"
+                );
+            }
+            let got_fin = fast.update(&text, true).to_owned();
+            let want_fin = legacy.update(&text, true).to_owned();
+            assert_eq!(got_fin, want_fin, "stream {si} finalize mismatch");
+            assert_eq!(fast.carry, legacy.carry);
+
+            // Retraction reset path (`text.len() < self.consumed`).
+            let got_reset = fast.update("z", false).to_owned();
+            let want_reset = legacy.update("z", false).to_owned();
+            assert_eq!(got_reset, want_reset, "stream {si} reset mismatch");
+        }
+
+        // 2. Steady-state streaming with pre-reserved `out` must perform 0 heap
+        //    allocations per token when `carry` is empty.
+        let mut fast = MarkerStripper::default();
+        fast.out.reserve(4_096);
+        let mut text = String::with_capacity(4_096);
+        let pieces = ["The ", "quick ", "brown ", "fox ", "jumps ", "over.\n"];
+        let (allocs, ()) = crate::serve::tests::count_allocations(|| {
+            for i in 0..256 {
+                text.push_str(pieces[i % pieces.len()]);
+                let _ = fast.update(&text, false);
+            }
+            let _ = fast.update(&text, true);
+        });
+        assert_eq!(
+            allocs.allocations, 0,
+            "steady-state MarkerStripper::update allocated {} bytes",
+            allocs.bytes
+        );
+        assert_eq!(fast.out, text);
+    }
+
+    #[test]
+    fn native_preamble_scan_simd_matches_plain_and_provenance_boundaries() {
+        let mut scan = NativePreambleScan::default();
+        let mut text = String::new();
+        // 1. Plain mode (`added = None`): multi-byte UTF-8 + plain `<` + partial
+        //    `<to` hold + full `<tool_call>` detection.
+        for (piece, expect_tool, expect_held) in [
+            ("思考中 ", None, 0),
+            ("a < b ", None, 0),
+            ("<to", None, 3),
+            ("ol_call>arg", Some(16), 0),
+        ] {
+            text.push_str(piece);
+            let (tool, held) = scan.update(&text, None);
+            assert_eq!(tool, expect_tool, "piece={piece:?} text={text:?}");
+            assert_eq!(held, expect_held, "piece={piece:?} text={text:?}");
+        }
+
+        // 2. Switching to provenance mode (`None -> Some`) resets prior state
+        //    (lines 778-783), ignores plain-BPE `<｜DSML｜`, holds trailing `<`,
+        //    and latches only when the `｜DSML｜` span is in `added`.
+        let mut prov_text = String::from("思考中 <｜DSML｜fake> ");
+        assert_eq!(scan.update(&prov_text, Some(&[])), (None, 0));
+        prov_text.push('<');
+        assert_eq!(scan.update(&prov_text, Some(&[])), (None, 1));
+        let real_at = prov_text.len() - 1;
+        prov_text.push_str("｜DSML｜invoke>");
+        let dsml_range = (real_at + 1)..(real_at + 1 + "｜DSML｜".len());
+        assert_eq!(
+            scan.update(&prov_text, Some(std::slice::from_ref(&dsml_range))),
+            (Some(real_at), 0)
+        );
+        assert_eq!(
+            scan.finalized_tool(prov_text.len(), true),
+            Some(Some(real_at))
+        );
+        assert_eq!(scan.finalized_tool(prov_text.len(), false), None);
+
+        // 3. Switching back (`Some -> None`) resets again and finds the earlier
+        //    plain `<｜DSML｜` opener.
+        let fake_at = prov_text.find("<｜DSML｜").unwrap();
+        assert_eq!(scan.update(&prov_text, None), (Some(fake_at), 0));
     }
 }

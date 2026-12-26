@@ -813,3 +813,246 @@ fn a_pooled_spec_lane_keeps_the_pipeline_until_its_successor_crosses_a_page() {
         Some(QueueRefusal::PooledNoLease)
     );
 }
+
+fn dense_inflight_fixture(
+    slots: Vec<i64>,
+    generations: Vec<i64>,
+    prefix_tags: Vec<u64>,
+    lease_tags: Vec<u64>,
+) -> DenseInflight {
+    DenseInflight {
+        sequence: 11,
+        frame: 0,
+        slots,
+        generations,
+        prefix_tags,
+        lease_tags,
+        event: None,
+        timeline: None,
+        engram: None,
+        staged: None,
+        plan_us: 0,
+        stage_us: 0,
+        build_us: 0,
+        launch_us: 0,
+    }
+}
+
+fn live_with_identity(slot: i64, generation: i64) -> Live {
+    let (conn, _client) = pair();
+    let mut lane = test_live(conn);
+    lane.slot = slot;
+    lane.resume.generation = generation;
+    lane
+}
+
+#[test]
+fn dense_row_map_matches_row_for_across_duplicates_unequal_vecs_extremes_and_rebuild() {
+    // 1. Unsorted rows, unsorted exact duplicates (lowest row must win), same-slot
+    // different-generation misses, holes, negative & i64::MIN/i64::MAX bounds.
+    let inflight = dense_inflight_fixture(
+        vec![50, 7, i64::MAX, 7, -1, i64::MIN, 7, 0, 50],
+        vec![20, 10, i64::MAX, 11, -5, i64::MIN, 10, 0, 20],
+        vec![0; 9],
+        vec![0; 9],
+    );
+    let map = inflight.row_map();
+    let queries = [
+        (50, 20, Some(0)), // exact duplicate at rows 0 and 8 -> first-wins row 0
+        (7, 10, Some(1)),  // exact duplicate at rows 1 and 6 -> first-wins row 1
+        (7, 11, Some(3)),  // same slot, different generation -> row 3
+        (7, 12, None),     // reused slot, unseen generation -> None
+        (i64::MAX, i64::MAX, Some(2)),
+        (-1, -5, Some(4)),
+        (i64::MIN, i64::MIN, Some(5)),
+        (0, 0, Some(7)),
+        (99, 20, None), // hole
+        (i64::MIN, i64::MAX, None),
+    ];
+    for (slot, gen, expected) in queries {
+        let lane = live_with_identity(slot, gen);
+        assert_eq!(map.row_for(&lane), expected, "slot={slot} gen={gen}");
+        assert_eq!(map.row_for(&lane), inflight.row_for(&lane));
+    }
+
+    // 2. Unequal parallel vectors in BOTH directions: exact `.zip` truncation parity.
+    let slots_longer =
+        dense_inflight_fixture(vec![3, 1, 2, 99], vec![30, 10, 20], vec![0; 4], vec![0; 4]);
+    let map_sl = slots_longer.row_map();
+    for (slot, gen) in [(3, 30), (1, 10), (2, 20), (99, 0)] {
+        let lane = live_with_identity(slot, gen);
+        assert_eq!(map_sl.row_for(&lane), slots_longer.row_for(&lane));
+    }
+    assert_eq!(map_sl.row_for(&live_with_identity(99, 0)), None);
+
+    let gens_longer =
+        dense_inflight_fixture(vec![3, 1], vec![30, 10, 20, 40], vec![0; 2], vec![0; 2]);
+    let map_gl = gens_longer.row_map();
+    for (slot, gen) in [(3, 30), (1, 10), (0, 20), (2, 40)] {
+        let lane = live_with_identity(slot, gen);
+        assert_eq!(map_gl.row_for(&lane), gens_longer.row_for(&lane));
+    }
+
+    // 3. Empty inflight and `rebuild` transitions across Empty -> Inline -> Heap (>512) -> Inline -> Empty.
+    let empty_inf = dense_inflight_fixture(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut reusable = DenseRowMap::empty();
+    assert_eq!(reusable.row_for(&live_with_identity(0, 0)), None);
+    reusable.rebuild(&inflight);
+    assert_eq!(reusable.row_for(&live_with_identity(7, 10)), Some(1));
+
+    // >512 rows exercises the Heap storage fallback and retains capacity on subsequent rebuild.
+    let big_n = 540usize;
+    let big_slots: Vec<i64> = (0..big_n).rev().map(|i| i as i64 * 3).collect();
+    let big_gens: Vec<i64> = (0..big_n).rev().map(|i| i as i64 + 100).collect();
+    let big_inf = dense_inflight_fixture(big_slots, big_gens, vec![0; big_n], vec![0; big_n]);
+    reusable.rebuild(&big_inf);
+    for probe in [0usize, 1, 255, 512, 539] {
+        let lane = live_with_identity((probe * 3) as i64, (probe + 100) as i64);
+        assert_eq!(reusable.row_for(&lane), big_inf.row_for(&lane));
+    }
+    // Rebuild back to small inline count and then empty.
+    reusable.rebuild(&slots_longer);
+    assert_eq!(reusable.row_for(&live_with_identity(1, 10)), Some(1));
+    assert_eq!(reusable.row_for(&live_with_identity(0, 100)), None);
+    reusable.rebuild(&empty_inf);
+    assert_eq!(reusable.row_for(&live_with_identity(1, 10)), None);
+}
+
+#[test]
+fn dense_bulk_lookups_and_tag_checks_bypass_linear_row_for_with_zero_alloc_inline_map() {
+    const LANES: usize = 64;
+    const PAGE_TOKENS: usize = 16;
+    // Unsorted launch rows to avoid accidental index == slot alignment.
+    let slots: Vec<i64> = (0..LANES).rev().map(|i| (i as i64) * 2 + 1).collect();
+    let gens: Vec<i64> = (0..LANES).rev().map(|i| (i as i64) + 10).collect();
+    let prefix_tags: Vec<u64> = (0..LANES).map(|r| 1000 + r as u64).collect();
+    let lease_tags: Vec<u64> = (0..LANES).map(|r| 2000 + r as u64).collect();
+    let inflight = dense_inflight_fixture(slots, gens, prefix_tags, lease_tags);
+
+    let mut live: Vec<Live> = (0..LANES)
+        .map(|i| {
+            let mut lane = live_with_identity((i as i64) * 2 + 1, (i as i64) + 10);
+            lane.resume.prefix_len = PAGE_TOKENS; // 1 prefix page + 1 suffix page
+            lane.pages = vec![(i * 2) as i32, (i * 2 + 1) as i32];
+            lane
+        })
+        .collect();
+    let live_refs: Vec<&Live> = live.iter().collect();
+
+    // Direct `inflight.row_for` still increments the test counter.
+    reset_row_for_lookups();
+    assert_eq!(inflight.row_for(&live[0]), Some(LANES - 1));
+    assert_eq!(row_for_lookup_count(), 1);
+
+    // Every bulk helper and shared-map path must leave the linear counter at 0.
+    reset_row_for_lookups();
+    assert!(inflight.covers(&live_refs));
+    drop(live_refs);
+    assert_eq!(row_for_lookup_count(), 0);
+
+    reset_row_for_lookups();
+    assert!(inflight.covers_slice(&live));
+    assert_eq!(row_for_lookup_count(), 0);
+
+    reset_row_for_lookups();
+    assert!(inflight.has_live_row(&live));
+    assert_eq!(row_for_lookup_count(), 0);
+
+    // Inline `<= 512` row_map build + in-place rebuild perform 0 heap allocations.
+    let (allocs, mut row_map) =
+        crate::serve::tests::alloc_probe::count_allocations(|| inflight.row_map());
+    assert_eq!(
+        allocs.allocations, 0,
+        "inline DenseRowMap::new allocated {} bytes",
+        allocs.bytes
+    );
+    let (rebuild_allocs, ()) =
+        crate::serve::tests::alloc_probe::count_allocations(|| row_map.rebuild(&inflight));
+    assert_eq!(
+        rebuild_allocs.allocations, 0,
+        "inline DenseRowMap::rebuild allocated {} bytes",
+        rebuild_allocs.bytes
+    );
+
+    // Both 3-arg `collect_page_tag_checks` and hoisted `collect_page_tag_checks_with_map`
+    // produce exact oracle checks/row_to_live with 0 linear `row_for` calls.
+    reset_row_for_lookups();
+    let (checks_iter, row_to_live) =
+        collect_page_tag_checks(PAGE_TOKENS, &inflight, &live).expect("wrapper tag checks");
+    let checks_wrapper: Vec<_> = checks_iter.collect();
+    assert_eq!(row_for_lookup_count(), 0);
+
+    reset_row_for_lookups();
+    let (checks_shared_iter, row_to_live_shared) =
+        collect_page_tag_checks_with_map(PAGE_TOKENS, &inflight, &row_map, &live)
+            .expect("shared-map tag checks");
+    let checks_shared: Vec<_> = checks_shared_iter.collect();
+    assert_eq!(row_for_lookup_count(), 0);
+    assert_eq!(checks_wrapper, checks_shared);
+    assert_eq!(row_to_live, row_to_live_shared);
+    assert_eq!(checks_shared.len(), LANES * 2);
+    for (live_idx, lane) in live.iter().enumerate() {
+        let expected_row = LANES - 1 - live_idx;
+        assert_eq!(row_to_live[expected_row], Some(live_idx));
+        assert_eq!(
+            checks_shared[live_idx * 2],
+            ember_core::PageTagCheck {
+                row: expected_row,
+                slot: lane.slot,
+                page: lane.pages[0] as u64,
+                expected: 1000 + expected_row as u64,
+            }
+        );
+        assert_eq!(
+            checks_shared[live_idx * 2 + 1],
+            ember_core::PageTagCheck {
+                row: expected_row,
+                slot: lane.slot,
+                page: lane.pages[1] as u64,
+                expected: 2000 + expected_row as u64,
+            }
+        );
+    }
+
+    // Mutate one lane to a miss (generation mismatch) and verify first-lane-miss parity.
+    live[0].resume.generation = 9999;
+    assert!(!row_map.covers_slice(&live));
+    assert!(!inflight.covers_slice(&live));
+    assert!(row_map.has_live_row(&live));
+}
+
+#[test]
+fn dense_empty_short_circuit_and_read_inflight_rows_use_row_map() {
+    let inflight = dense_inflight_fixture(vec![4, 2], vec![40, 20], vec![0, 0], vec![0, 0]);
+    let empty_live: [Live; 0] = [];
+    let empty_refs: [&Live; 0] = [];
+    let empty_map = DenseRowMap::empty();
+
+    reset_row_for_lookups();
+    assert!(empty_map.covers_slice(&empty_live));
+    assert!(!empty_map.has_live_row(&empty_live));
+    assert!(inflight.covers(&empty_refs));
+    assert!(inflight.covers_slice(&empty_live));
+    assert!(!inflight.has_live_row(&empty_live));
+    assert_eq!(row_for_lookup_count(), 0);
+
+    // Pin that `read_inflight_rows` routes both its stale closure and row loop
+    // through `row_map.row_for(lane)` instead of linear `inflight.row_for(lane)`.
+    let dense_src = include_str!("../../dense.rs");
+    let fn_start = dense_src
+        .find("pub(crate) fn read_inflight_rows(")
+        .expect("read_inflight_rows present");
+    let fn_end = dense_src[fn_start..]
+        .find("pub(crate) fn fail_tag_mismatched_rows(")
+        .expect("fail_tag_mismatched_rows follows");
+    let body = &dense_src[fn_start..fn_start + fn_end];
+    assert!(
+        !body.contains("inflight.row_for("),
+        "read_inflight_rows must not fall back to linear inflight.row_for"
+    );
+    assert_eq!(
+        body.matches("row_map.row_for(lane)").count(),
+        2,
+        "read_inflight_rows must use row_map.row_for(lane) in both stale and row loops"
+    );
+}

@@ -65,6 +65,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+pub(crate) mod composable_blocks;
 mod sha256_simd;
 
 /// Bytes of a chain step. Sixteen bytes keep the index small; the step is

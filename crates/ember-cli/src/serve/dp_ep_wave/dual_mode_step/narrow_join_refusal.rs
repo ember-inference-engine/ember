@@ -297,7 +297,7 @@ impl Serving {
             let _ = self
                 .wave_ahead
                 .enqueue_transfer_header(&self.s, self.stream, frame_idx, slot);
-            let sync_res = self.s.cuda.stream_sync(self.stream);
+            let sync_res = self.sync_serving_stream();
             self.wave_ahead.transfer_header_passed(sync_res.is_ok());
             sync_res?;
             stream_synced = true;
@@ -465,7 +465,7 @@ impl Serving {
                 }
             }
         } else if *stream_needs_drain && self.s.session.is_some() {
-            self.s.cuda.stream_sync(self.stream)?;
+            self.sync_serving_stream()?;
             *stream_needs_drain = false;
         }
         Ok(())

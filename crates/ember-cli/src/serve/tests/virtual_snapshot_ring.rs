@@ -231,7 +231,7 @@ fn c1024_and_c2048_virtual_snapshot_ring_admits_full_batch_plus_simultaneous_res
             "carved transfer row {transfer} must never be handed out as a destination"
         );
 
-        // Phase 2: simulate `#2479 c140468`'s worst-case cold C1024/C2048 wave:
+        // Phase 2: simulate the worst-case cold C1024/C2048 wave:
         // all `max_batch` lanes simultaneously pin a `prefix_slot` source (held
         // in `allocated`) AND allocate a fresh `snapshot_slot` destination
         // (`2 * max_batch` live snapshot rows simultaneously) BEFORE deferred

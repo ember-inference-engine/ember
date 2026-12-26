@@ -2251,7 +2251,8 @@ impl Serving {
                 "ranks disagreed on host restore",
             );
         }
-        self.prefix_abandon(
+        self.prefix_abandon_prelaunch_lane(
+            lane.slot,
             lane.prefix_ticket.take(),
             lane.resume.prefix_slot,
             lane.resume.snapshot_slot,
@@ -2310,7 +2311,17 @@ impl Serving {
         lane.pool_lease = None;
         if self.kv_pool.is_none() {
             let ceiling = self.lane_page_ceiling(slot);
-            self.lease_admission(siblings, &lane.ids, lane.budget, &mut lane.resume, ceiling)?;
+            if let Err(error) =
+                self.lease_admission(siblings, &lane.ids, lane.budget, &mut lane.resume, ceiling)
+            {
+                self.prefix_abandon_prelaunch_lane(
+                    lane.slot,
+                    lane.prefix_ticket.take(),
+                    lane.resume.prefix_slot,
+                    lane.resume.snapshot_slot,
+                );
+                return Err(error);
+            }
         }
         self.note_world_miss(lane.slot);
         Ok(lane)

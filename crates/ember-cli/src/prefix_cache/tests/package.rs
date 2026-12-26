@@ -15,7 +15,7 @@ fn package_key(prompt: &Prompt) -> PackageIdentity {
     .with_content_id(ContentDigest::new([0x11; 32]))
     .with_weights(ContentDigest::new([0x22; 32]))
     .with_tokenizer(ContentDigest::new([0x33; 32]))
-    .with_namespace("agent-ember-cache")
+    .with_namespace("ember-test-cache")
     .with_context(ContextGeometry {
         context_tokens: 4096,
         page_tokens: PAGE,

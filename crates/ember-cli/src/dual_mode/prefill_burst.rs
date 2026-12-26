@@ -42,7 +42,7 @@ use xxhash_rust::xxh3::Xxh3;
 pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 2;
 
 /// Minimum non-terminal Narrow prefill chunk size capped at a single step per
-/// decode round when active Narrow decoders are waiting (`Refs #2516 c141094`).
+/// decode round when active Narrow decoders are waiting.
 pub(crate) const NARROW_HEAVY_PREFILL_MIN_TOKENS: usize = 4_096;
 
 /// Compute the Narrow prefill streak charge for a candidate Narrow prefill step,

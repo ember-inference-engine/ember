@@ -3869,3 +3869,51 @@ fn pinned_anchor_protected_slots_includes_anchor_and_parent_lineage() {
         .expect("delete pinned continuation");
     assert_eq!(serving.pinned_anchor_protected_slots(), None);
 }
+
+#[test]
+fn release_lane_pages_releases_sa_tail_slot_and_updates_host_ram_gauges() {
+    let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+    serving.metrics.phase.arm_sa_tail();
+
+    // Seed a large unshared prompt into slot 2 (generation 17) so both
+    // `prefix_cache_bytes` and `slot_table_bytes` become non-zero (> 2 MiB).
+    let base: Vec<u32> = (0..2_048u32).map(|i| i + 100).collect();
+    serving.mtp_split_depth.sa_tail.sync_lane(0, 1, &base, &[]);
+    let mut spike = base.clone();
+    spike.extend((0..32_000u32).map(|i| (i.wrapping_mul(2654435761) >> 18) + 50_000));
+    serving
+        .mtp_split_depth
+        .sa_tail
+        .sync_lane(2, 17, &spike, &[]);
+    serving.sync_sa_tail_memory_metrics();
+
+    let snap_before = serving.metrics.phase.snapshot().sa_tail.expect("SA armed");
+    assert!(snap_before.prefix_cache_bytes > 0);
+    assert!(
+        snap_before.slot_table_bytes
+            > crate::dp_ep_spec_policy::hybrid::SLOT_SAM_MAX_RETAIN_BYTES as u64,
+        "expected slot table bytes > 2 MiB before release, got {}",
+        snap_before.slot_table_bytes
+    );
+
+    // Retiring the lane via `release_lane_pages` (even on dense/non-SA/cancel
+    // exit where `sa_tail::observe_commit` never ran) releases slot 2, shrinks
+    // its oversized SAM buffer, and refreshes the live `/metrics` gauge.
+    let (conn, _client) = crate::serve::tests::deferred_pair();
+    let mut lane = crate::serve::tests::test_live(conn);
+    lane.slot = 2;
+    lane.resume.generation = 17;
+    serving.release_lane_pages(&mut lane);
+
+    let snap_after = serving.metrics.phase.snapshot().sa_tail.expect("SA armed");
+    assert_eq!(
+        snap_after.prefix_cache_bytes,
+        snap_before.prefix_cache_bytes
+    );
+    assert!(
+        snap_after.slot_table_bytes < snap_before.slot_table_bytes / 2,
+        "release_lane_pages must shrink oversized SA slot buffer (before={}, after={})",
+        snap_before.slot_table_bytes,
+        snap_after.slot_table_bytes
+    );
+}

@@ -1064,3 +1064,431 @@ fn unlanded_recopy_backoff_is_zero_on_first_retry_bounded_and_skipped_for_ready_
         "must not sleep while checking pre-copied ready halves, got {attempts:?}"
     );
 }
+
+/// Shadow-probe counter readbacks (`Site::SchedulerBytes`, `Witness::Agree`,
+/// `64 B` summary) through `Via::Stream` fuse both initial copies behind a
+/// single `stream_sync` on the serving stream, and keep recopies on that same
+/// stream when an initial half fails to land.
+#[test]
+fn settle_stream_scheduler_bytes_fuses_agree_sync_and_recopies_on_serving_stream() {
+    const SERVING_STREAM: u64 = 0x5E20_0001;
+    const SUMMARY_VA: u64 = 0x7000_2000;
+    const SUMMARY_BYTES: usize = 64;
+
+    struct StreamSummaryOps {
+        copy_streams: Vec<u64>,
+        sync_streams: Vec<u64>,
+        landed_bytes_per_attempt: Vec<usize>,
+        payload: [u8; SUMMARY_BYTES],
+    }
+
+    impl PinnedD2hOps for StreamSummaryOps {
+        fn copy_dtoh_async(&mut self, stream: u64, dst: &mut [u8], src: u64) -> Result<()> {
+            assert_eq!(src, SUMMARY_VA);
+            assert_eq!(dst.len(), SUMMARY_BYTES);
+            let attempt = self.copy_streams.len();
+            self.copy_streams.push(stream);
+            let landed = self
+                .landed_bytes_per_attempt
+                .get(attempt)
+                .copied()
+                .unwrap_or(SUMMARY_BYTES);
+            dst[..landed].copy_from_slice(&self.payload[..landed]);
+            Ok(())
+        }
+        fn event_record(&mut self, _event: u64, _stream: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn event_sync(&mut self, _event: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn stream_sync(&mut self, stream: u64) -> Result<()> {
+            self.sync_streams.push(stream);
+            Ok(())
+        }
+    }
+
+    let payload: [u8; SUMMARY_BYTES] = [10u64, 60, 15, 45, 5, 30, 27, 3]
+        .map(u64::to_le_bytes)
+        .as_flattened()
+        .try_into()
+        .unwrap();
+
+    // Healthy path: both Witness::Agree halves enqueue on SERVING_STREAM behind ONE stream_sync.
+    let mut arena = Some(ember_cuda::Pinned::new(2 * SUMMARY_BYTES).unwrap());
+    let mut ops = StreamSummaryOps {
+        copy_streams: Vec::new(),
+        sync_streams: Vec::new(),
+        landed_bytes_per_attempt: vec![SUMMARY_BYTES, SUMMARY_BYTES],
+        payload,
+    };
+    let acc = settle_stream_with(
+        &mut ops,
+        Site::SchedulerBytes,
+        SERVING_STREAM,
+        &mut arena,
+        SUMMARY_BYTES,
+        SUMMARY_VA,
+    )
+    .expect("healthy Via::Stream SchedulerBytes read must settle");
+    assert_eq!(ops.copy_streams, vec![SERVING_STREAM; 2]);
+    assert_eq!(ops.sync_streams, vec![SERVING_STREAM]);
+    assert_eq!(
+        &arena.as_ref().unwrap().as_slice()[acc..acc + SUMMARY_BYTES],
+        &payload
+    );
+
+    // Unlanded second half (`high` = 0 bytes landed): recopy stays on SERVING_STREAM and settles.
+    let mut ops_retry = StreamSummaryOps {
+        copy_streams: Vec::new(),
+        sync_streams: Vec::new(),
+        landed_bytes_per_attempt: vec![SUMMARY_BYTES, 0, SUMMARY_BYTES, SUMMARY_BYTES],
+        payload,
+    };
+    let acc = settle_stream_with(
+        &mut ops_retry,
+        Site::SchedulerBytes,
+        SERVING_STREAM,
+        &mut arena,
+        SUMMARY_BYTES,
+        SUMMARY_VA,
+    )
+    .expect("unlanded second half must recopy on SERVING_STREAM and settle");
+    assert_eq!(ops_retry.copy_streams, vec![SERVING_STREAM; 4]);
+    assert_eq!(ops_retry.sync_streams, vec![SERVING_STREAM; 3]);
+    assert_eq!(
+        &arena.as_ref().unwrap().as_slice()[acc..acc + SUMMARY_BYTES],
+        &payload
+    );
+}
+
+#[test]
+fn narrow_decode_call_site_orders_header_ahead_before_single_sync() {
+    let src = include_str!("../../serve/dp_ep_wave/dual_mode_step.rs");
+
+    let launch_start = src
+        .find("fn launch_narrow_cohort_graph(")
+        .expect("launch_narrow_cohort_graph present");
+    let launch_end = src[launch_start..]
+        .find("fn apply_mirror_outcomes(")
+        .expect("apply_mirror_outcomes follows launch_narrow_cohort_graph");
+    let launch_body = &src[launch_start..launch_start + launch_end];
+    let launch_idx = launch_body
+        .find("self.launch_with_engram(")
+        .expect("launch_with_engram call");
+    let span_idx = launch_body
+        .find("record_header_span_and_mapped(")
+        .expect("record_header_span_and_mapped lookup");
+    let enq_idx = launch_body
+        .find(".enqueue_with(")
+        .expect("narrow_header_ahead.enqueue_with call");
+    let sync_idx = launch_body
+        .find("self.sync_serving_stream()")
+        .expect("unconditional graph stream_sync");
+    let passed_idx = launch_body
+        .find("self.narrow_header_ahead.passed(")
+        .expect("narrow_header_ahead.passed call");
+    assert!(
+        launch_idx < span_idx && span_idx < enq_idx && enq_idx < sync_idx && sync_idx < passed_idx,
+        "narrow header ahead must enqueue after launch_with_engram and before the single stream_sync"
+    );
+    assert!(
+        !launch_body.contains("if sync_after"),
+        "dead sync_after branch must be removed so graph stream_sync is unconditional"
+    );
+
+    let step_start = src
+        .find("fn run_narrow_decode_step(")
+        .expect("run_narrow_decode_step present");
+    let step_end = src[step_start..]
+        .find("fn collect_narrow_cohort_stage_data")
+        .expect("collect_narrow_cohort_stage_data follows run_narrow_decode_step");
+    let step_body = &src[step_start..step_start + step_end];
+    assert!(
+        step_body.contains("take_for_slot(lane.slot)"),
+        "ready loop must consume narrow_header_ahead token for lane.slot"
+    );
+    assert!(
+        step_body.contains("owner header ahead slots must match ready lane order and slots"),
+        "ready loop must assert owner_header_slots matches ready lane order"
+    );
+    let read_start = step_body
+        .find("read_record_header_on_stream_or_ahead(")
+        .expect("read_record_header_on_stream_or_ahead call");
+    let read_end = step_body[read_start..]
+        .find(")?;")
+        .expect("read_record_header_on_stream_or_ahead call terminator");
+    let read_call = &step_body[read_start..read_start + read_end];
+    assert!(
+        !read_call.contains("None"),
+        "narrow decode ready loop must not pass ahead=None: {read_call}"
+    );
+
+    let stage_start = step_start + step_end;
+    let stage_body = &src[stage_start..launch_start];
+    assert!(
+        stage_body.contains("narrow header ahead slot must equal the staged narrow_slot"),
+        "collect_narrow_cohort_stage_data must guard lane.slot == item.narrow_slot"
+    );
+}
+
+#[test]
+fn narrow_header_ahead_batch_makes_one_copy_and_one_sync_per_round_and_leaks_on_sync_failure() {
+    use std::collections::HashMap;
+
+    struct RecordingOps {
+        payloads: HashMap<u64, Vec<u8>>,
+        batch_calls: usize,
+        copies: usize,
+        syncs: usize,
+        recorded: Vec<(u64, u64, usize)>,
+        fail_batch: bool,
+    }
+
+    impl PinnedD2hOps for RecordingOps {
+        fn copy_dtoh_async(&mut self, stream: u64, dst: &mut [u8], src: u64) -> Result<()> {
+            let payload = self
+                .payloads
+                .get(&src)
+                .expect("payload seeded for test src");
+            dst.copy_from_slice(&payload[..dst.len()]);
+            self.copies += 1;
+            self.recorded.push((stream, src, dst.len()));
+            Ok(())
+        }
+
+        fn copy_dtoh_batch_async(
+            &mut self,
+            stream: u64,
+            dst: &mut [u8],
+            copies: &[(usize, u64, usize)],
+        ) -> Result<()> {
+            self.batch_calls += 1;
+            if self.fail_batch {
+                anyhow::bail!("injected batch D2H error");
+            }
+            for &(off, src, len) in copies {
+                let payload = self
+                    .payloads
+                    .get(&src)
+                    .expect("payload seeded for batch src");
+                dst[off..off + len].copy_from_slice(&payload[..len]);
+                self.copies += 1;
+                self.recorded.push((stream, src, len));
+            }
+            Ok(())
+        }
+
+        fn event_record(&mut self, _event: u64, _stream: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn event_sync(&mut self, _event: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn stream_sync(&mut self, _stream: u64) -> Result<()> {
+            self.syncs += 1;
+            Ok(())
+        }
+    }
+
+    let encode_header = |h: ember_core::completion::RecordHeader| -> Vec<u8> {
+        let mut raw = [0u8; 64];
+        for (i, w) in [
+            h.generation,
+            h.sequence,
+            h.consumed,
+            h.generated,
+            h.sampled,
+            h.status,
+            h.error,
+            h.reserved,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            raw[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        raw.to_vec()
+    };
+
+    let expected1 = ember_core::completion::RecordHeader {
+        generation: 7,
+        sequence: 42,
+        consumed: 16,
+        generated: 17,
+        sampled: 1234,
+        status: 1,
+        error: 0,
+        reserved: 0,
+    };
+    let expected2 = ember_core::completion::RecordHeader {
+        generation: 9,
+        sequence: 42,
+        consumed: 32,
+        generated: 33,
+        sampled: 5678,
+        status: 2,
+        error: 0,
+        reserved: 0,
+    };
+    let layout = ember_core::completion::RecordLayout::from_shape(&[8]).unwrap();
+    let mut payloads = HashMap::new();
+    payloads.insert(0x8000, encode_header(expected1));
+    payloads.insert(0x9000, encode_header(expected2));
+
+    let mut ops = RecordingOps {
+        payloads: payloads.clone(),
+        batch_calls: 0,
+        copies: 0,
+        syncs: 0,
+        recorded: Vec::new(),
+        fail_batch: false,
+    };
+
+    // Empty and mapped-host (`None`) rounds allocate zero slabs and enqueue zero copies.
+    let mut ahead = NarrowHeaderAhead::default();
+    assert_eq!(ahead.enqueue_with(&mut ops, 7, &[]), 0);
+    ahead.passed(true);
+    assert_eq!(ahead.enqueue_with(&mut ops, 7, &[(7, None)]), 0);
+    ahead.passed(true);
+    assert!(ahead.take_for_slot(7).is_none());
+    assert_eq!(
+        (
+            ops.batch_calls,
+            ops.copies,
+            ops.syncs,
+            ahead.slab_allocations_for_test()
+        ),
+        (0, 0, 0, 0)
+    );
+
+    if Pinned::new(64).is_err() {
+        return;
+    }
+
+    // 1. M=2 ready owner lanes: 1 shared slab alloc, 1 batch D2H (2 copies), 0 syncs in enqueue.
+    let n = ahead.enqueue_with(
+        &mut ops,
+        7,
+        &[(10, Some((0x8000, 64))), (11, Some((0x9000, 64)))],
+    );
+    assert_eq!(n, 2);
+    assert_eq!(
+        (
+            ops.batch_calls,
+            ops.copies,
+            ops.syncs,
+            ahead.slab_allocations_for_test()
+        ),
+        (1, 2, 0, 1)
+    );
+    assert_eq!(ops.recorded, vec![(7, 0x8000, 64), (7, 0x9000, 64)]);
+    // While in flight, tokens must not be handed out.
+    assert!(ahead.take_for_slot(10).is_none());
+
+    // Single graph sync settles both lanes with zero recopies.
+    ops.stream_sync(7).unwrap();
+    ahead.passed(true);
+    for (slot, want) in [(10i64, expected1), (11i64, expected2)] {
+        let (tok, slab) = ahead.take_for_slot(slot).expect("synced slot token");
+        assert_eq!(tok.site, Site::CompletionHeader);
+        let offset = settle_ahead_slot_at(Site::CompletionHeader, slab, tok.offset, 64, |_| {
+            anyhow::bail!("ahead landed; recopy must not run")
+        })
+        .unwrap();
+        let bytes = &slab.as_ref().unwrap().as_slice()[offset..offset + 64];
+        assert_eq!(
+            ember_core::completion::read_header(bytes, &layout, 0, 0).unwrap(),
+            want
+        );
+        // Consumed once: a second take returns None.
+        assert!(ahead.take_for_slot(slot).is_none());
+    }
+    assert!(ahead.take_for_slot(99).is_none());
+    assert_eq!((ops.batch_calls, ops.copies, ops.syncs), (1, 2, 1));
+
+    // 2. Round 2 with different slots + mapped-host lane (None) reuses the same single slab.
+    let n2 = ahead.enqueue_with(&mut ops, 7, &[(20, Some((0x8000, 64))), (21, None)]);
+    assert_eq!(n2, 1);
+    assert_eq!(ahead.slab_allocations_for_test(), 1);
+    ops.stream_sync(7).unwrap();
+    ahead.passed(true);
+    assert!(ahead.take_for_slot(21).is_none());
+    let (tok20, slab20) = ahead.take_for_slot(20).expect("slot 20 token");
+    let off20 = settle_ahead_slot_at(Site::CompletionHeader, slab20, tok20.offset, 64, |_| {
+        anyhow::bail!("ahead landed")
+    })
+    .unwrap();
+    assert_eq!(
+        ember_core::completion::read_header(
+            &slab20.as_ref().unwrap().as_slice()[off20..off20 + 64],
+            &layout,
+            0,
+            0
+        )
+        .unwrap(),
+        expected1
+    );
+
+    // 3. Base `ahead = None` comparison: graph sync + per-lane settle_stream_with pays 2 syncs.
+    let mut base_ops = RecordingOps {
+        payloads: payloads.clone(),
+        batch_calls: 0,
+        copies: 0,
+        syncs: 0,
+        recorded: Vec::new(),
+        fail_batch: false,
+    };
+    base_ops.stream_sync(7).unwrap();
+    let mut base_arena = Some(Pinned::new(4096).unwrap());
+    settle_stream_with(
+        &mut base_ops,
+        Site::CompletionHeader,
+        7,
+        &mut base_arena,
+        64,
+        0x8000,
+    )
+    .unwrap();
+    assert_eq!((base_ops.copies, base_ops.syncs), (1, 2));
+
+    // 4. Batch copy failure arms in_flight conservatively, clears tokens, and recovers after sync.
+    ops.fail_batch = true;
+    assert_eq!(
+        ahead.enqueue_with(&mut ops, 7, &[(30, Some((0x8000, 64)))]),
+        0
+    );
+    assert!(ahead.take_for_slot(30).is_none());
+    ops.stream_sync(7).unwrap();
+    ahead.passed(true);
+    assert_eq!(ahead.leaked_arenas_for_test(), 0);
+    ops.fail_batch = false;
+
+    // 5. Failed graph sync (`passed(false)`) forgets the single slab (#563), clears tokens,
+    //    and leaves the guard clean for a fresh round without double-free on drop.
+    assert_eq!(
+        ahead.enqueue_with(
+            &mut ops,
+            7,
+            &[(10, Some((0x8000, 64))), (11, Some((0x9000, 64)))]
+        ),
+        2
+    );
+    ahead.passed(false);
+    assert_eq!(ahead.leaked_arenas_for_test(), 1);
+    assert!(ahead.take_for_slot(10).is_none());
+    assert!(ahead.take_for_slot(11).is_none());
+
+    // Subsequent round re-allocates a fresh slab and settles normally.
+    assert_eq!(
+        ahead.enqueue_with(&mut ops, 7, &[(40, Some((0x9000, 64)))]),
+        1
+    );
+    assert_eq!(ahead.slab_allocations_for_test(), 2);
+    ops.stream_sync(7).unwrap();
+    ahead.passed(true);
+    assert!(ahead.take_for_slot(40).is_some());
+    drop(ahead);
+}

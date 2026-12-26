@@ -32,6 +32,159 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static WAVE_MUX_WAIT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn reset_wave_mux_wait_scans() {
+    WAVE_MUX_WAIT_SCANS.with(|c| c.set(0));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn wave_mux_wait_scans() -> usize {
+    WAVE_MUX_WAIT_SCANS.with(std::cell::Cell::get)
+}
+
+#[cfg(unix)]
+#[inline]
+fn note_wave_mux_wait_scans(n: usize) {
+    #[cfg(all(test, target_os = "linux"))]
+    WAVE_MUX_WAIT_SCANS.with(|c| c.set(c.get().saturating_add(n)));
+    #[cfg(not(all(test, target_os = "linux")))]
+    let _ = n;
+}
+
+#[cfg(target_os = "linux")]
+const WAVE_EPOLL_BATCH: usize = 256;
+
+#[cfg(target_os = "linux")]
+fn create_wave_epoll() -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `epoll_create1` takes plain integer flags and returns a new owned fd or -1.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd >= 0` is a freshly created file descriptor owned by this scope.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn wave_epoll_add(
+    epfd: std::os::fd::RawFd,
+    fd: std::os::fd::RawFd,
+    events: u32,
+    token: u64,
+) -> bool {
+    let mut ev = libc::epoll_event { events, u64: token };
+    // SAFETY: `ev` is an initialized `epoll_event` and `epfd`/`fd` are live open descriptors.
+    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) } == 0 {
+        return true;
+    }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+        // SAFETY: `fd` is already registered on `epfd`; update its event mask and token.
+        return unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, &mut ev) } == 0;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn wave_epoll_del(epfd: std::os::fd::RawFd, fd: std::os::fd::RawFd) {
+    // SAFETY: deleting an fd registered on `epfd`; Linux ignores the event pointer on DEL.
+    unsafe {
+        libc::epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+    }
+}
+
+/// Fixed-size intrusive doubly-linked LRU tracking open lanes ordered by
+/// monotonic `last_progress` in O(1) without per-wakeup heap allocations.
+#[cfg(target_os = "linux")]
+struct ProgressLru {
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    in_list: Vec<bool>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl ProgressLru {
+    const NONE: usize = usize::MAX;
+
+    fn new(n: usize) -> Self {
+        if n == 0 {
+            return Self {
+                prev: Vec::new(),
+                next: Vec::new(),
+                in_list: Vec::new(),
+                head: Self::NONE,
+                tail: Self::NONE,
+                len: 0,
+            };
+        }
+        let mut prev = Vec::with_capacity(n);
+        let mut next = Vec::with_capacity(n);
+        for i in 0..n {
+            prev.push(if i == 0 { Self::NONE } else { i - 1 });
+            next.push(if i + 1 == n { Self::NONE } else { i + 1 });
+        }
+        Self {
+            prev,
+            next,
+            in_list: vec![true; n],
+            head: 0,
+            tail: n - 1,
+            len: n,
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, i: usize) {
+        if !self.in_list[i] {
+            return;
+        }
+        self.in_list[i] = false;
+        let p = self.prev[i];
+        let n = self.next[i];
+        if p != Self::NONE {
+            self.next[p] = n;
+        } else {
+            self.head = n;
+        }
+        if n != Self::NONE {
+            self.prev[n] = p;
+        } else {
+            self.tail = p;
+        }
+        self.prev[i] = Self::NONE;
+        self.next[i] = Self::NONE;
+        self.len -= 1;
+    }
+
+    #[inline]
+    fn move_to_back(&mut self, i: usize) {
+        if !self.in_list[i] || self.tail == i {
+            return;
+        }
+        let p = self.prev[i];
+        let n = self.next[i];
+        if p != Self::NONE {
+            self.next[p] = n;
+        } else {
+            self.head = n;
+        }
+        self.prev[n] = p;
+        let old_tail = self.tail;
+        self.next[old_tail] = i;
+        self.prev[i] = old_tail;
+        self.next[i] = Self::NONE;
+        self.tail = i;
+    }
+}
+
 /// The continuous form of [`send_wave`]: always tag the wave (even a one-lane
 /// cohort must reach `take_queued_wave` on the rank), and treat a canceled
 /// lane's missing response as absence rather than a rank failure.
@@ -248,9 +401,156 @@ fn read_wave_streams_poll(
         });
     }
     let mut out: Vec<Option<Response>> = (0..states.len()).map(|_| None).collect();
+    if states.is_empty() {
+        return Ok(out);
+    }
+    let mut chunk = [0u8; 32 * 1024];
+
+    #[cfg(target_os = "linux")]
+    if let Some(epfd) = create_wave_epoll() {
+        let epfd_raw = epfd.as_raw_fd();
+        let mut all_added = true;
+        for (lane, state) in states.iter().enumerate() {
+            if let Some(ref stream) = state.stream {
+                if !wave_epoll_add(
+                    epfd_raw,
+                    stream.as_raw_fd(),
+                    libc::EPOLLIN as u32,
+                    lane as u64,
+                ) {
+                    all_added = false;
+                    break;
+                }
+            }
+        }
+        if all_added {
+            let mut lru = ProgressLru::new(states.len());
+            let mut events = vec![
+                libc::epoll_event { events: 0, u64: 0 };
+                states.len().clamp(1, WAVE_EPOLL_BATCH)
+            ];
+            while lru.len > 0 {
+                let now = Instant::now();
+                while lru.head != ProgressLru::NONE {
+                    let head = lru.head;
+                    let elapsed = now.saturating_duration_since(states[head].last_progress);
+                    if elapsed < read_timeout {
+                        break;
+                    }
+                    if let Some(ref stream) = states[head].stream {
+                        wave_epoll_del(epfd_raw, stream.as_raw_fd());
+                    }
+                    states[head].stream = None;
+                    lru.remove(head);
+                    if is_canceled(head) {
+                        out[head] = None;
+                        continue;
+                    }
+                    return Err(format!("read from rank port {port}: timed out"));
+                }
+                if lru.len == 0 {
+                    break;
+                }
+                let head = lru.head;
+                let elapsed = now.saturating_duration_since(states[head].last_progress);
+                let rem = read_timeout.saturating_sub(elapsed);
+                let timeout_ms: libc::c_int =
+                    rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: `epfd_raw` is an open epoll fd owned by `epfd`, and
+                // `events` is a live writable buffer of `events.len()` entries.
+                let ready = unsafe {
+                    libc::epoll_wait(
+                        epfd_raw,
+                        events.as_mut_ptr(),
+                        events.len() as libc::c_int,
+                        timeout_ms,
+                    )
+                };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("read from rank port {port}: {err}"));
+                }
+                if ready == 0 {
+                    continue;
+                }
+                note_wave_mux_wait_scans(ready as usize);
+
+                let read_at = Instant::now();
+                for ev in &events[..(ready as usize)] {
+                    let lane = ev.u64 as usize;
+                    // Cap reads per wakeup (up to 512 KiB/lane) so one fast lane
+                    // cannot starve sibling lanes sharing the same loop.
+                    for _ in 0..16 {
+                        let read_res = match states[lane].stream.as_mut() {
+                            Some(stream) => stream.read(&mut chunk),
+                            None => break,
+                        };
+                        match read_res {
+                            Ok(0) => {
+                                if let Some(ref stream) = states[lane].stream {
+                                    wave_epoll_del(epfd_raw, stream.as_raw_fd());
+                                }
+                                states[lane].stream = None;
+                                lru.remove(lane);
+                                let raw = std::mem::take(&mut states[lane].raw);
+                                match parse_response(raw) {
+                                    Ok(response) => out[lane] = Some(response),
+                                    Err(_) if is_canceled(lane) => out[lane] = None,
+                                    Err(error) => return Err(format!("rank port {port}: {error}")),
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let state = &mut states[lane];
+                                state.last_progress = read_at;
+                                lru.move_to_back(lane);
+                                state.raw.extend_from_slice(&chunk[..n]);
+                                if !state.header_seen {
+                                    if let Some(rel) =
+                                        find_header_end(&state.raw[state.scan_from..])
+                                    {
+                                        let header_end = state.scan_from + rel;
+                                        state.header_seen = true;
+                                        if let Some(body_len) =
+                                            declared_response_body_len(&state.raw[..header_end])
+                                        {
+                                            let need = (header_end + 4).saturating_add(body_len);
+                                            if need > state.raw.len() {
+                                                state.raw.reserve(need - state.raw.len());
+                                            }
+                                        }
+                                    } else {
+                                        state.scan_from = state.raw.len().saturating_sub(3);
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(error) => {
+                                if let Some(ref stream) = states[lane].stream {
+                                    wave_epoll_del(epfd_raw, stream.as_raw_fd());
+                                }
+                                states[lane].stream = None;
+                                lru.remove(lane);
+                                if is_canceled(lane) {
+                                    out[lane] = None;
+                                    break;
+                                }
+                                return Err(format!("read from rank port {port}: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(states.len());
     let mut active_lanes: Vec<usize> = Vec::with_capacity(states.len());
-    let mut chunk = vec![0u8; 32 * 1024];
 
     loop {
         let now = Instant::now();
@@ -309,6 +609,7 @@ fn read_wave_streams_poll(
         if ready == 0 {
             continue;
         }
+        note_wave_mux_wait_scans(pollfds.len());
 
         let read_at = Instant::now();
         for (pfd, &lane) in pollfds.iter().zip(active_lanes.iter()) {
@@ -647,8 +948,10 @@ pub(super) fn dispatch_stream_wave(
     {
         stream_wave_with_relays(&mut lanes, ports, world, |lanes, lane_streams, commits| {
             let publish = vec![true; lanes.len()];
-            let mut clients: Vec<Option<&mut ClientStream>> =
-                lanes.iter_mut().map(|lane| Some(&mut *lane.client)).collect();
+            let mut clients: Vec<Option<&mut ClientStream>> = lanes
+                .iter_mut()
+                .map(|lane| Some(&mut *lane.client))
+                .collect();
             let mut relays: Vec<Option<LaneRelay>> = (0..clients.len()).map(|_| None).collect();
             relay_wave_poll_clients(
                 lane_streams,
@@ -694,7 +997,13 @@ pub(super) fn stream_wave<W: Write + Send>(
         if lanes.len() == 1 {
             let mut lane_streams = lane_streams;
             let streams = lane_streams.pop().unwrap_or_default();
-            return vec![relay_lane(streams, ports, commits[0], true, lanes[0].client)];
+            return vec![relay_lane(
+                streams,
+                ports,
+                commits[0],
+                true,
+                lanes[0].client,
+            )];
         }
         std::thread::scope(|scope| {
             let handles: Vec<_> = lanes
@@ -1739,6 +2048,10 @@ struct WaveRankRead {
     error: Option<(usize, String)>,
     timeout: Option<Duration>,
     last_progress: Instant,
+    #[cfg(target_os = "linux")]
+    epoll_registered: bool,
+    #[cfg(target_os = "linux")]
+    timer_armed: bool,
 }
 
 #[cfg(unix)]
@@ -1758,6 +2071,10 @@ struct WaveLaneState {
     stalled_since: Option<Instant>,
     eof_tail_flushed: bool,
     completed: bool,
+    #[cfg(target_os = "linux")]
+    client_out_registered: bool,
+    #[cfg(target_os = "linux")]
+    write_timer_armed: bool,
 }
 
 #[cfg(unix)]
@@ -1879,6 +2196,671 @@ pub(super) fn relay_wave_poll_clients<'c>(
 }
 
 #[cfg(unix)]
+fn try_complete_wave_lane<'c>(
+    lane_idx: usize,
+    lane: &mut WaveLaneState,
+    client_slot: &mut Option<&'c mut ClientStream>,
+    ports_len: usize,
+    at: Instant,
+    on_complete: &mut dyn FnMut(usize, &'c mut ClientStream, LaneRelay),
+) -> bool {
+    if lane.completed {
+        return false;
+    }
+    if !lane.broken {
+        if lane.states.iter().any(|s| s.stream.is_some()) || lane.has_pending_client_write() {
+            return false;
+        }
+        if !lane.eof_tail_flushed {
+            lane.eof_tail_flushed = true;
+            if let Some(commit) = lane.commit {
+                let pending = &lane.states[0].raw[lane.pending_start..];
+                if commit == StreamCommit::Responses && !lane.commit_seen {
+                    lane.held_commit.clear();
+                } else if lane.states[0].error.is_none()
+                    && lane.started
+                    && !lane.broken
+                    && !lane.commit_seen
+                    && !pending.is_empty()
+                {
+                    if commit.could_close(pending) {
+                        lane.held_commit = pending.to_vec();
+                    } else if let Some(client) = client_slot.as_deref_mut() {
+                        let mut writer = NonBlockingClientWriter {
+                            client,
+                            pending: &mut lane.client_pending,
+                            pending_off: &mut lane.client_pending_off,
+                            stalled_since: &mut lane.stalled_since,
+                            publish: lane.publish,
+                            now: at,
+                        };
+                        if !write_client(&mut writer, pending) {
+                            lane.mark_broken();
+                        }
+                    }
+                }
+            }
+            if !lane.broken && lane.has_pending_client_write() {
+                return false;
+            }
+        }
+    }
+    lane.completed = true;
+    let relay = lane.finalize_relay(ports_len);
+    if let Some(client) = client_slot.take() {
+        on_complete(lane_idx, client, relay);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+const CLIENT_OUT_TAG: u64 = 1u64 << 63;
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn encode_rank_token(lane: usize, rank: usize, ports_len: usize) -> u64 {
+    (lane * ports_len + rank) as u64
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn encode_client_token(lane: usize) -> u64 {
+    CLIENT_OUT_TAG | (lane as u64)
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn deadline_after(now: Instant, rem: Duration) -> Option<Instant> {
+    now.checked_add(rem)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeadlineTarget {
+    ClientOut { lane: usize },
+    Rank { lane: usize, rank: usize },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct WaveEpollCtx {
+    epfd: std::os::fd::RawFd,
+    ports_len: usize,
+    write_timeout: Duration,
+}
+
+#[cfg(target_os = "linux")]
+fn unregister_lane_fds(
+    epfd: std::os::fd::RawFd,
+    lane: &mut WaveLaneState,
+    client_fd: Option<std::os::fd::RawFd>,
+) {
+    use std::os::fd::AsRawFd;
+
+    if lane.client_out_registered {
+        if let Some(fd) = client_fd {
+            wave_epoll_del(epfd, fd);
+        }
+        lane.client_out_registered = false;
+    }
+    for state in &mut lane.states {
+        if state.epoll_registered {
+            if let Some(ref stream) = state.stream {
+                wave_epoll_del(epfd, stream.as_raw_fd());
+            }
+            state.epoll_registered = false;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn close_rank_stream(epfd: std::os::fd::RawFd, state: &mut WaveRankRead) {
+    use std::os::fd::AsRawFd;
+
+    if state.epoll_registered {
+        if let Some(ref stream) = state.stream {
+            wave_epoll_del(epfd, stream.as_raw_fd());
+        }
+        state.epoll_registered = false;
+    }
+    state.stream = None;
+}
+
+#[cfg(target_os = "linux")]
+fn sync_lane_epoll(
+    ctx: WaveEpollCtx,
+    lane_idx: usize,
+    lane: &mut WaveLaneState,
+    client_fd: Option<std::os::fd::RawFd>,
+    now: Instant,
+    timers: &mut std::collections::BinaryHeap<std::cmp::Reverse<(Instant, DeadlineTarget)>>,
+) -> bool {
+    use std::cmp::Reverse;
+    use std::os::fd::AsRawFd;
+
+    if lane.completed || lane.broken {
+        unregister_lane_fds(ctx.epfd, lane, client_fd);
+        return true;
+    }
+    let backpressured = lane.has_pending_client_write();
+    if backpressured && !lane.client_out_registered {
+        let Some(fd) = client_fd else {
+            return false;
+        };
+        if !wave_epoll_add(
+            ctx.epfd,
+            fd,
+            libc::EPOLLOUT as u32,
+            encode_client_token(lane_idx),
+        ) {
+            return false;
+        }
+        lane.client_out_registered = true;
+        if !lane.write_timer_armed {
+            let elapsed = lane
+                .stalled_since
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+            if let Some(deadline) = deadline_after(now, ctx.write_timeout.saturating_sub(elapsed)) {
+                timers.push(Reverse((
+                    deadline,
+                    DeadlineTarget::ClientOut { lane: lane_idx },
+                )));
+                lane.write_timer_armed = true;
+            }
+        }
+    } else if !backpressured && lane.client_out_registered {
+        if let Some(fd) = client_fd {
+            wave_epoll_del(ctx.epfd, fd);
+        }
+        lane.client_out_registered = false;
+    }
+
+    for (rank, state) in lane.states.iter_mut().enumerate() {
+        let want_in = state.stream.is_some() && !(rank == 0 && backpressured);
+        if want_in && !state.epoll_registered {
+            let fd = state
+                .stream
+                .as_ref()
+                .expect("want_in implies open stream")
+                .as_raw_fd();
+            if wave_epoll_add(
+                ctx.epfd,
+                fd,
+                libc::EPOLLIN as u32,
+                encode_rank_token(lane_idx, rank, ctx.ports_len),
+            ) {
+                state.epoll_registered = true;
+                if let Some(timeout) = state.timeout {
+                    if !state.timer_armed {
+                        let elapsed = now.saturating_duration_since(state.last_progress);
+                        if let Some(deadline) = deadline_after(now, timeout.saturating_sub(elapsed))
+                        {
+                            timers.push(Reverse((
+                                deadline,
+                                DeadlineTarget::Rank {
+                                    lane: lane_idx,
+                                    rank,
+                                },
+                            )));
+                            state.timer_armed = true;
+                        }
+                    }
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if state.error.is_none() {
+                    state.error =
+                        Some((rank, format!("read from rank port {}: {err}", state.port)));
+                }
+                state.stream = None;
+            }
+        } else if !want_in && state.epoll_registered {
+            if let Some(ref stream) = state.stream {
+                wave_epoll_del(ctx.epfd, stream.as_raw_fd());
+            }
+            state.epoll_registered = false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn finish_or_sync_lane<'c>(
+    ctx: WaveEpollCtx,
+    lane_idx: usize,
+    lane: &mut WaveLaneState,
+    client_slot: &mut Option<&'c mut ClientStream>,
+    now: Instant,
+    timers: &mut std::collections::BinaryHeap<std::cmp::Reverse<(Instant, DeadlineTarget)>>,
+    on_complete: &mut dyn FnMut(usize, &'c mut ClientStream, LaneRelay),
+) -> bool {
+    let client_fd = client_slot.as_deref().and_then(ClientStream::raw_tcp_fd);
+    if !sync_lane_epoll(ctx, lane_idx, lane, client_fd, now, timers) {
+        if let Some(client) = client_slot.as_deref_mut() {
+            client.mark_capture_failed();
+        }
+        unregister_lane_fds(ctx.epfd, lane, client_fd);
+        lane.mark_broken();
+    }
+    if try_complete_wave_lane(lane_idx, lane, client_slot, ctx.ports_len, now, on_complete) {
+        return true;
+    }
+    // `try_complete_wave_lane` may have flushed an EOF tail that hit
+    // `WouldBlock` and entered client backpressure; sync again so `ClientOut`
+    // is immediately registered and its `write_timeout` armed.
+    if lane.has_pending_client_write() && !lane.client_out_registered {
+        let client_fd = client_slot.as_deref().and_then(ClientStream::raw_tcp_fd);
+        if !sync_lane_epoll(ctx, lane_idx, lane, client_fd, now, timers) {
+            if let Some(client) = client_slot.as_deref_mut() {
+                client.mark_capture_failed();
+            }
+            unregister_lane_fds(ctx.epfd, lane, client_fd);
+            lane.mark_broken();
+            return try_complete_wave_lane(
+                lane_idx,
+                lane,
+                client_slot,
+                ctx.ports_len,
+                now,
+                on_complete,
+            );
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn relay_wave_epoll_clients<'c>(
+    epfd: std::os::fd::OwnedFd,
+    lanes: &mut [WaveLaneState],
+    clients: &mut [Option<&'c mut ClientStream>],
+    ports_len: usize,
+    write_timeout: Duration,
+    active_lanes: &mut usize,
+    on_complete: &mut dyn FnMut(usize, &'c mut ClientStream, LaneRelay),
+) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use std::os::fd::AsRawFd;
+
+    let ctx = WaveEpollCtx {
+        epfd: epfd.as_raw_fd(),
+        ports_len,
+        write_timeout,
+    };
+    let startup_now = Instant::now();
+    let mut timers: BinaryHeap<Reverse<(Instant, DeadlineTarget)>> = BinaryHeap::new();
+    for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+        if lane.completed || lane.broken {
+            continue;
+        }
+        for (rank, state) in lane.states.iter_mut().enumerate() {
+            if state.stream.is_some() {
+                if let Some(timeout) = state.timeout {
+                    let elapsed = startup_now.saturating_duration_since(state.last_progress);
+                    if let Some(deadline) =
+                        deadline_after(startup_now, timeout.saturating_sub(elapsed))
+                    {
+                        timers.push(Reverse((
+                            deadline,
+                            DeadlineTarget::Rank {
+                                lane: lane_idx,
+                                rank,
+                            },
+                        )));
+                        state.timer_armed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let event_cap = lanes
+        .len()
+        .saturating_mul(ports_len.saturating_add(1))
+        .clamp(1, WAVE_EPOLL_BATCH);
+    let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; event_cap];
+    let mut chunk = [0u8; 32768];
+
+    while *active_lanes > 0 {
+        let now = Instant::now();
+        let mut min_remaining: Option<Duration> = None;
+        while let Some(&Reverse((deadline, target))) = timers.peek() {
+            match target {
+                DeadlineTarget::ClientOut { lane: lane_idx } => {
+                    let lane = &mut lanes[lane_idx];
+                    if lane.completed || lane.broken || !lane.has_pending_client_write() {
+                        timers.pop();
+                        lane.write_timer_armed = false;
+                        continue;
+                    }
+                    if deadline > now {
+                        min_remaining = Some(deadline.saturating_duration_since(now));
+                        break;
+                    }
+                    timers.pop();
+                    lane.write_timer_armed = false;
+                    let elapsed = lane
+                        .stalled_since
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                    if elapsed >= ctx.write_timeout {
+                        let client_fd = clients[lane_idx]
+                            .as_deref()
+                            .and_then(ClientStream::raw_tcp_fd);
+                        if let Some(client) = clients[lane_idx].as_deref_mut() {
+                            client.mark_capture_failed();
+                        }
+                        unregister_lane_fds(ctx.epfd, lane, client_fd);
+                        lane.mark_broken();
+                        if try_complete_wave_lane(
+                            lane_idx,
+                            lane,
+                            &mut clients[lane_idx],
+                            ctx.ports_len,
+                            now,
+                            on_complete,
+                        ) {
+                            *active_lanes -= 1;
+                        }
+                    } else if let Some(next_deadline) =
+                        deadline_after(now, ctx.write_timeout - elapsed)
+                    {
+                        timers.push(Reverse((next_deadline, target)));
+                        lane.write_timer_armed = true;
+                    }
+                }
+                DeadlineTarget::Rank {
+                    lane: lane_idx,
+                    rank,
+                } => {
+                    let lane = &mut lanes[lane_idx];
+                    let is_stale = lane.completed
+                        || lane.broken
+                        || (rank == 0 && lane.has_pending_client_write())
+                        || lane
+                            .states
+                            .get(rank)
+                            .is_none_or(|s| s.stream.is_none() || s.timeout.is_none());
+                    if is_stale {
+                        timers.pop();
+                        if let Some(state) = lane.states.get_mut(rank) {
+                            state.timer_armed = false;
+                        }
+                        continue;
+                    }
+                    if deadline > now {
+                        min_remaining = Some(deadline.saturating_duration_since(now));
+                        break;
+                    }
+                    timers.pop();
+                    let state = &mut lane.states[rank];
+                    state.timer_armed = false;
+                    let timeout = state.timeout.expect("checked above");
+                    let elapsed = now.saturating_duration_since(state.last_progress);
+                    if elapsed >= timeout {
+                        let e = std::io::Error::from(std::io::ErrorKind::TimedOut);
+                        state.error =
+                            Some((rank, format!("read from rank port {}: {e}", state.port)));
+                        close_rank_stream(ctx.epfd, state);
+                        if finish_or_sync_lane(
+                            ctx,
+                            lane_idx,
+                            lane,
+                            &mut clients[lane_idx],
+                            now,
+                            &mut timers,
+                            on_complete,
+                        ) {
+                            *active_lanes -= 1;
+                        }
+                    } else if let Some(next_deadline) = deadline_after(now, timeout - elapsed) {
+                        timers.push(Reverse((next_deadline, target)));
+                        state.timer_armed = true;
+                    }
+                }
+            }
+        }
+
+        if *active_lanes == 0 {
+            break;
+        }
+
+        let timeout_ms: libc::c_int = match min_remaining {
+            None => -1,
+            Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+        };
+
+        // SAFETY: `ctx.epfd` is an open epoll fd owned by `epfd`, and `events`
+        // is a live writable buffer of `events.len()` entries.
+        let ready = unsafe {
+            libc::epoll_wait(
+                ctx.epfd,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let fail_at = Instant::now();
+            for (lane_idx, (lane, client_slot)) in
+                lanes.iter_mut().zip(clients.iter_mut()).enumerate()
+            {
+                if lane.completed {
+                    continue;
+                }
+                let client_fd = client_slot.as_deref().and_then(ClientStream::raw_tcp_fd);
+                unregister_lane_fds(ctx.epfd, lane, client_fd);
+                for (rank, state) in lane.states.iter_mut().enumerate() {
+                    if state.stream.take().is_some() && state.error.is_none() {
+                        state.error =
+                            Some((rank, format!("read from rank port {}: {err}", state.port)));
+                    }
+                }
+                if lane.has_pending_client_write() {
+                    if let Some(client) = client_slot.as_deref_mut() {
+                        client.mark_capture_failed();
+                    }
+                    lane.mark_broken();
+                }
+                if try_complete_wave_lane(
+                    lane_idx,
+                    lane,
+                    client_slot,
+                    ctx.ports_len,
+                    fail_at,
+                    on_complete,
+                ) {
+                    *active_lanes -= 1;
+                }
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        note_wave_mux_wait_scans(ready as usize);
+
+        let read_at = Instant::now();
+        for ev in &events[..(ready as usize)] {
+            let token = ev.u64;
+            if (token & CLIENT_OUT_TAG) != 0 {
+                let lane_idx = (token & !CLIENT_OUT_TAG) as usize;
+                let lane = &mut lanes[lane_idx];
+                if lane.completed || lane.broken {
+                    continue;
+                }
+                let client_fd = clients[lane_idx]
+                    .as_deref()
+                    .and_then(ClientStream::raw_tcp_fd);
+                if let Some(client) = clients[lane_idx].as_deref_mut() {
+                    while lane.client_pending_off < lane.client_pending.len() {
+                        match client
+                            .write_nonblocking(&lane.client_pending[lane.client_pending_off..])
+                        {
+                            Ok(0) => {
+                                client.mark_capture_failed();
+                                unregister_lane_fds(ctx.epfd, lane, client_fd);
+                                lane.mark_broken();
+                                break;
+                            }
+                            Ok(n) => {
+                                lane.client_pending_off += n;
+                                lane.stalled_since = Some(read_at);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                unregister_lane_fds(ctx.epfd, lane, client_fd);
+                                lane.mark_broken();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !lane.broken && !lane.has_pending_client_write() {
+                    lane.client_pending.clear();
+                    lane.client_pending_off = 0;
+                    lane.stalled_since = None;
+                    if let Some(rank0) = lane.states.first_mut() {
+                        rank0.last_progress = read_at;
+                    }
+                }
+                if finish_or_sync_lane(
+                    ctx,
+                    lane_idx,
+                    lane,
+                    &mut clients[lane_idx],
+                    read_at,
+                    &mut timers,
+                    on_complete,
+                ) {
+                    *active_lanes -= 1;
+                }
+            } else {
+                let packed = token as usize;
+                let lane_idx = packed / ctx.ports_len;
+                let rank = packed % ctx.ports_len;
+                let lane = &mut lanes[lane_idx];
+                if lane.completed || lane.broken {
+                    continue;
+                }
+                let client_fd = clients[lane_idx]
+                    .as_deref()
+                    .and_then(ClientStream::raw_tcp_fd);
+                if let Some(client) = clients[lane_idx].as_deref_mut() {
+                    for _ in 0..8 {
+                        if rank == 0 && lane.has_pending_client_write() {
+                            break;
+                        }
+                        let read_res = match lane.states[rank].stream.as_mut() {
+                            Some(stream) => stream.read(&mut chunk),
+                            None => break,
+                        };
+                        match read_res {
+                            Ok(0) => {
+                                close_rank_stream(ctx.epfd, &mut lane.states[rank]);
+                                break;
+                            }
+                            Ok(n) => {
+                                let state = &mut lane.states[rank];
+                                state.last_progress = read_at;
+                                state.raw.extend_from_slice(&chunk[..n]);
+                                if rank == 0 {
+                                    if let Some(commit) = lane.commit {
+                                        if !lane.header_done {
+                                            if let Some(end) = find_header_end(&state.raw) {
+                                                lane.header_done = true;
+                                                let head =
+                                                    String::from_utf8_lossy(&state.raw[..end]);
+                                                if head.starts_with("HTTP/1.1 200")
+                                                    && header_is_event_stream(&head)
+                                                {
+                                                    let mut writer = NonBlockingClientWriter {
+                                                        client,
+                                                        pending: &mut lane.client_pending,
+                                                        pending_off: &mut lane.client_pending_off,
+                                                        stalled_since: &mut lane.stalled_since,
+                                                        publish: lane.publish,
+                                                        now: read_at,
+                                                    };
+                                                    if write_client(
+                                                        &mut writer,
+                                                        &state.raw[..end + 4],
+                                                    ) {
+                                                        lane.started = true;
+                                                    } else {
+                                                        lane.broken = true;
+                                                    }
+                                                }
+                                                lane.pending_start = end + 4;
+                                            }
+                                        }
+                                        if lane.started && !lane.broken {
+                                            let mut writer = NonBlockingClientWriter {
+                                                client,
+                                                pending: &mut lane.client_pending,
+                                                pending_off: &mut lane.client_pending_off,
+                                                stalled_since: &mut lane.stalled_since,
+                                                publish: lane.publish,
+                                                now: read_at,
+                                            };
+                                            match drain_sse_blocks(
+                                                &state.raw[lane.pending_start..],
+                                                n,
+                                                &mut writer,
+                                                commit,
+                                                &mut lane.held_commit,
+                                                &mut lane.commit_seen,
+                                                &mut lane.next_sequence,
+                                            ) {
+                                                Ok(consumed) => lane.pending_start += consumed,
+                                                Err(()) => lane.broken = true,
+                                            }
+                                        }
+                                        if lane.broken {
+                                            unregister_lane_fds(ctx.epfd, lane, client_fd);
+                                            lane.mark_broken();
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let state = &mut lane.states[rank];
+                                state.error = Some((
+                                    rank,
+                                    format!("read from rank port {}: {e}", state.port),
+                                ));
+                                close_rank_stream(ctx.epfd, state);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if finish_or_sync_lane(
+                    ctx,
+                    lane_idx,
+                    lane,
+                    &mut clients[lane_idx],
+                    read_at,
+                    &mut timers,
+                    on_complete,
+                ) {
+                    *active_lanes -= 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 fn relay_wave_poll_clients_with_write_timeout<'c>(
     lane_streams: Vec<Vec<TcpStream>>,
     ports: &[u16],
@@ -1932,6 +2914,10 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                 stalled_since: None,
                 eof_tail_flushed: true,
                 completed: true,
+                #[cfg(target_os = "linux")]
+                client_out_registered: false,
+                #[cfg(target_os = "linux")]
+                write_timer_armed: false,
             });
             continue;
         }
@@ -1956,6 +2942,10 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                     error,
                     timeout,
                     last_progress: now,
+                    #[cfg(target_os = "linux")]
+                    epoll_registered: false,
+                    #[cfg(target_os = "linux")]
+                    timer_armed: false,
                 }
             })
             .collect();
@@ -1976,74 +2966,70 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
             stalled_since: None,
             eof_tail_flushed: false,
             completed: false,
+            #[cfg(target_os = "linux")]
+            client_out_registered: false,
+            #[cfg(target_os = "linux")]
+            write_timer_armed: false,
         });
     }
 
-    let try_complete = |lane_idx: usize,
-                        lane: &mut WaveLaneState,
-                        client_slot: &mut Option<&'c mut ClientStream>,
-                        at: Instant,
-                        on_complete: &mut dyn FnMut(usize, &'c mut ClientStream, LaneRelay)|
-     -> bool {
-        if lane.completed {
-            return false;
-        }
-        if !lane.broken {
-            if lane.states.iter().any(|s| s.stream.is_some()) || lane.has_pending_client_write() {
-                return false;
-            }
-            if !lane.eof_tail_flushed {
-                lane.eof_tail_flushed = true;
-                if let Some(commit) = lane.commit {
-                    let pending = &lane.states[0].raw[lane.pending_start..];
-                    if commit == StreamCommit::Responses && !lane.commit_seen {
-                        lane.held_commit.clear();
-                    } else if lane.states[0].error.is_none()
-                        && lane.started
-                        && !lane.broken
-                        && !lane.commit_seen
-                        && !pending.is_empty()
-                    {
-                        if commit.could_close(pending) {
-                            lane.held_commit = pending.to_vec();
-                        } else if let Some(client) = client_slot.as_deref_mut() {
-                            let mut writer = NonBlockingClientWriter {
-                                client,
-                                pending: &mut lane.client_pending,
-                                pending_off: &mut lane.client_pending_off,
-                                stalled_since: &mut lane.stalled_since,
-                                publish: lane.publish,
-                                now: at,
-                            };
-                            if !write_client(&mut writer, pending) {
-                                lane.mark_broken();
-                            }
-                        }
-                    }
-                }
-                if !lane.broken && lane.has_pending_client_write() {
-                    return false;
-                }
-            }
-        }
-        lane.completed = true;
-        let relay = lane.finalize_relay(ports.len());
-        if let Some(client) = client_slot.take() {
-            on_complete(lane_idx, client, relay);
-        }
-        true
-    };
-
     // Complete any lane whose sockets all failed `set_nonblocking` at startup.
-    for lane_idx in 0..lane_count {
-        if try_complete(
+    for (lane_idx, (lane, client_slot)) in lanes.iter_mut().zip(clients.iter_mut()).enumerate() {
+        if try_complete_wave_lane(
             lane_idx,
-            &mut lanes[lane_idx],
-            &mut clients[lane_idx],
+            lane,
+            client_slot,
+            ports.len(),
             now,
             &mut on_lane_complete,
         ) {
             active_lanes -= 1;
+        }
+    }
+
+    if active_lanes == 0 {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(epfd) = create_wave_epoll() {
+        let epfd_raw = epfd.as_raw_fd();
+        let mut all_added = true;
+        'register: for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            if lane.completed || lane.broken {
+                continue;
+            }
+            for (rank, state) in lane.states.iter_mut().enumerate() {
+                if let Some(ref stream) = state.stream {
+                    if !wave_epoll_add(
+                        epfd_raw,
+                        stream.as_raw_fd(),
+                        libc::EPOLLIN as u32,
+                        encode_rank_token(lane_idx, rank, ports.len()),
+                    ) {
+                        all_added = false;
+                        break 'register;
+                    }
+                    state.epoll_registered = true;
+                }
+            }
+        }
+        if all_added {
+            relay_wave_epoll_clients(
+                epfd,
+                &mut lanes,
+                clients,
+                ports.len(),
+                write_timeout,
+                &mut active_lanes,
+                &mut on_lane_complete,
+            );
+            return;
+        }
+        for lane in &mut lanes {
+            for state in &mut lane.states {
+                state.epoll_registered = false;
+            }
         }
     }
 
@@ -2122,10 +3108,11 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                     });
                 }
             }
-            if try_complete(
+            if try_complete_wave_lane(
                 lane_idx,
                 lane,
                 &mut clients[lane_idx],
+                ports.len(),
                 now,
                 &mut on_lane_complete,
             ) {
@@ -2178,10 +3165,11 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                     }
                     lane.mark_broken();
                 }
-                let _ = try_complete(
+                let _ = try_complete_wave_lane(
                     lane_idx,
                     lane,
                     &mut clients[lane_idx],
+                    ports.len(),
                     fail_at,
                     &mut on_lane_complete,
                 );
@@ -2191,6 +3179,7 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
         if ready == 0 {
             continue;
         }
+        note_wave_mux_wait_scans(pollfds.len());
 
         let read_at = Instant::now();
         for (pfd, &target) in pollfds.iter().zip(targets.iter()) {
@@ -2234,10 +3223,11 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                             rank0.last_progress = read_at;
                         }
                     }
-                    if try_complete(
+                    if try_complete_wave_lane(
                         lane_idx,
                         lane,
                         &mut clients[lane_idx],
+                        ports.len(),
                         read_at,
                         &mut on_lane_complete,
                     ) {
@@ -2259,10 +3249,11 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                             format!("read from rank port {}: invalid descriptor", state.port),
                         ));
                         state.stream = None;
-                        if try_complete(
+                        if try_complete_wave_lane(
                             lane_idx,
                             lane,
                             &mut clients[lane_idx],
+                            ports.len(),
                             read_at,
                             &mut on_lane_complete,
                         ) {
@@ -2362,10 +3353,11 @@ fn relay_wave_poll_clients_with_write_timeout<'c>(
                             }
                         }
                     }
-                    if try_complete(
+                    if try_complete_wave_lane(
                         lane_idx,
                         lane,
                         &mut clients[lane_idx],
+                        ports.len(),
                         read_at,
                         &mut on_lane_complete,
                     ) {
@@ -2656,8 +3648,7 @@ pub(super) fn write_client<W: Write>(client: &mut W, bytes: &[u8]) -> bool {
 }
 
 pub(super) fn find_double_newline(buf: &[u8]) -> Option<usize> {
-    memchr::memchr_iter(b'\n', &buf[..buf.len().saturating_sub(1)])
-        .find(|&at| buf[at + 1] == b'\n')
+    memchr::memchr_iter(b'\n', &buf[..buf.len().saturating_sub(1)]).find(|&at| buf[at + 1] == b'\n')
 }
 
 /// Read one rank's whole response for a lane.
@@ -2743,10 +3734,7 @@ pub(super) fn is_event_stream_response(response: &Response) -> bool {
 }
 
 pub(super) fn response_status_line(raw: &[u8]) -> &[u8] {
-    let end = raw
-        .windows(2)
-        .position(|window| window == b"\r\n")
-        .unwrap_or(raw.len());
+    let end = memchr::memmem::find(raw, b"\r\n").unwrap_or(raw.len());
     &raw[..end]
 }
 
@@ -2763,15 +3751,24 @@ fn response_content_type_ascii(raw: &[u8]) -> Option<Option<&[u8]>> {
     if !head.is_ascii() {
         return None;
     }
-    for line in head.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
+    let mut start = 0usize;
+    loop {
+        let (line_end, next_start) = match memchr::memchr(b'\n', &head[start..]) {
+            Some(rel) => (start + rel, Some(start + rel + 1)),
+            None => (head.len(), None),
         };
-        let name = line[..colon].trim_ascii();
-        if name.eq_ignore_ascii_case(b"content-type") {
-            return Some(Some(line[colon + 1..].trim_ascii()));
+        let line = &head[start..line_end];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(colon) = memchr::memchr(b':', line) {
+            let name = line[..colon].trim_ascii();
+            if name.eq_ignore_ascii_case(b"content-type") {
+                return Some(Some(line[colon + 1..].trim_ascii()));
+            }
         }
+        let Some(next) = next_start else {
+            break;
+        };
+        start = next;
     }
     Some(None)
 }
@@ -2780,7 +3777,10 @@ fn response_content_type_ascii(raw: &[u8]) -> Option<Option<&[u8]>> {
 /// `Content-Type` headers, falling back to Unicode-aware [`response_content_type`]
 /// only when a non-ASCII byte is present in either response head.
 pub(super) fn response_content_types_match(a: &[u8], b: &[u8]) -> bool {
-    match (response_content_type_ascii(a), response_content_type_ascii(b)) {
+    match (
+        response_content_type_ascii(a),
+        response_content_type_ascii(b),
+    ) {
         (Some(None), Some(None)) => true,
         (Some(Some(va)), Some(Some(vb))) => va.eq_ignore_ascii_case(vb),
         (Some(_), Some(_)) => false,
@@ -2869,7 +3869,9 @@ mod poll_wave_tests {
                 body_content_prefixes: None,
             })
             .collect();
-        let stamps: Vec<String> = (0..lanes).map(|lane| format!("stamp-lane-{lane}")).collect();
+        let stamps: Vec<String> = (0..lanes)
+            .map(|lane| format!("stamp-lane-{lane}"))
+            .collect();
 
         let server = std::thread::spawn(move || {
             (0..lanes)
@@ -3037,7 +4039,10 @@ mod poll_wave_tests {
         assert_eq!(responses.len(), lanes);
         for (lane, resp) in responses.iter().enumerate() {
             assert_eq!(resp.status, 200);
-            assert_eq!(resp.body(), format!(r#"{{"reply_lane":{lane}}}"#).as_bytes());
+            assert_eq!(
+                resp.body(),
+                format!(r#"{{"reply_lane":{lane}}}"#).as_bytes()
+            );
         }
     }
 
@@ -3087,14 +4092,16 @@ mod poll_wave_tests {
             b"HTTP/1.1 200 OK\r\nX-Other: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; note=caf\xc3\xa9\r\n\r\n",
             b"HTTP/1.1 200 OK\r\n\xc2\xa0Content-Type: text/event-stream\r\n\r\n",
+            b"HTTP/1.1 200 OK\nContent-Type: application/json\r\n\r\n",
+            b"HTTP/1.1 200 OK: ok\r\nX-A: 1\r\nContent-Type: text/event-stream\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Type: text/event-stream\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\n",
             b"truncated-without-crlfcrlf",
         ];
         for &a in headers {
             if let Ok(resp) = parse_response(a.to_vec()) {
-                let oracle_sse =
-                    resp.status == 200
-                        && response_content_type(a)
-                            .is_some_and(|v| v.starts_with("text/event-stream"));
+                let oracle_sse = resp.status == 200
+                    && response_content_type(a).is_some_and(|v| v.starts_with("text/event-stream"));
                 assert_eq!(is_event_stream_response(&resp), oracle_sse);
             }
             for &b in headers {
@@ -3352,8 +4359,10 @@ mod poll_wave_tests {
                 for mut w in writers.drain(..) {
                     let _ = w.write_all(sse_head);
                     for k in 0..4 {
-                        if w.write_all(format!("data: {{\"lane\":{lane},\"k\":{k}}}\n\n").as_bytes())
-                            .is_err()
+                        if w.write_all(
+                            format!("data: {{\"lane\":{lane},\"k\":{k}}}\n\n").as_bytes(),
+                        )
+                        .is_err()
                         {
                             break;
                         }
@@ -3457,7 +4466,7 @@ mod poll_wave_tests {
             let t0 = Instant::now();
             if multiplexed {
                 let mut client_refs: Vec<Option<&mut ClientStream>> =
-            client_streams.iter_mut().map(Some).collect();
+                    client_streams.iter_mut().map(Some).collect();
                 relay_wave_poll_clients(
                     lane_streams,
                     &ports,
@@ -3527,5 +4536,313 @@ mod poll_wave_tests {
             thr_us[0],
             mux_us[0]
         );
+    }
+
+    /// Linux `epoll` wave relay scales O(ready) rather than O(L * R * wakeups)
+    /// when lanes complete in lockstep while siblings remain open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relay_wave_poll_clients_epoll_scales_o_ready_on_staggered_c64x2() {
+        const LANES: usize = 64;
+        const RANKS: usize = 2;
+        let ports = [19041u16, 19042u16];
+        let mut client_readers = Vec::with_capacity(LANES);
+        let mut client_streams = Vec::with_capacity(LANES);
+        let mut lane_streams = Vec::with_capacity(LANES);
+        let mut rank_writers: Vec<Vec<TcpStream>> = (0..LANES).map(|_| Vec::new()).collect();
+
+        for writers in &mut rank_writers {
+            let (c_read, c_write) = tcp_pair();
+            client_readers.push(c_read);
+            client_streams.push(ClientStream::tcp(c_write, true));
+            let mut per_lane = Vec::with_capacity(RANKS);
+            for _ in 0..RANKS {
+                let (r_read, r_write) = tcp_pair();
+                per_lane.push(r_read);
+                writers.push(r_write);
+            }
+            lane_streams.push(per_lane);
+        }
+
+        let (lane_done_tx, lane_done_rx) = std::sync::mpsc::channel::<usize>();
+        let rank_thread = std::thread::spawn(move || {
+            let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            // Complete lanes 0..32 strictly one at a time in lockstep while
+            // lanes 32..64 stay open, forcing >= 32 distinct wakeups.
+            for (lane, writers) in rank_writers.iter_mut().enumerate().take(32) {
+                for mut w in writers.drain(..) {
+                    w.write_all(sse_head).unwrap();
+                    w.write_all(format!("data: {{\"lane\":{lane}}}\n\n").as_bytes())
+                        .unwrap();
+                    w.write_all(b"data: [DONE]\n\n").unwrap();
+                    drop(w);
+                }
+                let completed = lane_done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("lockstep lane must complete while siblings remain open");
+                assert_eq!(completed, lane);
+            }
+            for (lane, writers) in rank_writers.iter_mut().enumerate().skip(32) {
+                for mut w in writers.drain(..) {
+                    w.write_all(sse_head).unwrap();
+                    w.write_all(format!("data: {{\"lane\":{lane}}}\n\n").as_bytes())
+                        .unwrap();
+                    w.write_all(b"data: [DONE]\n\n").unwrap();
+                    drop(w);
+                }
+            }
+        });
+
+        let commits = [Some(StreamCommit::Done); LANES];
+        let publish = [true; LANES];
+        let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+        let mut order = Vec::with_capacity(LANES);
+
+        reset_wave_mux_wait_scans();
+        relay_wave_poll_clients(
+            lane_streams,
+            &ports,
+            &commits,
+            &publish,
+            &mut client_refs,
+            |lane, client, relay| {
+                order.push(lane);
+                assert!(relay.started, "lane {lane} should have started SSE");
+                assert!(!relay.broken, "lane {lane} should not be broken");
+                assert!(relay.error.is_none(), "lane {lane}: {:?}", relay.error);
+                assert_eq!(relay.held_commit, b"data: [DONE]\n\n");
+                assert_eq!(relay.responses.len(), RANKS);
+                assert!(write_client(client, &relay.held_commit));
+                if lane < 32 {
+                    let _ = lane_done_tx.send(lane);
+                }
+            },
+        );
+        let scans = wave_mux_wait_scans();
+        rank_thread.join().unwrap();
+        drop(client_streams);
+
+        assert_eq!(order.len(), LANES);
+        assert!(
+            order[..32].iter().copied().eq(0..32),
+            "first 32 completions must preserve lockstep order: {:?}",
+            &order[..32]
+        );
+        assert!(
+            scans > 0 && scans <= LANES * RANKS * 4,
+            "expected O(ready) epoll event scans (<= {}), got {scans}",
+            LANES * RANKS * 4
+        );
+        for (lane, mut reader) in client_readers.into_iter().enumerate() {
+            let mut body = String::new();
+            reader.read_to_string(&mut body).unwrap();
+            assert!(
+                body.contains(&format!("\"lane\":{lane}")),
+                "lane {lane} body: {body}"
+            );
+            assert!(
+                body.ends_with("data: [DONE]\n\n"),
+                "lane {lane} missing [DONE]: {body}"
+            );
+        }
+    }
+
+    /// Linux `epoll` + `ProgressLru` in `read_wave_streams_poll` scales O(ready)
+    /// on staggered responses and preserves idle timeout and cancel parity.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_wave_streams_poll_epoll_o_ready_and_timeout_cancel_parity() {
+        const LANES: usize = 32;
+        let mut streams = Vec::with_capacity(LANES);
+        let mut writers = Vec::with_capacity(LANES);
+        for _ in 0..LANES {
+            let (r, w) = tcp_pair();
+            streams.push(r);
+            writers.push(w);
+        }
+
+        let writer_thread = std::thread::spawn(move || {
+            for (lane, mut w) in writers.into_iter().enumerate() {
+                if lane < 20 {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                let body = format!("lane-{lane}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                w.write_all(resp.as_bytes()).unwrap();
+                drop(w);
+            }
+        });
+
+        reset_wave_mux_wait_scans();
+        let responses = read_wave_streams_poll(19050, streams, Duration::from_secs(5), None)
+            .expect("staggered buffered wave read succeeds");
+        let scans = wave_mux_wait_scans();
+        writer_thread.join().unwrap();
+
+        assert_eq!(responses.len(), LANES);
+        for (lane, resp) in responses.iter().enumerate() {
+            let resp = resp.as_ref().expect("lane response present");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body(), format!("lane-{lane}").as_bytes());
+        }
+        assert!(
+            scans > 0 && scans <= LANES * 4,
+            "expected O(ready) epoll scans (<= {}), got {scans}",
+            LANES * 4
+        );
+
+        // Idle non-canceled stream must time out with `"timed out"`.
+        let (r0, mut w0) = tcp_pair();
+        let (r1, _w1) = tcp_pair();
+        w0.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok-lane-0")
+            .unwrap();
+        drop(w0);
+        let Err(err) = read_wave_streams_poll(19051, vec![r0, r1], Duration::from_millis(60), None)
+        else {
+            panic!("idle non-canceled stream must time out");
+        };
+        assert!(err.contains("timed out"), "unexpected timeout err: {err}");
+
+        // Idle canceled stream returns `Ok(vec![Some(resp0), None])`.
+        let (r0, mut w0) = tcp_pair();
+        let (r1, _w1) = tcp_pair();
+        w0.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok-lane-0")
+            .unwrap();
+        drop(w0);
+        let admission = crate::continuous::WorldAdmission::new(1);
+        admission
+            .announce_initial(7, 2, &[false; 2])
+            .expect("announce wave 7");
+        admission.cancel(crate::continuous::LaneKey::new(7, 1));
+        let canceled = read_wave_streams_poll(
+            19052,
+            vec![r0, r1],
+            Duration::from_millis(60),
+            Some((7, &admission)),
+        )
+        .expect("canceled idle stream returns None without error");
+        assert_eq!(canceled.len(), 2);
+        let resp0 = canceled[0].as_ref().expect("lane 0 response present");
+        assert_eq!(resp0.status, 200);
+        assert_eq!(resp0.body(), b"ok-lane-0");
+        assert!(canceled[1].is_none(), "canceled lane 1 must return None");
+    }
+
+    /// Backpressured lane 0 must pause rank 0 while `EPOLLOUT`/`POLLOUT` drains
+    /// the client buffer, then resume rank 0 cleanly and deliver every byte
+    /// without stalling healthy sibling lane 1.
+    #[cfg(unix)]
+    #[test]
+    fn relay_wave_poll_clients_resumes_rank0_after_client_backpressure_drains() {
+        const CHUNKS: usize = 200;
+        let ports = [19061u16, 19062u16];
+        let sse_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let big_chunk = format!("data: {}\n\n", "x".repeat(32 * 1024));
+        let expected_len = sse_head.len() + CHUNKS * big_chunk.len() + b"data: [DONE]\n\n".len();
+
+        let (mut c0_read, c0_write) = tcp_pair();
+        let (mut c1_read, c1_write) = tcp_pair();
+        let mut client_streams = [
+            ClientStream::tcp(c0_write, true),
+            ClientStream::tcp(c1_write, true),
+        ];
+
+        let mut lane_streams = Vec::with_capacity(2);
+        let mut rank_writers: [Vec<TcpStream>; 2] = [Vec::new(), Vec::new()];
+        for writers in &mut rank_writers {
+            let mut per_lane = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let (r_read, r_write) = tcp_pair();
+                per_lane.push(r_read);
+                writers.push(r_write);
+            }
+            lane_streams.push(per_lane);
+        }
+
+        // Delay reading `c0_read` briefly so lane 0 fills its kernel send buffer
+        // and enters `EPOLLOUT`/`POLLOUT` backpressure, then drain to EOF.
+        let c0_reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let mut body = Vec::with_capacity(expected_len);
+            c0_read.read_to_end(&mut body).unwrap();
+            body
+        });
+
+        let [mut l0_writers, mut l1_writers] = rank_writers;
+        let big_chunk_send = big_chunk;
+        let rank_thread = std::thread::spawn(move || {
+            let mut r0_l0 = l0_writers.remove(0);
+            let mut r1_l0 = l0_writers.remove(0);
+            let mut r0_l1 = l1_writers.remove(0);
+            let mut r1_l1 = l1_writers.remove(0);
+
+            let l0_feeder = std::thread::spawn(move || {
+                r0_l0.write_all(sse_head).unwrap();
+                r1_l0.write_all(sse_head).unwrap();
+                for _ in 0..CHUNKS {
+                    r0_l0.write_all(big_chunk_send.as_bytes()).unwrap();
+                    r1_l0.write_all(b"data: ok\n\n").unwrap();
+                }
+                r0_l0.write_all(b"data: [DONE]\n\n").unwrap();
+                r1_l0.write_all(b"data: [DONE]\n\n").unwrap();
+            });
+
+            for w in [&mut r0_l1, &mut r1_l1] {
+                w.write_all(sse_head).unwrap();
+                w.write_all(b"data: {\"lane\":1,\"ok\":true}\n\n").unwrap();
+                w.write_all(b"data: [DONE]\n\n").unwrap();
+            }
+            drop(r0_l1);
+            drop(r1_l1);
+            l0_feeder.join().unwrap();
+        });
+
+        let commits = [Some(StreamCommit::Done), Some(StreamCommit::Done)];
+        let publish = [true, true];
+        let mut client_refs: Vec<Option<&mut ClientStream>> =
+            client_streams.iter_mut().map(Some).collect();
+        let mut results: [Option<LaneRelay>; 2] = [None, None];
+
+        relay_wave_poll_clients_with_write_timeout(
+            lane_streams,
+            &ports,
+            &commits,
+            &publish,
+            &mut client_refs,
+            Duration::from_secs(5),
+            |lane, client, relay| {
+                assert!(write_client(client, &relay.held_commit));
+                results[lane] = Some(relay);
+            },
+        );
+        rank_thread.join().unwrap();
+        drop(client_streams);
+
+        let r0 = results[0].as_ref().unwrap();
+        let r1 = results[1].as_ref().unwrap();
+        assert!(
+            !r0.broken && r0.error.is_none() && r0.started && r0.responses.len() == 2,
+            "lane 0 failed after backpressure drain: broken={} err={:?}",
+            r0.broken,
+            r0.error
+        );
+        assert!(
+            !r1.broken && r1.error.is_none() && r1.started && r1.responses.len() == 2,
+            "lane 1 failed: broken={} err={:?}",
+            r1.broken,
+            r1.error
+        );
+
+        let c0_body = c0_reader.join().unwrap();
+        assert_eq!(c0_body.len(), expected_len);
+        assert!(c0_body.ends_with(b"data: [DONE]\n\n"));
+
+        let mut c1_body = String::new();
+        c1_read.read_to_string(&mut c1_body).unwrap();
+        assert!(c1_body.contains("\"lane\":1") && c1_body.ends_with("data: [DONE]\n\n"));
     }
 }

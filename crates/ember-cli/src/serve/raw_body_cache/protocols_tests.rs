@@ -2158,3 +2158,235 @@ fn bench_dsv41_responses_64turn_tool_ids_and_shared_elem0_ab() {
         );
     }
 }
+
+#[test]
+fn protocols_raw_cache_guards_exact_tool_bounds_and_packed_grammar() {
+    let serving = family_serving("dsv41");
+    let stamp = RequestStamp::from_headers("X-Ember-Request-Stamp: 1.99\r\n");
+
+    let tok = Arc::new(
+        ember_core::Tokenizer::from_json(
+            br#"{
+              "version":"1.0",
+              "added_tokens":[],
+              "model":{"vocab":{"{":1,"}":2,"\"":3,":":4,",":5,"a":6,"0":7," ":8,"<eos>":9},"merges":[]}
+            }"#,
+        )
+        .expect("tiny grammar tokenizer"),
+    );
+    let words = tok.id_bound().div_ceil(32);
+    let eng = ember_core::grammar::GrammarEngine::from_tokenizer(&tok, &[9], words)
+        .expect("grammar engine");
+    let packed_req =
+        crate::grammar_serve::compile_speculative_grammar(&eng, json!({"type": "object"}))
+            .expect("packed grammar");
+
+    let big_inst =
+        "You are a DeepSeek V4.1 systems engineer. Follow strict verification.\n".repeat(40);
+
+    // 1. `record_responses_raw_body_from_full` and `record_messages_raw_body_from_full`
+    //    must skip caching when `input.packed_grammar` is active (`input.grammar == None`).
+    let resp_body = serde_json::to_vec(&json!({
+        "model": "dsv41",
+        "instructions": big_inst,
+        "input": [{"role": "user", "content": "Hello."}],
+        "max_output_tokens": 32
+    }))
+    .unwrap();
+    let resp_val = parse_batch_json(&resp_body).unwrap();
+    let mut parsed_resp = crate::serve::responses_input_with_raw(
+        &serving,
+        &serving.tokenizer,
+        &resp_val,
+        &stamp,
+        true,
+    )
+    .expect("cold responses admit");
+    parsed_resp.input.packed_grammar = Some(packed_req.deep_clone());
+    super::record_responses_raw_body_from_full(
+        serving.raw_body_cache(),
+        &resp_body,
+        &resp_val,
+        &parsed_resp.chat,
+        parsed_resp.hint.as_ref().expect("responses hint"),
+        parsed_resp.cached_tools.clone(),
+        &parsed_resp.input,
+        parsed_resp.fast_ok,
+        false,
+    );
+    assert_eq!(
+        serving.raw_body_cache().protocol_stats(),
+        (0, 0, 0),
+        "record_responses_raw_body_from_full must skip packed_grammar inputs"
+    );
+
+    let msg_body = serde_json::to_vec(&json!({
+        "model": "dsv41",
+        "system": big_inst,
+        "messages": [{"role": "user", "content": "Hello."}],
+        "max_tokens": 32
+    }))
+    .unwrap();
+    let msg_val = parse_batch_json(&msg_body).unwrap();
+    let (canonical_msg, _plan) = messages_plan_stamped(&msg_val, &stamp, false).unwrap();
+    let super::ChatInputRawOutcome::Admitted(mut msg_in, msg_hint) =
+        crate::serve::chat_input_with_raw(
+            &serving,
+            &serving.tokenizer,
+            &canonical_msg,
+            "/v1/messages",
+            None,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("cold messages admit");
+    };
+    msg_in.packed_grammar = Some(packed_req);
+    super::record_messages_raw_body_from_full(
+        serving.raw_body_cache(),
+        &msg_body,
+        &canonical_msg,
+        msg_hint.as_ref().expect("messages hint"),
+        &msg_in,
+        false,
+        true,
+        false,
+    );
+    assert_eq!(
+        serving.raw_body_cache().protocol_stats(),
+        (0, 0, 0),
+        "record_messages_raw_body_from_full must skip packed_grammar inputs"
+    );
+
+    // 2. Seed Responses cache cleanly (using a fresh user turn so
+    //    `PromptTokenCache` doesn't return `ExactTokenized` from step 1),
+    //    then send a returning Responses body carrying new uncached tools
+    //    with inverted exact decimal bounds.
+    let resp_seed_body = serde_json::to_vec(&json!({
+        "model": "dsv41",
+        "instructions": big_inst,
+        "input": [{"role": "user", "content": "Seed turn."}],
+        "max_output_tokens": 32
+    }))
+    .unwrap();
+    let _ = admit_responses_full_and_record(&serving, &serving.tokenizer, &resp_seed_body, &stamp)
+        .expect("seed responses");
+    assert_eq!(serving.raw_body_cache().protocol_stats(), (1, 0, 0));
+
+    let bad_resp_tools = format!(
+        "{{\"model\":\"dsv41\",\"instructions\":{},\"input\":[{{\"role\":\"user\",\"content\":\"Seed turn.\"}},{{\"role\":\"user\",\"content\":\"Use tool.\"}}],\"tools\":[{{\"type\":\"function\",\"name\":\"calc\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"x\":{{\"type\":\"number\",\"minimum\":1000000000000000000001,\"maximum\":1000000000000000000000}}}}}}}}],\"max_output_tokens\":32}}",
+        serde_json::to_string(&big_inst).unwrap(),
+    );
+    match admit_responses_raw_bytes(
+        &serving,
+        &serving.tokenizer,
+        "",
+        bad_resp_tools.as_bytes(),
+        &stamp,
+        false,
+        true,
+    ) {
+        RawResponsesAdmit::Admitted { .. } => {
+            panic!("admit_responses_raw_bytes must never admit inverted exact decimal tool bounds")
+        }
+        RawResponsesAdmit::Rejected(err) => {
+            assert_eq!(err.code, Some("unsupported_schema"));
+        }
+        RawResponsesAdmit::Fallback => {}
+    }
+    assert_eq!(
+        serving.raw_body_cache().protocol_stats().1,
+        0,
+        "invalid tool schema must not be cached in responses_tools"
+    );
+}
+
+#[test]
+fn responses_raw_cache_preserves_valid_priority_and_rejects_invalid_priority() {
+    let serving = family_serving("dsv41");
+    let stamp = RequestStamp::from_headers("X-Ember-Request-Stamp: 1.88\r\n");
+    let big_inst = "You are a helpful systems assistant. ".repeat(40);
+
+    let seed = serde_json::to_vec(&json!({
+        "model": "dsv41",
+        "instructions": big_inst,
+        "input": [{"role": "user", "content": "Seed conversation."}],
+        "max_output_tokens": 32
+    }))
+    .unwrap();
+    let _ = admit_responses_full_and_record(&serving, &serving.tokenizer, &seed, &stamp)
+        .expect("seed responses");
+
+    // Returning turns with interactive & background priorities must hit the raw
+    // cache AND preserve distinct priority fields without protocol-shell aliasing.
+    for (prio_str, expected) in [
+        ("interactive", crate::serve::RequestPriority::Interactive),
+        ("background", crate::serve::RequestPriority::Background),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "model": "dsv41",
+            "instructions": big_inst,
+            "input": [
+                {"role": "user", "content": "Seed conversation."},
+                {"role": "user", "content": "Next turn."}
+            ],
+            "priority": prio_str,
+            "max_output_tokens": 32
+        }))
+        .unwrap();
+        match admit_responses_raw_bytes(
+            &serving,
+            &serving.tokenizer,
+            "",
+            &body,
+            &stamp,
+            false,
+            true,
+        ) {
+            RawResponsesAdmit::Admitted { req, .. } => {
+                assert_eq!(
+                    crate::serve::priority_from_req(&req),
+                    expected,
+                    "raw-cache hit must preserve priority={prio_str}"
+                );
+            }
+            RawResponsesAdmit::Fallback => {
+                panic!("expected raw-cache Admitted for priority={prio_str}, got Fallback")
+            }
+            RawResponsesAdmit::Rejected(err) => {
+                panic!("expected raw-cache Admitted for priority={prio_str}, got Rejected({err:?})")
+            }
+        }
+    }
+
+    // Invalid priority values must fail closed to Fallback (never silently admit).
+    for bad in [json!("ultra"), json!(42)] {
+        let body = serde_json::to_vec(&json!({
+            "model": "dsv41",
+            "instructions": big_inst,
+            "input": [
+                {"role": "user", "content": "Seed conversation."},
+                {"role": "user", "content": "Next turn."}
+            ],
+            "priority": bad,
+            "max_output_tokens": 32
+        }))
+        .unwrap();
+        assert!(
+            matches!(
+                admit_responses_raw_bytes(
+                    &serving,
+                    &serving.tokenizer,
+                    "",
+                    &body,
+                    &stamp,
+                    false,
+                    true,
+                ),
+                RawResponsesAdmit::Fallback
+            ),
+            "invalid priority {bad} must fail closed to Fallback on raw-cache path"
+        );
+    }
+}

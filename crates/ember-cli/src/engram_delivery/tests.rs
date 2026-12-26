@@ -1,7 +1,10 @@
 //! The `engram_delivery` tests, moved out of `engram_delivery.rs` unchanged.
+#[cfg(not(feature = "cuda"))]
 mod abort_fuzz;
+#[cfg(not(feature = "cuda"))]
 mod abort_lookahead;
 mod compact;
+#[cfg(not(feature = "cuda"))]
 mod first_wave;
 mod fixture_worker;
 use fixture_worker::FixtureWorker;

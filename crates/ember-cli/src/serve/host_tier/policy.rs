@@ -525,3 +525,77 @@ pub(super) fn park_eligible(
     }
     ring || overflow_virtual
 }
+
+/// The admission that requested a restore can be off the scheduler stack by
+/// the time it finishes. Carry its journal attribution with the upload.
+pub(super) struct RestoreJournal {
+    pub(super) owner: Option<u64>,
+    started: Instant,
+    event: cache_events::ResidencyEvent,
+}
+
+impl RestoreJournal {
+    pub(super) fn begin(record: &HostRecord, events: &cache_events::CacheEvents) -> Self {
+        Self {
+            owner: events.owner(),
+            started: Instant::now(),
+            event: cache_events::ResidencyEvent {
+                op: "restore",
+                at_us: cache_events::now_us(),
+                cause: "host_tier",
+                outcome: "failed",
+                origin: Some(origin_hex(record.origin)),
+                slot: record.meta.slot,
+                span: record.meta.key.span(),
+                pages: record.image.pages() as u64,
+                bytes: Some(record.image_bytes()),
+                duration_us: 0,
+                age_ms: None,
+                was_hit: None,
+                reply: None,
+                chained: None,
+            },
+        }
+    }
+
+    pub(super) fn finish(mut self, events: &mut cache_events::CacheEvents, outcome: &'static str) {
+        self.event.outcome = outcome;
+        self.event.duration_us = elapsed_us(self.started, Instant::now());
+        events.push_for(self.owner, self.event);
+    }
+}
+
+/// The device address of one state row, package pool or overflow virtual row.
+/// This is the same translation the state-transfer rows use; the host tier
+/// never replays a physical row id as a lease tag.
+pub(super) fn state_row_va(
+    plan: &ember_core::LoadPlan,
+    overflow: Option<&SnapshotOverflow>,
+    slot: i64,
+    row_bytes: usize,
+) -> Result<u64> {
+    if let Some(tier) = overflow.filter(|tier| tier.is_virtual(slot)) {
+        return tier
+            .row_va(slot)
+            .with_context(|| format!("virtual state row {slot} has no host-transfer address"));
+    }
+    let pool = crate::warm_restart::state_pool(plan)
+        .context("the host tier needs the package's mapped state pool")?;
+    let slot = u64::try_from(slot).map_err(|_| anyhow::anyhow!("negative state row {slot}"))?;
+    let row_bytes = u64::try_from(row_bytes).context("the state row stride does not fit u64")?;
+    let offset = slot
+        .checked_mul(row_bytes)
+        .context("the state row address overflows")?;
+    let end = offset
+        .checked_add(row_bytes)
+        .context("the state row size overflows")?;
+    if end > pool.bytes {
+        anyhow::bail!(
+            "state row {slot} ends at {end} B, past the state pool's {} B",
+            pool.bytes
+        );
+    }
+    pool.base
+        .checked_add(offset)
+        .context("the state row address overflows")
+}

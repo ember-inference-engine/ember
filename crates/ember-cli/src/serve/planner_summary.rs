@@ -88,7 +88,7 @@ struct ShapeTally {
 }
 
 /// One live-lane count's cumulative counters.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct LaneTally {
     /// Successful world rounds that began at this live-lane count.
     rounds: u64,
@@ -105,6 +105,44 @@ struct LaneTally {
     /// Sorted by [`Shape`] so rendering and JSON are deterministic. A shape is
     /// inserted once and then only incremented: hot launches do not allocate.
     shapes: Vec<(Shape, ShapeTally)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LANE_TALLY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_lane_tally_clones() {
+    LANE_TALLY_CLONES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn lane_tally_clones() -> usize {
+    LANE_TALLY_CLONES.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn note_lane_tally_clone() {
+    #[cfg(test)]
+    LANE_TALLY_CLONES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+impl Clone for LaneTally {
+    fn clone(&self) -> Self {
+        note_lane_tally_clone();
+        Self {
+            rounds: self.rounds,
+            probe_rounds: self.probe_rounds,
+            device_window_rounds: self.device_window_rounds,
+            spec_launches: self.spec_launches,
+            spec_tokens: self.spec_tokens,
+            packed_rows: self.packed_rows,
+            dense_launches: self.dense_launches,
+            dense_tokens: self.dense_tokens,
+            shapes: self.shapes.clone(),
+        }
+    }
 }
 
 impl LaneTally {
@@ -149,19 +187,41 @@ struct PendingLaunch {
 }
 
 /// The leader's cumulative planner traffic summary.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct PlannerSummary {
     /// Lazily grown to the widest observed live-lane count. Never sized by the
     /// compact-mask bound: widths above 64 keep their own row, and the vector
     /// grows only to a round that actually succeeded (the boot's live wave /
     /// admission limit), not to an advertised capacity.
-    lanes: Vec<LaneTally>,
+    ///
+    /// Two-level Copy-on-Write (`Arc<Vec<Option<Arc<LaneTally>>>>`): cloning
+    /// for `/metrics` publication shares the outer pointer table with zero row
+    /// clones, and a subsequent mutating round while a snapshot is still held
+    /// splits only the compact 8-byte pointer table plus the single touched
+    /// lane row.
+    lanes: std::sync::Arc<Vec<Option<std::sync::Arc<LaneTally>>>>,
     /// Zero means no usable round is open; a round with no live lane is not a
     /// decode round and contributes no series.
     pending_lanes: usize,
     pending_probe: bool,
     pending_device_window: bool,
     pending: Vec<PendingLaunch>,
+}
+
+impl Clone for PlannerSummary {
+    fn clone(&self) -> Self {
+        Self {
+            lanes: std::sync::Arc::clone(&self.lanes),
+            pending_lanes: self.pending_lanes,
+            pending_probe: self.pending_probe,
+            pending_device_window: self.pending_device_window,
+            pending: if self.pending.is_empty() {
+                Vec::new()
+            } else {
+                self.pending.clone()
+            },
+        }
+    }
 }
 
 impl PlannerSummary {
@@ -243,10 +303,12 @@ impl PlannerSummary {
         let mut pending = std::mem::take(&mut self.pending);
         let probe = std::mem::replace(&mut self.pending_probe, false);
         let device_window = std::mem::replace(&mut self.pending_device_window, false);
-        if self.lanes.len() <= lanes {
-            self.lanes.resize_with(lanes + 1, LaneTally::default);
+        let lanes_vec = std::sync::Arc::make_mut(&mut self.lanes);
+        if lanes_vec.len() <= lanes {
+            lanes_vec.resize(lanes + 1, None);
         }
-        let row = &mut self.lanes[lanes];
+        let row =
+            std::sync::Arc::make_mut(lanes_vec[lanes].get_or_insert_with(std::sync::Arc::default));
         row.rounds = row.rounds.saturating_add(1);
         if probe {
             row.probe_rounds = row.probe_rounds.saturating_add(1);
@@ -260,11 +322,17 @@ impl PlannerSummary {
         self.pending = pending;
     }
 
+    #[cfg(test)]
+    fn lane_row(&self, lanes: usize) -> &LaneTally {
+        self.lanes[lanes].as_deref().expect("populated lane row")
+    }
+
     fn rows(&self) -> impl Iterator<Item = (usize, &LaneTally)> {
-        self.lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.rounds != 0 || row.spec_launches != 0 || row.dense_launches != 0)
+        self.lanes.iter().enumerate().filter_map(|(lanes, slot)| {
+            let row = slot.as_deref()?;
+            (row.rounds != 0 || row.spec_launches != 0 || row.dense_launches != 0)
+                .then_some((lanes, row))
+        })
     }
 
     fn any(&self) -> bool {
@@ -881,9 +949,9 @@ mod tests {
             summary.note_spec(16, 8, 128, 4, false, ShapeFamily::Fused);
             summary.finish_round(true);
         }
-        assert_eq!(summary.lanes[16].shapes.len(), 1);
-        assert_eq!(summary.lanes[16].spec_launches, 100);
-        assert_eq!(summary.lanes[16].spec_tokens, 400);
+        assert_eq!(summary.lane_row(16).shapes.len(), 1);
+        assert_eq!(summary.lane_row(16).spec_launches, 100);
+        assert_eq!(summary.lane_row(16).spec_tokens, 400);
         let mut json = serde_json::json!({"ember_requests_total": 1});
         summary.render_json(&mut json);
         assert_eq!(
@@ -988,7 +1056,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(summary.lanes.len(), 66);
-        assert_eq!(summary.lanes[65].spec_tokens, 3);
+        assert_eq!(summary.lane_row(65).spec_tokens, 3);
     }
 
     #[test]
@@ -1004,9 +1072,9 @@ mod tests {
         summary.note_spec(65, 1, 65, 4, false, ShapeFamily::Fused);
         summary.finish_round(true);
         assert_eq!(summary.lanes.len(), 66, "the 65 row was retained");
-        assert_eq!(summary.lanes[65].rounds, 2);
-        assert_eq!(summary.lanes[65].spec_tokens, 7);
-        assert_eq!(summary.lanes[1].rounds, 1);
+        assert_eq!(summary.lane_row(65).rounds, 2);
+        assert_eq!(summary.lane_row(65).spec_tokens, 7);
+        assert_eq!(summary.lane_row(1).rounds, 1);
         let text = body(&summary);
         assert!(
             text.contains("ember_planner_world_rounds_total{lanes=\"65\"} 2"),
@@ -1065,12 +1133,180 @@ mod tests {
         let several_ns = started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64;
 
         std::hint::black_box((&one, &several));
-        assert_eq!(one.lanes[8].rounds, ROUNDS + 1_000);
-        assert_eq!(several.lanes[8].rounds, ROUNDS + 1_000);
+        assert_eq!(one.lane_row(8).rounds, ROUNDS + 1_000);
+        assert_eq!(several.lane_row(8).rounds, ROUNDS + 1_000);
         eprintln!(
             "planner summary transaction: 1 shape {one_ns:.3} ns/round, \
              3 shapes+dense+device {several_ns:.3} ns/round \
              ({ROUNDS} hot-key rounds each)"
         );
+    }
+
+    #[test]
+    fn snapshot_clone_and_unpopulated_slot_update_avoid_cloning_lane_tallies() {
+        let mut summary = PlannerSummary::default();
+        for lanes in (1..=64usize).chain(std::iter::once(256usize)) {
+            summary.begin_round(lanes);
+            summary.note_spec(64, 8, 512, lanes + 3, false, ShapeFamily::Verify);
+            summary.finish_round(true);
+        }
+        assert_eq!(summary.lanes.len(), 257);
+
+        // 1. Steady-state snapshot clone must perform 0 LaneTally clones (base clones 257).
+        reset_lane_tally_clones();
+        let snap1 = summary.clone();
+        assert_eq!(
+            lane_tally_clones(),
+            0,
+            "snapshot clone must not clone populated LaneTally rows"
+        );
+        let snap1_prom_before = body(&snap1);
+        assert_eq!(snap1_prom_before, body(&summary));
+        let mut snap1_json_before = String::from("{");
+        let _ = snap1.write_json_entries(&mut snap1_json_before, false);
+        snap1_json_before.push('}');
+
+        // 2. Updating a previously unpopulated (`None`) slot (lane 65) while `snap1` is held
+        //    must perform 0 LaneTally clones and leave `snap1` unchanged.
+        reset_lane_tally_clones();
+        summary.begin_round(65);
+        summary.note_spec(64, 6, 384, 70, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        assert_eq!(
+            lane_tally_clones(),
+            0,
+            "inserting into an unpopulated lane slot must not clone any existing LaneTally"
+        );
+        assert!(!body(&snap1).contains("lanes=\"65\""));
+        assert!(body(&summary).contains("ember_planner_world_rounds_total{lanes=\"65\"} 1"));
+
+        // 3. Updating populated lane 57 while `snap1` is held must clone only that 1 row.
+        reset_lane_tally_clones();
+        summary.begin_round(57);
+        summary.note_spec(64, 6, 384, 99, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        assert_eq!(
+            lane_tally_clones(),
+            1,
+            "CoW update of a populated lane must clone only the single touched LaneTally"
+        );
+        assert_eq!(body(&snap1), snap1_prom_before);
+        let mut snap1_json_after = String::from("{");
+        let _ = snap1.write_json_entries(&mut snap1_json_after, false);
+        snap1_json_after.push('}');
+        assert_eq!(snap1_json_after, snap1_json_before);
+        assert!(body(&summary).contains("ember_planner_world_rounds_total{lanes=\"57\"} 2"));
+        assert!(body(&snap1).contains("ember_planner_world_rounds_total{lanes=\"57\"} 1"));
+
+        // 4. A failed round while `snap1` is held must perform 0 LaneTally clones.
+        reset_lane_tally_clones();
+        summary.begin_round(57);
+        summary.note_spec(64, 6, 384, 55, false, ShapeFamily::Verify);
+        summary.finish_round(false);
+        assert_eq!(lane_tally_clones(), 0);
+
+        // 5. After `snap1` drops, previously shared rows return to unique ownership
+        //    and update in place with 0 LaneTally clones.
+        drop(snap1);
+        reset_lane_tally_clones();
+        summary.begin_round(57);
+        summary.note_spec(64, 6, 384, 42, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        summary.begin_round(58);
+        summary.note_spec(64, 6, 384, 44, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        assert_eq!(lane_tally_clones(), 0);
+        assert!(body(&summary).contains("ember_planner_world_rounds_total{lanes=\"57\"} 3"));
+        assert!(body(&summary).contains("ember_planner_world_rounds_total{lanes=\"58\"} 2"));
+    }
+
+    #[test]
+    fn cow_snapshot_shares_untouched_row_arcs_on_live_65x633_geometry() {
+        assert_eq!(
+            std::mem::size_of::<Option<std::sync::Arc<LaneTally>>>(),
+            std::mem::size_of::<usize>(),
+            "Option<Arc<LaneTally>> must stay pointer-sized via niche optimization"
+        );
+
+        // Live package geometry: 65 populated lane counts across 1..=257 holding 633 shapes.
+        let mut summary = PlannerSummary::default();
+        let mut reference = PlannerSummary::default();
+        let populated_lanes: Vec<usize> = (0..65usize).map(|i| 1 + i * 4).collect();
+        let mut total_shapes = 0usize;
+        for (idx, &lanes) in populated_lanes.iter().enumerate() {
+            let n_shapes = if idx < 48 { 10 } else { 9 }; // 48*10 + 17*9 = 633 shapes
+            summary.begin_round(lanes);
+            reference.begin_round(lanes);
+            for s in 0..n_shapes {
+                let batch = (s + 1) * 8;
+                let width = 1 + (s % 6);
+                let packed = batch * width;
+                summary.note_spec(batch, width, packed, lanes + s, s == 0, ShapeFamily::Fused);
+                reference.note_spec(batch, width, packed, lanes + s, s == 0, ShapeFamily::Fused);
+                total_shapes += 1;
+            }
+            summary.note_device_window();
+            reference.note_device_window();
+            summary.finish_round(true);
+            reference.finish_round(true);
+        }
+        assert_eq!(total_shapes, 633);
+        assert_eq!(summary.lanes.len(), 258);
+
+        reset_lane_tally_clones();
+        let snap1 = summary.clone();
+        assert_eq!(lane_tally_clones(), 0);
+        assert!(std::sync::Arc::ptr_eq(&summary.lanes, &snap1.lanes));
+        let snap1_prom_before = body(&snap1);
+
+        // Mutate lane 57 while `snap1` is held: only lane 57 splits; 64/65 rows share Arcs.
+        reset_lane_tally_clones();
+        summary.begin_round(57);
+        summary.note_spec(64, 6, 384, 99, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        reference.begin_round(57);
+        reference.note_spec(64, 6, 384, 99, false, ShapeFamily::Verify);
+        reference.finish_round(true);
+
+        assert_eq!(lane_tally_clones(), 1);
+        assert!(!std::sync::Arc::ptr_eq(&summary.lanes, &snap1.lanes));
+        for &l in &populated_lanes {
+            let cur = summary.lanes[l].as_ref().expect("populated");
+            let prev = snap1.lanes[l].as_ref().expect("populated");
+            if l == 57 {
+                assert!(!std::sync::Arc::ptr_eq(cur, prev));
+            } else {
+                assert!(
+                    std::sync::Arc::ptr_eq(cur, prev),
+                    "untouched lane {l} must remain Arc-shared across CoW split"
+                );
+            }
+        }
+        assert_eq!(body(&snap1), snap1_prom_before);
+
+        drop(snap1);
+        reset_lane_tally_clones();
+        summary.begin_round(61);
+        summary.note_spec(64, 6, 384, 42, false, ShapeFamily::Verify);
+        summary.finish_round(true);
+        reference.begin_round(61);
+        reference.note_spec(64, 6, 384, 42, false, ShapeFamily::Verify);
+        reference.finish_round(true);
+        assert_eq!(lane_tally_clones(), 0);
+
+        // Bit-exact Prometheus, streaming JSON, and DOM JSON parity vs uncloned reference.
+        assert_eq!(body(&summary), body(&reference));
+        let mut got_json = String::from("{");
+        let mut ref_json = String::from("{");
+        let _ = summary.write_json_entries(&mut got_json, false);
+        let _ = reference.write_json_entries(&mut ref_json, false);
+        got_json.push('}');
+        ref_json.push('}');
+        assert_eq!(got_json, ref_json);
+        let mut got_dom = serde_json::json!({});
+        let mut ref_dom = serde_json::json!({});
+        summary.render_json(&mut got_dom);
+        reference.render_json(&mut ref_dom);
+        assert_eq!(got_dom, ref_dom);
     }
 }

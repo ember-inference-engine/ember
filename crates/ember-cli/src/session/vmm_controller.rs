@@ -41,8 +41,42 @@ use super::vmm_migrate::{
 };
 use super::vmm_tier::VmmPlaneDescriptor;
 
+type SeededSlotMap<V> = HashMap<i64, V, SeededU64BuildHasher>;
+type SeededSlotSet = HashSet<i64, SeededU64BuildHasher>;
+
 const DEFAULT_MAX_EVENT_POOL: usize = 64;
 const MAX_STAGING_RING_PAGES: usize = 65_536;
+/// Minimum GDDR7 VRAM pool size required before auto-sizing a dedicated
+/// [`DsaStagingRing`] (`512` pages = `65,536` tokens on 128-token pages).
+const AUTO_DSA_MIN_VRAM_PAGES: u64 = 512;
+/// Minimum auto-sized [`DsaStagingRing`] capacity (`64` pages = `8,192` tokens).
+const AUTO_DSA_RING_MIN_PAGES: usize = 64;
+/// Maximum auto-sized [`DsaStagingRing`] capacity (`512` pages = `65,536` tokens;
+/// `0.63%` of an 80,539-page RTX PRO 6000 GDDR7 pool).
+const AUTO_DSA_RING_MAX_PAGES: usize = 512;
+/// Share of GDDR7 VRAM pages reserved for auto-sized [`DsaStagingRing`] (`1.0%`).
+const AUTO_DSA_RING_VRAM_BPS: u64 = 100;
+
+/// Compute a safe default dedicated GDDR7 [`DsaStagingRing`] reservation for a
+/// two-tier `(vram_pages, host_vmm_pages)` pool.
+///
+/// Returns `0` when Host-NUMA VMM is disabled, when VRAM is smaller than
+/// [`AUTO_DSA_MIN_VRAM_PAGES`], or when the host tier holds fewer than
+/// [`AUTO_DSA_RING_MIN_PAGES`] pages (preserving exact zero-reservation
+/// behavior on small test pools and pure-VRAM boots).
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn auto_dsa_staging_ring_pages(vram_pages: u64, host_vmm_pages: u64) -> usize {
+    if vram_pages < AUTO_DSA_MIN_VRAM_PAGES || host_vmm_pages < AUTO_DSA_RING_MIN_PAGES as u64 {
+        return 0;
+    }
+    let scaled = vram_pages.saturating_mul(AUTO_DSA_RING_VRAM_BPS) / 10_000;
+    let host_cap = usize::try_from(host_vmm_pages).unwrap_or(AUTO_DSA_RING_MAX_PAGES);
+    let clamped = usize::try_from(scaled)
+        .unwrap_or(AUTO_DSA_RING_MAX_PAGES)
+        .clamp(AUTO_DSA_RING_MIN_PAGES, AUTO_DSA_RING_MAX_PAGES);
+    clamped.min(host_cap)
+}
 /// Number of timing-disabled CUDA events pre-created at boot alongside
 /// [`VmmCopyStream`] strictly before `map_boot_cache_planes` claims remaining
 /// VRAM down to `POST_GRAPH_FREE_MARGIN`. Avoids lazy post-boot
@@ -161,6 +195,21 @@ pub(crate) struct VmmTierMetricsSnapshot {
     pub(crate) dsa_prefetch_pcie_bytes: u64,
     pub(crate) dsa_dense_reload_bytes_avoided: u64,
     pub(crate) dsa_prefetch_failures: u64,
+}
+
+impl VmmTierMetricsSnapshot {
+    /// Returns `true` once any DSA sparse Host-VMM prefetch counter is non-zero.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_dsa_activity(&self) -> bool {
+        self.dsa_vram_hits != 0
+            || self.dsa_staging_ring_hits != 0
+            || self.dsa_staged_pages != 0
+            || self.dsa_over_budget_skips != 0
+            || self.dsa_prefetch_pcie_bytes != 0
+            || self.dsa_dense_reload_bytes_avoided != 0
+            || self.dsa_prefetch_failures != 0
+    }
 }
 
 impl VmmTierMetrics {
@@ -296,19 +345,19 @@ pub(crate) struct VmmInFlightRetirementQueue {
     /// cached-prefix slot. A slot stays excluded from cross-rank BAR1 P2P
     /// publication until every promotion event touching it has completed on
     /// the GPU.
-    unsettled_promoted_counts: HashMap<i64, u32>,
+    unsettled_promoted_counts: SeededSlotMap<u32>,
     /// Slots whose promotion wave failed both event synchronization/recording
     /// and fallback recovery (fail-closed permanent taint forcing synchronous
     /// copy-stream drain on any future targeted fence).
-    permanently_unsettled_promoted_slots: HashSet<i64>,
+    permanently_unsettled_promoted_slots: SeededSlotSet,
     /// Reference count of in-flight VRAM -> Host-VMM demotions per resident
     /// cached-prefix slot. Cold L2 evictions and hit reads only fence
     /// `compute_stream` when a targeted slot is still unsettled here.
-    unsettled_demoted_counts: HashMap<i64, u32>,
+    unsettled_demoted_counts: SeededSlotMap<u32>,
     /// Slots whose demotion wave failed both event synchronization/recording
     /// and fallback recovery (fail-closed permanent taint forcing synchronous
     /// copy-stream drain on any future targeted fence).
-    permanently_unsettled_demoted_slots: HashSet<i64>,
+    permanently_unsettled_demoted_slots: SeededSlotSet,
 }
 
 impl VmmInFlightRetirementQueue {
@@ -328,10 +377,10 @@ impl VmmInFlightRetirementQueue {
             held_displaced_pages: 0,
             next_event_seq: 0,
             fenced_compute_stream: None,
-            unsettled_promoted_counts: HashMap::new(),
-            permanently_unsettled_promoted_slots: HashSet::new(),
-            unsettled_demoted_counts: HashMap::new(),
-            permanently_unsettled_demoted_slots: HashSet::new(),
+            unsettled_promoted_counts: SeededSlotMap::default(),
+            permanently_unsettled_promoted_slots: SeededSlotSet::default(),
+            unsettled_demoted_counts: SeededSlotMap::default(),
+            permanently_unsettled_demoted_slots: SeededSlotSet::default(),
         }
     }
 
@@ -1072,6 +1121,19 @@ impl VmmInFlightRetirementQueue {
 struct ActiveDsaStagingRing {
     _staging_lease: PageLease,
     ring: DsaStagingRing,
+    /// Reusable timing-disabled CUDA event recorded on `compute_stream` to
+    /// fence `copy_stream` writes behind prior attention reads from staging slots.
+    compute_done_event: Option<u64>,
+    /// Compute stream that observed resident staging-ring slots on the latest
+    /// wave and has not yet had `compute_done_event` recorded after its kernels.
+    exposed_compute_stream: Option<u64>,
+    /// Whether `compute_done_event` was recorded on `compute_stream` and must
+    /// be awaited by `copy_stream` before overwriting any staging slot.
+    pending_copy_wait_on_compute: bool,
+    /// Unreferenced (`PagePool` tag == 0) Host-VMM pages waiting for the active
+    /// `compute_stream` wave to complete (or `copy_stream` to be fenced behind
+    /// it) before releasing their GDDR7 staging-ring slots.
+    pending_invalidations: Vec<u64>,
 }
 
 /// Summary returned by one closed-loop [`VmmTierRuntime::step_rebalance_leases`]
@@ -1151,6 +1213,14 @@ impl Drop for VmmTierRuntime {
         }
         if let Some(cuda) = self.cuda.take() {
             let mut backend = CudaVmmCopyBackend::new(&cuda);
+            if let Some(active) = self.staging_ring.as_mut() {
+                if let Some(ev) = active.compute_done_event.take() {
+                    let _ = backend.event_destroy(ev);
+                }
+                active.exposed_compute_stream = None;
+                active.pending_copy_wait_on_compute = false;
+                active.pending_invalidations.clear();
+            }
             let _ = self.retirements.shutdown(&mut backend);
             let _ = cuda.stream_destroy(self.copy_stream);
         }
@@ -1402,6 +1472,10 @@ impl VmmTierRuntime {
                 Some(ActiveDsaStagingRing {
                     _staging_lease: lease,
                     ring,
+                    compute_done_event: None,
+                    exposed_compute_stream: None,
+                    pending_copy_wait_on_compute: false,
+                    pending_invalidations: Vec::new(),
                 })
             } else {
                 None
@@ -1455,6 +1529,255 @@ impl VmmTierRuntime {
     #[must_use]
     pub(crate) fn staging_ring_capacity(&self) -> usize {
         self.staging_ring.as_ref().map_or(0, |s| s.ring.capacity())
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn vram_pages(&self) -> u64 {
+        self.vram_pages
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn host_vmm_pages(&self) -> u64 {
+        self.host_vmm_pages
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn staging_ring_resident_count(&self) -> usize {
+        self.staging_ring
+            .as_ref()
+            .map_or(0, |s| s.ring.resident_count())
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn lookup_staged_vram_page(&self, host_page_id: u64) -> Option<u64> {
+        let active = self.staging_ring.as_ref()?;
+        if !active.pending_invalidations.is_empty()
+            && active.pending_invalidations.contains(&host_page_id)
+        {
+            return None;
+        }
+        active.ring.lookup_staging_page(host_page_id)
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn staged_hit_streak(&self, host_page_id: u64) -> u32 {
+        self.staging_ring
+            .as_ref()
+            .map_or(0, |s| s.ring.hit_streak_of(host_page_id))
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn pending_dsa_invalidations_count(&self) -> usize {
+        self.staging_ring
+            .as_ref()
+            .map_or(0, |s| s.pending_invalidations.len())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_staged_host_pages(&mut self, host_page_ids: &[u64]) -> usize {
+        self.staging_ring
+            .as_mut()
+            .map_or(0, |s| s.ring.invalidate_host_pages(host_page_ids))
+    }
+
+    /// Record a non-timing CUDA event on `compute_stream` marking completion
+    /// of the active wave's attention reads from [`DsaStagingRing`] slots.
+    ///
+    /// Subsequent staging copies on `self.copy_stream` wait on this event via
+    /// `cuStreamWaitEvent(copy_stream, compute_done_event)` before writing or
+    /// evicting any staging slot, preventing `compute_stream -> copy_stream`
+    /// write-after-read hazards with zero host synchronization.
+    #[allow(dead_code)]
+    pub(crate) fn record_dsa_compute_wave_complete<B: VmmCopyBackend>(
+        &mut self,
+        compute_stream: u64,
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        if self.staging_ring.is_none() {
+            return Ok(None);
+        }
+        let existing = self
+            .staging_ring
+            .as_ref()
+            .and_then(|s| s.compute_done_event);
+        let ev = match existing {
+            Some(ev) => ev,
+            None => {
+                let ev = self.retirements.acquire_event(backend)?;
+                if let Some(active) = self.staging_ring.as_mut() {
+                    active.compute_done_event = Some(ev);
+                }
+                ev
+            }
+        };
+        backend.event_record(ev, compute_stream)?;
+        if let Some(active) = self.staging_ring.as_mut() {
+            active.exposed_compute_stream = None;
+            active.pending_copy_wait_on_compute = true;
+        }
+        Ok(Some(ev))
+    }
+
+    /// Live CUDA convenience wrapper for [`Self::record_dsa_compute_wave_complete`].
+    #[allow(dead_code)]
+    pub(crate) fn record_dsa_compute_wave_complete_cuda(
+        &mut self,
+        compute_stream: u64,
+    ) -> Result<Option<u64>> {
+        let Some(cuda) = self.cuda.as_ref().map(Rc::clone) else {
+            return Ok(None);
+        };
+        let mut backend = CudaVmmCopyBackend::new(&cuda);
+        self.record_dsa_compute_wave_complete(compute_stream, &mut backend)
+    }
+
+    /// Ensure `self.copy_stream` is strictly ordered after any active or
+    /// recently recorded `compute_stream` wave that read [`DsaStagingRing`]
+    /// slots, preventing write-after-read overwrite hazards with zero host sync.
+    fn ensure_copy_stream_fenced_after_compute<B: VmmCopyBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<Option<u64>> {
+        let exposed_cs = self
+            .staging_ring
+            .as_ref()
+            .and_then(|s| s.exposed_compute_stream);
+        if let Some(prev_cs) = exposed_cs {
+            let _ = self.record_dsa_compute_wave_complete(prev_cs, backend)?;
+        }
+        let pending_ev = self.staging_ring.as_ref().and_then(|s| {
+            if s.pending_copy_wait_on_compute {
+                s.compute_done_event
+            } else {
+                None
+            }
+        });
+        if let Some(ev) = pending_ev {
+            backend.stream_wait_event(self.copy_stream, ev)?;
+            if let Some(active) = self.staging_ring.as_mut() {
+                active.pending_copy_wait_on_compute = false;
+            }
+            return Ok(Some(ev));
+        }
+        Ok(None)
+    }
+
+    /// Poll `compute_done_event` and release deferred unreferenced staging
+    /// entries once `compute_stream` has finished reading them.
+    #[allow(dead_code)]
+    pub(crate) fn flush_deferred_dsa_invalidations<B: VmmCopyBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<usize> {
+        let Some(active) = self.staging_ring.as_mut() else {
+            return Ok(0);
+        };
+        if active.pending_invalidations.is_empty() || active.exposed_compute_stream.is_some() {
+            return Ok(0);
+        }
+        if let Some(ev) = active.compute_done_event {
+            if !backend.event_query(ev)? {
+                return Ok(0);
+            }
+            active.pending_copy_wait_on_compute = false;
+        }
+        let to_invalidate = std::mem::take(&mut active.pending_invalidations);
+        Ok(active.ring.invalidate_host_pages(&to_invalidate))
+    }
+
+    /// Live CUDA convenience wrapper for [`Self::flush_deferred_dsa_invalidations`].
+    #[allow(dead_code)]
+    pub(crate) fn flush_deferred_dsa_invalidations_cuda(&mut self) -> Result<usize> {
+        let Some(cuda) = self.cuda.as_ref().map(Rc::clone) else {
+            return Ok(0);
+        };
+        let mut backend = CudaVmmCopyBackend::new(&cuda);
+        self.flush_deferred_dsa_invalidations(&mut backend)
+    }
+
+    /// Invalidate unreferenced (`PagePool` refcount == 0) Host-VMM pages from
+    /// [`DsaStagingRing`] strictly after `compute_stream` finishes reading them.
+    ///
+    /// If a `compute_stream` wave is still active (either no compute-complete
+    /// event has been recorded yet, or `cuEventQuery` reports not-ready), the
+    /// pages are hidden from future lookups immediately while keeping their
+    /// GDDR7 staging slots protected from premature eviction until the compute
+    /// wave finishes or `copy_stream` is fenced behind it.
+    ///
+    /// Returns `(invalidated_now, deferred_until_compute_done)`.
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_staged_host_pages_after_compute<B: VmmCopyBackend>(
+        &mut self,
+        unreferenced_host_page_ids: &[u64],
+        backend: &mut B,
+    ) -> Result<(usize, usize)> {
+        if unreferenced_host_page_ids.is_empty() || self.staging_ring.is_none() {
+            return Ok((0, 0));
+        }
+        let compute_idle = {
+            let active = self.staging_ring.as_mut().expect("checked above");
+            if active.exposed_compute_stream.is_some() {
+                false
+            } else if let Some(ev) = active.compute_done_event {
+                if backend.event_query(ev)? {
+                    active.pending_copy_wait_on_compute = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        let active = self.staging_ring.as_mut().expect("checked above");
+        if compute_idle {
+            let mut freed = 0usize;
+            if !active.pending_invalidations.is_empty() {
+                let queued = std::mem::take(&mut active.pending_invalidations);
+                freed += active.ring.invalidate_host_pages(&queued);
+            }
+            freed += active
+                .ring
+                .invalidate_host_pages(unreferenced_host_page_ids);
+            Ok((freed, 0))
+        } else {
+            let mut deferred = 0usize;
+            for &pid in unreferenced_host_page_ids {
+                if active.ring.lookup_staging_page(pid).is_some()
+                    && !active.pending_invalidations.contains(&pid)
+                {
+                    active.pending_invalidations.push(pid);
+                    deferred += 1;
+                }
+            }
+            Ok((0, deferred))
+        }
+    }
+
+    /// Live CUDA convenience wrapper for
+    /// [`Self::invalidate_staged_host_pages_after_compute`].
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_staged_host_pages_after_compute_cuda(
+        &mut self,
+        unreferenced_host_page_ids: &[u64],
+    ) -> Result<(usize, usize)> {
+        let Some(cuda) = self.cuda.as_ref().map(Rc::clone) else {
+            return Ok((0, 0));
+        };
+        let mut backend = CudaVmmCopyBackend::new(&cuda);
+        self.invalidate_staged_host_pages_after_compute(unreferenced_host_page_ids, &mut backend)
     }
 
     #[must_use]
@@ -1640,6 +1963,12 @@ impl VmmTierRuntime {
     /// operator stop / runtime world abort (`#2530` parity).
     pub(crate) fn leak_for_abort(&mut self) {
         self.retirements.leak_for_abort();
+        if let Some(active) = self.staging_ring.as_mut() {
+            active.compute_done_event = None;
+            active.exposed_compute_stream = None;
+            active.pending_copy_wait_on_compute = false;
+            active.pending_invalidations.clear();
+        }
         self.cuda = None;
     }
 
@@ -2083,10 +2412,15 @@ impl VmmTierRuntime {
     }
 
     /// Execute one transactional 1-layer-ahead DSA sparse prefetch round on
-    /// `self.copy_stream`, committing ring residency ONLY on DMA success and
-    /// optionally ordering `compute_stream` behind the copy event with zero
-    /// host sync.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `self.copy_stream`, enforcing BOTH stream ordering hazards with zero
+    /// host sync:
+    /// 1. Reverse (`compute_stream -> copy_stream`): before `copy_stream`
+    ///    writes or evicts any GDDR7 staging-ring slot, fences `copy_stream`
+    ///    behind the previous wave's `compute_stream` completion event.
+    /// 2. Forward (`copy_stream -> compute_stream`): commits ring residency
+    ///    ONLY on DMA success and orders `compute_stream` behind the copy
+    ///    completion event via `cuStreamWaitEvent`.
+    #[allow(dead_code)]
     pub(crate) fn prefetch_dsa_sparse_async<B: VmmCopyBackend>(
         &mut self,
         selected_page_ids: &[u64],
@@ -2096,21 +2430,66 @@ impl VmmTierRuntime {
         backend: &mut B,
     ) -> Result<Option<DsaSparsePrefetchPlan>> {
         let _ = self.poll_retirements(backend)?;
-        let Some(active) = self.staging_ring.as_mut() else {
+        if self.staging_ring.is_none() {
             return Ok(None);
+        }
+
+        // Flush deferred invalidations from prior finished lanes strictly after
+        // ensuring Wave t's compute_stream has finished (or copy_stream is
+        // fenced behind it via cuStreamWaitEvent).
+        if self
+            .staging_ring
+            .as_ref()
+            .is_some_and(|s| !s.pending_invalidations.is_empty())
+        {
+            let _ = self.flush_deferred_dsa_invalidations(backend)?;
+            if self
+                .staging_ring
+                .as_ref()
+                .is_some_and(|s| !s.pending_invalidations.is_empty())
+            {
+                let _ = self.ensure_copy_stream_fenced_after_compute(backend)?;
+                if let Some(active) = self.staging_ring.as_mut() {
+                    let to_invalidate = std::mem::take(&mut active.pending_invalidations);
+                    active.ring.invalidate_host_pages(&to_invalidate);
+                }
+            }
+        }
+
+        let plan = {
+            let active = self.staging_ring.as_ref().expect("checked above");
+            active.ring.plan_sparse_prefetch(
+                selected_page_ids,
+                sequence_host_vmm_pages,
+                &self.planes,
+                step_id,
+                self.config.prefetch,
+            )?
         };
-        let plan = active.ring.plan_sparse_prefetch(
-            selected_page_ids,
-            sequence_host_vmm_pages,
-            &self.planes,
-            step_id,
-            self.config.prefetch,
-        )?;
         if plan.latent_copy_ops.is_empty() {
-            active.ring.commit_sparse_prefetch(&plan);
+            if let Some(active) = self.staging_ring.as_mut() {
+                active.ring.commit_sparse_prefetch(&plan);
+            }
+            if let Some(cs) = compute_stream.filter(|_| plan.staging_ring_hits > 0) {
+                let switching_stream = self
+                    .staging_ring
+                    .as_ref()
+                    .and_then(|s| s.exposed_compute_stream)
+                    .is_some_and(|prev| prev != cs);
+                if switching_stream {
+                    let _ = self.ensure_copy_stream_fenced_after_compute(backend)?;
+                }
+                if let Some(active) = self.staging_ring.as_mut() {
+                    active.exposed_compute_stream = Some(cs);
+                }
+            }
             self.metrics.record_prefetch(&plan);
             return Ok(Some(plan));
         }
+
+        // Reverse hazard barrier (`compute_stream -> copy_stream`) before
+        // overwriting/evicting any GDDR7 staging-ring slot.
+        let _ = self.ensure_copy_stream_fenced_after_compute(backend)?;
 
         let event = self.retirements.acquire_event(backend)?;
         match DsaStagingRing::execute_sparse_prefetch(
@@ -2120,7 +2499,12 @@ impl VmmTierRuntime {
             backend,
         ) {
             Ok(()) => {
-                active.ring.commit_sparse_prefetch(&plan);
+                if let Some(active) = self.staging_ring.as_mut() {
+                    active.ring.commit_sparse_prefetch(&plan);
+                    if compute_stream.is_some() {
+                        active.exposed_compute_stream = compute_stream;
+                    }
+                }
                 self.retirements.push_in_flight(event, None);
                 self.metrics.record_prefetch(&plan);
                 if let Some(cs) = compute_stream {
@@ -2129,7 +2513,9 @@ impl VmmTierRuntime {
                 Ok(Some(plan))
             }
             Err(err) => {
-                active.ring.rollback_failed_prefetch(&plan);
+                if let Some(active) = self.staging_ring.as_mut() {
+                    active.ring.rollback_failed_prefetch(&plan);
+                }
                 self.retirements.return_unused_event(event, backend);
                 self.metrics
                     .dsa_prefetch_failures
@@ -2137,6 +2523,28 @@ impl VmmTierRuntime {
                 Err(err)
             }
         }
+    }
+
+    /// Live CUDA convenience wrapper for [`Self::prefetch_dsa_sparse_async`].
+    #[allow(dead_code)]
+    pub(crate) fn prefetch_dsa_sparse_cuda(
+        &mut self,
+        selected_page_ids: &[u64],
+        sequence_host_vmm_pages: usize,
+        step_id: u64,
+        compute_stream: Option<u64>,
+    ) -> Result<Option<DsaSparsePrefetchPlan>> {
+        let Some(cuda) = self.cuda.as_ref().map(Rc::clone) else {
+            return Ok(None);
+        };
+        let mut backend = CudaVmmCopyBackend::new(&cuda);
+        self.prefetch_dsa_sparse_async(
+            selected_page_ids,
+            sequence_host_vmm_pages,
+            step_id,
+            compute_stream,
+            &mut backend,
+        )
     }
 
     /// Live CUDA convenience wrapper for [`Self::poll_retirements`].

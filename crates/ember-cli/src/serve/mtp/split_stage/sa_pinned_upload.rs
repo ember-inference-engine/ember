@@ -28,6 +28,14 @@ use crate::session::sa_extension::SaExtensionBuffers;
 /// repeated reallocations across small batch/depth configurations.
 const MIN_PINNED_SA_BYTES: usize = 4096;
 
+/// Maximum contiguous triggered SA draft row runs emitted individually before
+/// collapsing into one bounding draft span (`16` draft runs + `lengths` +
+/// `prefix_limits` = `18 <= ember_cuda::BATCH_COPY_MAX_ENTRIES = 256`).
+pub(crate) const MAX_SA_SPARSE_RUNS: usize = 16;
+
+/// Stack descriptor capacity for one sparse SA Phase-2 direct WC batch upload.
+pub(crate) const MAX_SA_SPARSE_COPIES: usize = MAX_SA_SPARSE_RUNS + 2;
+
 #[inline]
 fn wc_sfence(is_writecombined: bool) {
     #[cfg(target_arch = "x86_64")]
@@ -348,6 +356,119 @@ impl PinnedSaStaging {
         }
         Ok(())
     }
+
+    /// Pack SA Phase-2 bytes directly into the persistent write-combined pinned
+    /// host slab (`0` intermediate pageable buffer copies) and submit async
+    /// single/batch H2D copy(ies) on `stream`, returning the packed byte count.
+    ///
+    /// Preserves `#563` stream ownership:
+    /// - if `pack` returns `Err` (or fails descriptor validation), no DMA is
+    ///   submitted and `self.last_upload` stays disarmed so the slab remains
+    ///   reusable without syncing;
+    /// - if `pack` returns `Ok` with `0` bytes or `0` non-empty copies, skips
+    ///   DMA and leaves `self.last_upload` disarmed;
+    /// - if `copy_htod_async` / `copy_htod_batch_async` fails (possibly after
+    ///   partial batch enqueue), `self.last_upload` is armed with
+    ///   `Some((Some(Rc::clone(cuda)), stream))` strictly before returning
+    ///   `Err` so subsequent reuse/drop/shutdown syncs or leaks cleanly.
+    pub(crate) fn upload_packed_with<F>(
+        &mut self,
+        cuda: &Rc<Cuda>,
+        stream: u64,
+        max_bytes: usize,
+        pack: F,
+    ) -> Result<usize>
+    where
+        F: FnOnce(&mut [u8], &mut [(u64, usize, usize)]) -> Result<(usize, usize)>,
+    {
+        let mut ops = CudaSaH2dOps { cuda };
+        self.upload_packed_with_ops(&mut ops, Some(Rc::clone(cuda)), stream, max_bytes, pack)
+    }
+
+    fn upload_packed_with_ops<Ops, F>(
+        &mut self,
+        ops: &mut Ops,
+        cuda_owner: Option<Rc<Cuda>>,
+        stream: u64,
+        max_bytes: usize,
+        pack: F,
+    ) -> Result<usize>
+    where
+        Ops: SaH2dOps,
+        F: FnOnce(&mut [u8], &mut [(u64, usize, usize)]) -> Result<(usize, usize)>,
+    {
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        let mut copies = [(0u64, 0usize, 0usize); MAX_SA_SPARSE_COPIES];
+        let validate_and_compact =
+            |used: usize, ncopies: usize, copies: &mut [(u64, usize, usize)]| -> Result<usize> {
+                anyhow::ensure!(
+                    used <= max_bytes,
+                    "SA packed upload used {used} B > budget {max_bytes} B"
+                );
+                anyhow::ensure!(
+                    ncopies <= copies.len(),
+                    "SA packed upload ncopies {ncopies} > {}",
+                    copies.len()
+                );
+                let mut live = 0usize;
+                for i in 0..ncopies {
+                    let (va, off, len) = copies[i];
+                    anyhow::ensure!(
+                        off.checked_add(len).is_some_and(|end| end <= used),
+                        "SA packed descriptor {off}+{len} exceeds packed len {used}"
+                    );
+                    anyhow::ensure!(
+                        va.checked_add(len as u64).is_some(),
+                        "SA packed descriptor VA {va:#x}+{len} overflows u64"
+                    );
+                    if len > 0 {
+                        copies[live] = (va, off, len);
+                        live += 1;
+                    }
+                }
+                copies[..live].sort_unstable_by_key(|&(va, _, _)| va);
+                Ok(live)
+            };
+
+        if stream != 0 {
+            if self.last_upload.is_some() {
+                self.drain_or_leak_with(ops, false);
+            }
+            if let Some(slab) = self.ensure_slab_for(ops, max_bytes) {
+                let (used, ncopies) = pack(&mut slab.as_mut_slice()[..max_bytes], &mut copies[..])?;
+                let live = validate_and_compact(used, ncopies, &mut copies[..])?;
+                if used == 0 || live == 0 {
+                    return Ok(0);
+                }
+                wc_sfence(slab.is_writecombined());
+                let slice = &slab.as_slice()[..used];
+                let res = if live == 1 {
+                    let (va, off, len) = copies[0];
+                    ops.copy_htod_async(stream, va, &slice[off..off + len])
+                } else {
+                    ops.copy_htod_batch_async(stream, slice, &copies[..live])
+                };
+                self.last_upload = Some((cuda_owner, stream));
+                res?;
+                return Ok(used);
+            }
+        }
+
+        // Synchronous pageable fallback (`stream == 0` or pinned allocation
+        // unavailable): safe because `copy_htod_sync` completes before returning.
+        let mut fallback = vec![0u8; max_bytes];
+        let (used, ncopies) = pack(&mut fallback[..max_bytes], &mut copies[..])?;
+        let live = validate_and_compact(used, ncopies, &mut copies[..])?;
+        if used == 0 || live == 0 {
+            return Ok(0);
+        }
+        for &(va, off, len) in &copies[..live] {
+            ops.copy_htod_sync(va, &fallback[off..off + len])?;
+        }
+        Ok(used)
+    }
 }
 
 #[cfg(test)]
@@ -622,5 +743,123 @@ mod tests {
         assert!(staging.buf.is_none());
         drop(staging);
         assert!(ops.syncs.is_empty());
+    }
+
+    #[test]
+    fn upload_packed_direct_splits_pack_err_from_submit_err_and_falls_back_sync() {
+        let mut staging = PinnedSaStaging::default();
+        let mut ops = MockOps::new(true);
+
+        // T2a: pack closure returning `Err` must NOT arm `last_upload` or touch CUDA.
+        let err = staging.upload_packed_with_ops(
+            &mut ops,
+            None,
+            19,
+            64,
+            |_dst, _copies| -> Result<(usize, usize)> { anyhow::bail!("injected pack failure") },
+        );
+        assert!(err.is_err());
+        assert!(staging.last_upload.is_none());
+        assert!(ops.async_batches.is_empty());
+        assert!(ops.async_singles.is_empty());
+        assert!(ops.syncs.is_empty());
+
+        // Validation failure (`ncopies > MAX_SA_SPARSE_COPIES` or `used > max_bytes`)
+        // likewise fails closed with `last_upload` disarmed.
+        assert!(staging
+            .upload_packed_with_ops(&mut ops, None, 19, 64, |_dst, _copies| Ok((
+                64,
+                MAX_SA_SPARSE_COPIES + 1
+            )))
+            .is_err());
+        assert!(staging.last_upload.is_none());
+        assert!(staging
+            .upload_packed_with_ops(&mut ops, None, 19, 64, |_dst, copies| {
+                copies[0] = (0x1000, 0, 64);
+                Ok((65, 1))
+            })
+            .is_err());
+        assert!(staging.last_upload.is_none());
+
+        // Zero bytes or zero live copies is a clean no-op with `last_upload` disarmed.
+        assert_eq!(
+            staging
+                .upload_packed_with_ops(&mut ops, None, 19, 64, |_dst, copies| {
+                    copies[0] = (0x1000, 0, 0);
+                    Ok((0, 1))
+                })
+                .unwrap(),
+            0
+        );
+        assert!(staging.last_upload.is_none());
+
+        // Successful packed multi-span upload sorts ascending by VA and submits one batch
+        // with zero prior syncs (reusing the slab cleanly after T2a pack failure).
+        let used = staging
+            .upload_packed_with_ops(&mut ops, None, 19, 64, |dst, copies| {
+                dst[0..16].fill(0xAA);
+                dst[16..32].fill(0xBB);
+                copies[0] = (0x3000, 16, 16);
+                copies[1] = (0x1000, 0, 16);
+                Ok((32, 2))
+            })
+            .unwrap();
+        assert_eq!(used, 32);
+        assert!(ops.syncs.is_empty());
+        assert_eq!(ops.async_batches.len(), 1);
+        assert_eq!(ops.async_batches[0].0, 19);
+        assert_eq!(ops.async_batches[0].1[0].0, 0x1000);
+        assert_eq!(ops.async_batches[0].1[0].1, vec![0xAA; 16]);
+        assert_eq!(ops.async_batches[0].1[1].0, 0x3000);
+        assert_eq!(ops.async_batches[0].1[1].1, vec![0xBB; 16]);
+        staging.mark_synced();
+
+        // T2b: `copy_htod_batch_async` failure arms `last_upload` BEFORE returning `Err`,
+        // forcing the next upload to sync stream 19 (or leak on failed sync / shutdown).
+        ops.fail_batch = true;
+        assert!(staging
+            .upload_packed_with_ops(&mut ops, None, 19, 64, |dst, copies| {
+                dst[0..32].fill(0xCC);
+                copies[0] = (0x1000, 0, 16);
+                copies[1] = (0x2000, 16, 16);
+                Ok((32, 2))
+            })
+            .is_err());
+        assert!(
+            staging.last_upload.is_some(),
+            "T2b submit error must keep last_upload armed"
+        );
+
+        ops.fail_batch = false;
+        let used2 = staging
+            .upload_packed_with_ops(&mut ops, None, 19, 32, |dst, copies| {
+                dst[0..16].fill(0xDD);
+                copies[0] = (0x2000, 0, 16);
+                Ok((16, 1))
+            })
+            .unwrap();
+        assert_eq!(used2, 16);
+        assert_eq!(ops.syncs, vec![19]);
+        assert_eq!(ops.async_singles.len(), 1);
+
+        // Failed stream sync on subsequent reuse leaks the slab cleanly (`#563`).
+        ops.sync_ok = false;
+        staging.drain_or_leak_with(&mut ops, false);
+        assert_eq!(ops.leaks, 1);
+        assert!(staging.buf.is_none());
+
+        // `stream == 0` / unavailable pinned allocation uses synchronous pageable fallback.
+        let mut s_sync = PinnedSaStaging::default();
+        let mut ops_sync = MockOps::new(false);
+        let fallback_used = s_sync
+            .upload_packed_with_ops(&mut ops_sync, None, 7, 32, |dst, copies| {
+                dst[0..12].fill(0x55);
+                copies[0] = (0x4000, 0, 12);
+                Ok((12, 1))
+            })
+            .unwrap();
+        assert_eq!(fallback_used, 12);
+        assert!(ops_sync.async_singles.is_empty());
+        assert_eq!(ops_sync.sync_fallbacks, vec![(0x4000, vec![0x55; 12])]);
     }
 }

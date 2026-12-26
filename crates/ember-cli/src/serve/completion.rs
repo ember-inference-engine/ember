@@ -530,12 +530,16 @@ pub(crate) fn completion_plan_with_eos_gate_stamped(
     if let Err(message) = validate_timings_json(body) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_priority_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
     // The request-level test switches ride the canonical body so `chat_input`
     // is the one parser (and one boot gate) on this route too.
     TestControls::carry(body, &mut canonical);
     carry_cache_salt(body, &mut canonical);
     carry_prefix_requirement(body, &mut canonical);
     carry_include_timings(body, &mut canonical);
+    carry_priority(body, &mut canonical);
     // Every prompt gets its own canonical body. The shared body is a template:
     // only `prompt` differs, so sampling, stop and stream controls are staged
     // identically on every choice.
@@ -1691,7 +1695,12 @@ pub(crate) fn admit_completion_lane_with(
         ) {
             Ok(admission) => Some(admission),
             Err(error) => {
-                host.completion_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                host.completion_abandon_prelaunch(
+                    slot as i64,
+                    prefix_ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
                 return Err(CompletionGroupRefusal::Capacity {
                     message: error.to_string(),
                     code: "kv_pool_exhausted",
@@ -1707,7 +1716,12 @@ pub(crate) fn admit_completion_lane_with(
         Some(admission) => match host.completion_compose_pool_pages(&resume, admission) {
             Ok((pages, lease)) => (pages, Some(lease)),
             Err(error) => {
-                host.completion_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                host.completion_abandon_prelaunch(
+                    slot as i64,
+                    prefix_ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
                 return Err(CompletionGroupRefusal::Server(error));
             }
         },
@@ -1721,7 +1735,12 @@ pub(crate) fn admit_completion_lane_with(
             &mut resume,
             host.completion_lane_page_ceiling(slot),
         ) {
-            host.completion_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+            host.completion_abandon_prelaunch(
+                slot as i64,
+                prefix_ticket,
+                resume.prefix_slot,
+                resume.snapshot_slot,
+            );
             return Err(CompletionGroupRefusal::Capacity {
                 message: error.to_string(),
                 code: "page_lease_busy",
@@ -1740,6 +1759,7 @@ pub(crate) fn admit_completion_lane_with(
         }
         state.set_generated(index, 0);
     }
+    let priority = priority_from_req(&req);
     Ok(Live {
         sink: LaneSink::new(conn).at_slot(slot as i64),
         lane_uid: crate::dual_mode::live::next_live_lane_uid(),
@@ -1843,6 +1863,7 @@ pub(crate) fn admit_completion_lane_with(
         had_images: false,
         vision_feature_lease: None,
         sharded_kv_active: false,
+        priority,
         active: host.completion_active(),
     })
 }

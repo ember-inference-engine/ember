@@ -116,6 +116,7 @@ impl Serving {
     pub(super) fn dp_ep_record_hetero_prefill_duration(
         &self,
         world: &RankWorld,
+        step_key: (u64, u64),
         per_rank_actions: &[DpEpRankAction],
         graph: &str,
         coexec_meta: Option<(usize, usize)>,
@@ -151,6 +152,7 @@ impl Serving {
                     us,
                     sibling_decode_us,
                 );
+                world.record_dp_ep_stall_step_us_for_rank(self.rank, step_key.0, step_key.1, us);
                 return;
             }
         }
@@ -425,6 +427,7 @@ impl Serving {
                 if step_res.is_ok() && swept_prefill {
                     self.dp_ep_record_hetero_prefill_duration(
                         world,
+                        (decision.generation, decision.world_step),
                         &decision.per_rank_actions,
                         &phase2_graph,
                         coexec_meta,
@@ -480,6 +483,7 @@ impl Serving {
             }
         };
         if plan.submitted.is_empty() {
+            super::recycle_dp_ep_spec_plan(plan);
             ready.extend(waiting);
             *lives = ready;
             let launched = self.launch_hetero_split_zero_live(proposal_graph, verify_graph, ctx);
@@ -517,13 +521,10 @@ impl Serving {
         }
         let snapshots = || spec_step_snapshot_cursor(pre_snapshots.0.iter());
 
-        let mut finished = match self.dp_ep_commit_spec_round_with(
-            &mut ready,
-            trace_step,
-            &plan,
-            false,
-            Some(ctx),
-        ) {
+        let commit =
+            self.dp_ep_commit_spec_round_with(&mut ready, trace_step, &plan, false, Some(ctx));
+        super::recycle_dp_ep_spec_plan(plan);
+        let mut finished = match commit {
             Ok(done) => done,
             Err(err) => {
                 if track_drafts {

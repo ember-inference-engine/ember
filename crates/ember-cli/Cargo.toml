@@ -3,7 +3,7 @@ name = "ember-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Command-line inspector for Flare packages and graphs"
+description = "Standalone Rust/CUDA inference server and package CLI for Ember"
 
 [[bin]]
 name = "ember"

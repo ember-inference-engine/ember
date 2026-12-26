@@ -336,6 +336,8 @@ fn read_trace_value(path: &std::path::Path) -> Value {
 
 #[test]
 fn recorded_trace_request_bodies_pass_the_request_parser() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let root = trace_contract_dir();
     let index_path = root.join("index.json");
     let index: Value = serde_json::from_str(
@@ -346,21 +348,32 @@ fn recorded_trace_request_bodies_pass_the_request_parser() {
     let entries = index["traces"]
         .as_array()
         .unwrap_or_else(|| panic!("{}: traces must be an array", index_path.display()));
+    let jobs: Vec<(String, String)> = entries
+        .iter()
+        .map(|entry| {
+            let id = entry["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{}: an index entry has no id", index_path.display()))
+                .to_owned();
+            let file = entry["file"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{id}: an index entry has no file"))
+                .to_owned();
+            (id, file)
+        })
+        .collect();
 
     let mut serving = omp_cache_serving(128);
     // The replay runner boots with `--allow-ignore-eos`; the body carries the
     // same benchmark control.
     serving.allow_ignore_eos = true;
-    let mut rejects = Vec::new();
-    let mut trace_count = 0usize;
-    let mut turn_count = 0usize;
-    for entry in entries {
-        let id = entry["id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{}: an index entry has no id", index_path.display()));
-        let file = entry["file"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{id}: an index entry has no file"));
+    let tokenizer = Arc::clone(&serving.tokenizer);
+
+    let eval_trace = |prep: &dp_ep_prep::BatchPrepEnv,
+                      idx: usize,
+                      id: &str,
+                      file: &str|
+     -> (usize, usize, Vec<String>) {
         let trace = read_trace_value(&root.join(file));
         let shared = trace["request"]
             .as_object()
@@ -369,7 +382,7 @@ fn recorded_trace_request_bodies_pass_the_request_parser() {
         let turns = trace["turns"]
             .as_array()
             .unwrap_or_else(|| panic!("{id}: turns must be an array"));
-        trace_count += 1;
+        let mut trace_rejects = Vec::new();
         for (turn_index, turn) in turns.iter().enumerate() {
             let mut body = serde_json::Map::new();
             body.insert("model".to_string(), json!("trace-contract"));
@@ -381,16 +394,83 @@ fn recorded_trace_request_bodies_pass_the_request_parser() {
             for (key, value) in &shared {
                 body.insert(key.clone(), value.clone());
             }
-            turn_count += 1;
-            if let Err(error) = chat_input(
-                &serving,
-                serving.tokenizer.as_ref(),
+            if let Err(error) = chat_input_with(
+                prep,
+                tokenizer.as_ref(),
                 &Value::Object(body),
                 "/v1/chat/completions",
             ) {
-                rejects.push(format!("{id} turn {turn_index}: {error:#}"));
+                trace_rejects.push(format!("{id} turn {turn_index}: {error:#}"));
             }
         }
+        (idx, turns.len(), trace_rejects)
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(jobs.len().max(1));
+    // Give each worker its own prefix/token caches (while sharing the frozen
+    // `Arc<Tokenizer>`) so concurrent multi-turn traces never evict each
+    // other's in-flight conversation prefix or contend on one mutex.
+    let worker_preps: Vec<dp_ep_prep::BatchPrepEnv> = (0..workers)
+        .map(|_| {
+            serving.prompt_tokens = Arc::new(std::sync::Mutex::new(
+                crate::prompt_token_cache::PromptTokenCache::new(),
+            ));
+            serving.raw_body_cache = Arc::new(raw_body_cache::RawChatPrefixCache::new());
+            serving.batch_prep_env(Arc::new(AtomicBool::new(false)))
+        })
+        .collect();
+    let mut results: Vec<(usize, usize, Vec<String>)> = if workers <= 1 {
+        let prep = &worker_preps[0];
+        jobs.iter()
+            .enumerate()
+            .map(|(idx, (id, file))| eval_trace(prep, idx, id, file))
+            .collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let jobs_ref = &jobs;
+        let eval_ref = &eval_trace;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (worker, prep) in worker_preps.iter().enumerate() {
+                let next_ref = &next;
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("trace-contract-{worker}"))
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= jobs_ref.len() {
+                                    break;
+                                }
+                                let (ref id, ref file) = jobs_ref[idx];
+                                local.push(eval_ref(prep, idx, id, file));
+                            }
+                            local
+                        })
+                        .expect("spawn trace-contract worker thread"),
+                );
+            }
+            let mut merged = Vec::with_capacity(jobs.len());
+            for handle in handles {
+                merged.extend(handle.join().expect("trace-contract worker panicked"));
+            }
+            merged
+        })
+    };
+    results.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+    let trace_count = results.len();
+    let mut turn_count = 0usize;
+    let mut rejects = Vec::new();
+    for (_, turns_len, trace_rejects) in results {
+        turn_count += turns_len;
+        rejects.extend(trace_rejects);
     }
     for reject in &rejects {
         println!("TRACE-REJECT {reject}");

@@ -305,10 +305,15 @@ fn host_restore_reattaches_parked_session_ownership_for_delete() {
         "restore re-attached the parked session identity"
     );
 
+    assert!(
+        serving.host_tier.records.is_empty(),
+        "ordinary local commit_restore drops the host copy instead of retaining a duplicate"
+    );
+
     let outcome = serving.release_session_prefix("cell/restored/run-0", None);
     assert_eq!(
-        outcome.released_entries, 2,
-        "DELETE reclaimed the restored resident checkpoint and its retained host copy"
+        outcome.released_entries, 1,
+        "DELETE reclaimed the restored resident checkpoint (host copy already dropped on commit)"
     );
     assert!(
         serving.cached.is_empty(),
@@ -316,7 +321,7 @@ fn host_restore_reattaches_parked_session_ownership_for_delete() {
     );
     assert!(
         serving.host_tier.records.is_empty(),
-        "DELETE also reclaimed the retained host copy"
+        "host tier stays empty after DELETE"
     );
     assert_eq!(
         serving.session_owners.seqs_for("cell/restored/run-0", None),

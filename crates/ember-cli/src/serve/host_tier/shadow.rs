@@ -108,7 +108,58 @@ pub(super) fn next_shadow_remaining(
     base.saturating_sub(moved_bytes)
 }
 
+/// Returns `true` when `pages` contains at least one Host-NUMA VMM L2 page
+/// within `[vram_boundary, total_capacity)`.
+#[inline]
+pub(super) fn pages_hit_host_vmm(pages: &[u32], host_vmm_bounds: Option<(u64, u64)>) -> bool {
+    let Some((vram_boundary, total_capacity)) = host_vmm_bounds else {
+        return false;
+    };
+    pages.iter().any(|&pid| {
+        let p = u64::from(pid);
+        p >= vram_boundary && p < total_capacity
+    })
+}
+
+/// Returns `true` when `entry`'s own [`ember_core::PageLease`] holds at least
+/// one Host-NUMA VMM L2 page within `[vram_boundary, total_capacity)`.
+///
+/// Because `entry.lease` owns only `entry`'s own delta pages (never strictly
+/// shorter ancestor pages stripped by `RecordPages::Delta`), a `true` result
+/// guarantees that `entry`'s synchronous gather slice hits Host-VMM.
+#[inline]
+pub(super) fn entry_lease_hits_host_vmm(
+    entry: &CachedPrefix,
+    host_vmm_bounds: Option<(u64, u64)>,
+) -> bool {
+    let Some((vram_boundary, total_capacity)) = host_vmm_bounds else {
+        return false;
+    };
+    entry.lease.as_ref().is_some_and(|lease| {
+        lease
+            .pages()
+            .iter()
+            .any(|&pid| pid >= vram_boundary && pid < total_capacity)
+    })
+}
+
 impl Serving {
+    /// Returns `(vram_boundary, total_capacity)` when this boot's `PagePool`
+    /// has a live Host-NUMA VMM L2 tier (`None` on pure-VRAM or unpooled boots).
+    #[inline]
+    pub(super) fn host_vmm_page_bounds(&self) -> Option<(u64, u64)> {
+        self.kv_pool
+            .as_ref()
+            .filter(|p| p.has_host_vmm_tier())
+            .map(|p| {
+                let ts = p.tier_stats();
+                (
+                    ts.vram_capacity as u64,
+                    ts.vram_capacity.saturating_add(ts.host_vmm_capacity) as u64,
+                )
+            })
+    }
+
     /// Promote already shadow-preparked victims into [`HostTier`] in O(1)
     /// without ever running synchronous D2H gathers on the critical serving
     /// thread. Used by `evict_idle_host_vmm_pages_with_fence_slots` so L2
@@ -116,6 +167,70 @@ impl Serving {
     /// -> Host` synchronously during wave maintenance or hit promotion.
     pub(crate) fn promote_preparked_policy_victims(&mut self, victims: &mut [CachedPrefix]) {
         self.park_policy_victims_with(victims, false);
+    }
+
+    /// Returns `true` when `record` still satisfies shadow pre-park promotion
+    /// invariants for `meta` / `origin` under `excluded_slots`.
+    pub(super) fn prepark_record_promotable(
+        &self,
+        record: &HostRecord,
+        meta: &CachedPrefix,
+        origin: [u8; 32],
+        excluded_slots: &[i64],
+    ) -> bool {
+        let base_still_valid = match record.pages_kind {
+            RecordPages::Full => true,
+            RecordPages::Delta {
+                base_origin,
+                base_span,
+                base_pages,
+            } => {
+                !self.host_tier.has_delta_referencing(origin)
+                    && (self.host_tier.has_committed_full_origin(base_origin)
+                        || self
+                            .find_compatible_resident_base_slot_fast(meta, base_span, base_pages)
+                            .is_some_and(|slot| !excluded_slots.contains(&slot)))
+            }
+        };
+        let total_pages = meta.key.span() / self.page_tokens.max(1);
+        base_still_valid
+            && Some(record.image.pages()) == record.pages_kind.expected_image_pages(total_pages)
+    }
+
+    /// Inspect any matching shadow pre-park for `origin` before registering a
+    /// cross-rank `PublishClaimGuard`: return its [`RecordPages`] kind when
+    /// promotable, or immediately recycle stale pre-parks and return `None` so
+    /// pre-claim guards (`!allow_sync_gather`, Host-VMM double-PCIe skip,
+    /// `can_fit_park`) execute before sibling ranks can deduplicate against a
+    /// doomed in-flight claim.
+    pub(super) fn inspect_or_recycle_stale_prepark(
+        &mut self,
+        entry: &CachedPrefix,
+        origin: [u8; 32],
+        excluded_slots: &[i64],
+    ) -> Option<RecordPages> {
+        let mut meta: Option<CachedPrefix> = None;
+        while let Some(idx) = self
+            .host_tier
+            .preparked
+            .iter()
+            .position(|pre| pre.record.origin == origin)
+        {
+            let meta_ref = meta.get_or_insert_with(|| stripped_meta(entry, origin));
+            let kind = self.host_tier.preparked[idx].record.pages_kind;
+            if self.prepark_record_promotable(
+                &self.host_tier.preparked[idx].record,
+                meta_ref,
+                origin,
+                excluded_slots,
+            ) {
+                return Some(kind);
+            }
+            if let Some(stale) = self.host_tier.remove_preparked_at(idx) {
+                self.host_tier.recycle_record(stale);
+            }
+        }
+        None
     }
 
     pub(super) fn kv_pool_under_prepark_pressure(&self) -> bool {
@@ -287,6 +402,10 @@ impl Serving {
         let Some(row_bytes) = state_row_stride(&self.s.plan) else {
             return false;
         };
+        if !self.host_tier.preparked.is_empty() || self.host_tier.active_prepark.is_some() {
+            self.resident_chain_index
+                .ensure_synced(&self.cached, self.page_tokens);
+        }
         self.host_tier
             .prune_orphaned_preparked_with_index(&self.cached, &self.resident_chain_index);
 
@@ -865,27 +984,9 @@ impl Serving {
             &preparked_buf[..preparked_len],
             Some(&self.host_tier.prefix_hits),
         );
-        let host_vmm_bounds = self
-            .kv_pool
-            .as_ref()
-            .filter(|p| p.has_host_vmm_tier())
-            .map(|p| {
-                let ts = p.tier_stats();
-                (
-                    ts.vram_capacity as u64,
-                    ts.vram_capacity.saturating_add(ts.host_vmm_capacity) as u64,
-                )
-            });
+        let host_vmm_bounds = self.host_vmm_page_bounds();
         let not_host_vmm = |entry: &CachedPrefix| -> bool {
-            let Some((vram_boundary, total_capacity)) = host_vmm_bounds else {
-                return false;
-            };
-            !entry.lease.as_ref().is_some_and(|lease| {
-                lease
-                    .pages()
-                    .iter()
-                    .any(|&pid| pid >= vram_boundary && pid < total_capacity)
-            })
+            host_vmm_bounds.is_some() && !entry_lease_hits_host_vmm(entry, host_vmm_bounds)
         };
         heap_buf.clear();
         for (index, entry) in self.cached.iter().enumerate() {
@@ -1429,5 +1530,403 @@ mod tests {
         let mut evicted = vec![unpreparked];
         serving.promote_preparked_policy_victims(&mut evicted);
         assert!(!serving.host_tier.test_has_prepark_watch());
+    }
+
+    #[test]
+    fn park_policy_victims_skips_sync_gather_for_host_vmm_pages_and_keeps_prepark_and_vram() {
+        use crate::serve::tests::{cached_for, replay_plan, replay_serving, test_boot};
+        use ember_core::{KvHygiene, PageAllocPolicy, PagePool, PageTier};
+
+        let boot = test_boot(0x63, 16);
+        let pool = PagePool::with_tiers(8, 8, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut serving = replay_serving(false, &[], false);
+        serving.page_tokens = 16;
+        serving.prefix_boot = Some(boot.clone());
+        serving.kv_pool = Some(pool.clone());
+        serving.kv_planes = vec![KvPlane {
+            va: 0x1000,
+            page_bytes: 64,
+            pages: 16,
+            ..Default::default()
+        }];
+        serving.slot_lo = 1;
+        serving.slot_hi = 16;
+        serving.host_tier = HostTier::with_bound(1 << 20);
+        let mut plan = replay_plan();
+        plan.buffers.push(ember_core::plan::BufferBinding {
+            name: "state_pool".to_string(),
+            capacity: 16 * 64,
+            dtype: "uint8".to_string(),
+            shape: vec![16, 64],
+            device: None,
+            offset: Some(0),
+            arena_selector: None,
+        });
+        serving.plan_override = Some(plan);
+
+        // 1. Un-preparked Host-VMM victim (`pages = [8]` in `[8, 16)`) with
+        //    `allow_sync_gather = true` (all non-L2 eviction call sites):
+        //    skips sync double-PCIe D2H cleanly without touching `transfer`.
+        let host_lease = pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+        let host_pid = host_lease.pages()[0] as i32;
+        assert!(host_pid >= 8);
+        let mut host_victim = cached_for(&boot, &(0..16).collect::<Vec<_>>(), 2, 0, 1);
+        host_victim.pages = vec![host_pid];
+        host_victim.lease = Some(host_lease);
+        host_victim.writer = Some((1, 2));
+        host_victim.seq = 10;
+
+        let mut fence = ParkBurstFence::Pending;
+        serving
+            .park_one_victim(&host_victim, &[2], &mut fence, true)
+            .expect("un-preparked HostVmm victim must skip sync gather even when allow_sync_gather=true");
+        assert!(serving.host_tier.records.is_empty());
+
+        // 2. Contrast: un-preparked pure-VRAM victim (`pages = [0]` in `[0, 8)`)
+        //    on the same two-tier pool STILL reaches the single-hop VRAM gather path.
+        let vram_lease = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
+        let vram_pid = vram_lease.pages()[0] as i32;
+        assert!(vram_pid < 8);
+        let mut vram_victim = cached_for(&boot, &(16..32).collect::<Vec<_>>(), 3, 0, 1);
+        vram_victim.pages = vec![vram_pid];
+        vram_victim.lease = Some(vram_lease);
+        vram_victim.writer = Some((1, 3));
+        vram_victim.seq = 11;
+
+        let vram_err = serving
+            .park_one_victim(&vram_victim, &[3], &mut fence, true)
+            .expect_err("pure-VRAM victim must still attempt single-hop sync gather");
+        assert!(
+            format!("{vram_err:#}").contains("host tier transfer was not prepared"),
+            "unexpected error: {vram_err:#}"
+        );
+
+        // 3. Pre-parked Host-VMM victim with `allow_sync_gather = true`:
+        //    still O(1)-promotes into `records` with zero device I/O.
+        let host_lease_b = pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+        let host_pid_b = host_lease_b.pages()[0] as i32;
+        let mut preparked_host = cached_for(&boot, &(32..48).collect::<Vec<_>>(), 4, 0, 1);
+        preparked_host.pages = vec![host_pid_b];
+        preparked_host.lease = Some(host_lease_b);
+        preparked_host.writer = Some((1, 4));
+        preparked_host.seq = 12;
+        let origin_b = serving
+            .entry_park_origin(&preparked_host, 64)
+            .expect("origin for preparked host victim");
+        let image_b = HostImage::test_payload(vec![2u8; 128], vec![64], 16, 64).unwrap();
+        let rec_b = HostRecord {
+            id: 0,
+            origin: origin_b,
+            meta: stripped_meta(&preparked_host, origin_b),
+            image: Arc::new(image_b),
+            pages_kind: RecordPages::Full,
+            backing_key: None,
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = rec_b.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: preparked_host.seq,
+            record: rec_b,
+        });
+
+        serving
+            .park_one_victim(&preparked_host, &[4], &mut fence, true)
+            .expect("pre-parked HostVmm victim must O(1)-promote under allow_sync_gather=true");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(serving.host_tier.records.len(), 1);
+        assert!(serving.host_tier.has_local_origin(origin_b));
+
+        // 4. Stale pre-park (Delta whose base is missing) on a Host-VMM victim:
+        //    recycles the stale pre-park and skips sync fallback instead of
+        //    falling through to double-PCIe `gather_with_row`.
+        let host_lease_c = pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+        let host_pid_c = host_lease_c.pages()[0] as i32;
+        let mut stale_host = cached_for(&boot, &(48..64).collect::<Vec<_>>(), 5, 0, 1);
+        stale_host.pages = vec![host_pid_c];
+        stale_host.lease = Some(host_lease_c);
+        stale_host.writer = Some((1, 5));
+        stale_host.seq = 13;
+        let origin_c = serving
+            .entry_park_origin(&stale_host, 64)
+            .expect("origin for stale prepark victim");
+        let image_c = HostImage::test_payload(vec![3u8; 64], vec![64], 16, 64).unwrap();
+        let rec_c = HostRecord {
+            id: 0,
+            origin: origin_c,
+            meta: stripped_meta(&stale_host, origin_c),
+            image: Arc::new(image_c),
+            pages_kind: RecordPages::Delta {
+                base_origin: [0xEE; 32],
+                base_span: 16,
+                base_pages: 1,
+            },
+            backing_key: None,
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = rec_c.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: stale_host.seq,
+            record: rec_c,
+        });
+
+        serving
+            .park_one_victim(&stale_host, &[5], &mut fence, true)
+            .expect("stale HostVmm pre-park rejection must not fall through to sync D2H");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(serving.host_tier.records.len(), 1);
+
+        // 5. Mixed-tier Delta vs Full: a child whose resident ancestor base is
+        //    in Host-VMM (`[host_pid]`) and whose own delta page is in VRAM
+        //    (`[vram_pid2]`) gathers only `[vram_pid2]` when delta-eligible,
+        //    but skips sync gather when its ancestor is co-evicted (`Full`).
+        let anc_lease = pool.lease_in_tier(PageTier::HostVmm, 1).unwrap();
+        let anc_pid = anc_lease.pages()[0] as i32;
+        let mut anc = cached_for(&boot, &(100..116).collect::<Vec<_>>(), 6, 0, 1);
+        anc.pages = vec![anc_pid];
+        anc.lease = Some(anc_lease);
+        anc.writer = Some((1, 6));
+        anc.seq = 14;
+        anc.link = Some(ChainLink {
+            parent: None,
+            reply: false,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: true,
+            shared_or_forked: true,
+            reused: true,
+        });
+        serving.cached.push_back(anc);
+
+        let child_lease = pool.lease_in_tier(PageTier::Vram, 1).unwrap();
+        let child_pid = child_lease.pages()[0] as i32;
+        let mut child = cached_for(&boot, &(100..132).collect::<Vec<_>>(), 7, 0, 2);
+        child.pages = vec![anc_pid, child_pid];
+        child.lease = Some(child_lease);
+        child.writer = Some((1, 7));
+        child.seq = 15;
+        child.link = Some(ChainLink {
+            parent: Some(6),
+            reply: false,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: false,
+            shared_or_forked: false,
+            reused: false,
+        });
+
+        // With ancestor slot 6 still resident, `delta_base_for_park` selects
+        // `Delta { base_pages: 1 }`, so `gather_pages = [child_pid]` (VRAM only)
+        // and reaches single-hop sync transfer.
+        let delta_err = serving
+            .park_one_victim(&child, &[7], &mut fence, true)
+            .expect_err("VRAM-only delta tail must still reach single-hop sync gather");
+        assert!(
+            format!("{delta_err:#}").contains("host tier transfer was not prepared"),
+            "unexpected error: {delta_err:#}"
+        );
+
+        // When ancestor slot 6 is co-evicted (`excluded_slots = &[6, 7]`), the
+        // child falls back to `Full` (`gather_pages = [anc_pid, child_pid]`,
+        // hitting Host-VMM) and skips sync gather cleanly.
+        serving
+            .park_one_victim(&child, &[6, 7], &mut fence, true)
+            .expect("Full gather spanning HostVmm ancestor must skip sync double-PCIe D2H");
+
+        // 6. Early fast-skip in `park_policy_victims` when HostTier is empty and
+        //    every victim's lease lives in Host-VMM: still clears `prepark_watch`
+        //    and avoids lazily activating HostTier (`host_tier_ready()`).
+        serving.host_tier = HostTier::with_bound(1 << 20);
+        serving.host_tier.test_arm_prepark_watch(2, 10, 0);
+        let mut early_victims = vec![host_victim];
+        serving.park_policy_victims(&mut early_victims);
+        assert!(!serving.host_tier.test_has_prepark_watch());
+        assert!(serving.host_tier.transfer.is_none());
+        assert_eq!(serving.host_tier.headroom_declines, 0);
+    }
+
+    #[test]
+    fn stale_prepark_rejection_does_not_register_doomed_shared_publish_claim() {
+        use crate::serve::tests::{cached_for, replay_plan, replay_serving, test_boot};
+        use ember_core::{KvHygiene, PageAllocPolicy, PagePool, PageTier};
+
+        let boot = test_boot(0x64, 16);
+        let pool = PagePool::with_tiers(4, 4, KvHygiene::Off, PageAllocPolicy::Buddy);
+        let mut serving = replay_serving(false, &[], false);
+        serving.page_tokens = 16;
+        serving.prefix_boot = Some(boot.clone());
+        serving.kv_pool = Some(pool.clone());
+        serving.kv_planes = vec![KvPlane {
+            va: 0x1000,
+            page_bytes: 64,
+            pages: 8,
+            ..Default::default()
+        }];
+        serving.slot_lo = 1;
+        serving.slot_hi = 8;
+        let shared = Arc::new(SharedHostTier::new());
+        serving.host_tier = HostTier::with_bound(1 << 20);
+        serving.host_tier.attach_shared(Arc::clone(&shared));
+        let mut plan = replay_plan();
+        plan.buffers.push(ember_core::plan::BufferBinding {
+            name: "state_pool".to_string(),
+            capacity: 8 * 64,
+            dtype: "uint8".to_string(),
+            shape: vec![8, 64],
+            device: None,
+            offset: Some(0),
+            arena_selector: None,
+        });
+        serving.plan_override = Some(plan);
+
+        // 1. Stale `Delta` pre-park (missing base, valid 1-page delta image for
+        //    a 2-page Host-VMM victim) under `allow_sync_gather = true`:
+        //    recycled BEFORE registering a cross-rank `PublishClaimGuard`, so
+        //    `SharedHostTier` never sees a doomed in-flight claim.
+        let host_lease = pool.lease_in_tier(PageTier::HostVmm, 2).unwrap();
+        let host_pages: Vec<i32> = host_lease.pages().iter().map(|&p| p as i32).collect();
+        let mut stale_host = cached_for(&boot, &(0..32).collect::<Vec<_>>(), 1, 0, 2);
+        stale_host.pages = host_pages;
+        stale_host.lease = Some(host_lease);
+        stale_host.writer = Some((1, 1));
+        stale_host.seq = 21;
+        let origin_stale_host = serving
+            .entry_park_origin(&stale_host, 64)
+            .expect("origin for stale host victim");
+        let backing_key_host = serving
+            .entry_backing_key(&stale_host, 64)
+            .expect("test fixture must exercise SharedHostTier claim path");
+        let stale_img = HostImage::test_payload(vec![1u8; 128], vec![64], 16, 64).unwrap();
+        assert_eq!(stale_img.pages(), 1);
+        let stale_rec = HostRecord {
+            id: 0,
+            origin: origin_stale_host,
+            meta: stripped_meta(&stale_host, origin_stale_host),
+            image: Arc::new(stale_img),
+            pages_kind: RecordPages::Delta {
+                base_origin: [0xAB; 32],
+                base_span: 16,
+                base_pages: 1,
+            },
+            backing_key: Some(backing_key_host),
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = stale_rec.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: stale_host.seq,
+            record: stale_rec,
+        });
+
+        let mut fence = ParkBurstFence::Pending;
+        serving
+            .park_one_victim(&stale_host, &[1], &mut fence, true)
+            .expect("stale HostVmm pre-park must recycle and skip sync gather");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(shared.test_claim_count(), 0);
+        assert_eq!(shared.inflight_len(), 0);
+        assert_eq!(shared.len(), 0);
+
+        // 2. Stale `Delta` pre-park on a 2-page VRAM victim under
+        //    `allow_sync_gather = false` (`promote_preparked_policy_victims`):
+        //    recycled BEFORE claiming as well.
+        let vram_lease = pool.lease_in_tier(PageTier::Vram, 2).unwrap();
+        let vram_pages: Vec<i32> = vram_lease.pages().iter().map(|&p| p as i32).collect();
+        let mut stale_vram = cached_for(&boot, &(32..64).collect::<Vec<_>>(), 2, 0, 2);
+        stale_vram.pages = vram_pages;
+        stale_vram.lease = Some(vram_lease);
+        stale_vram.writer = Some((1, 2));
+        stale_vram.seq = 22;
+        let origin_stale_vram = serving
+            .entry_park_origin(&stale_vram, 64)
+            .expect("origin for stale vram victim");
+        let backing_key_vram = serving
+            .entry_backing_key(&stale_vram, 64)
+            .expect("backing key for vram victim");
+        let stale_img2 = HostImage::test_payload(vec![2u8; 128], vec![64], 16, 64).unwrap();
+        let stale_rec2 = HostRecord {
+            id: 0,
+            origin: origin_stale_vram,
+            meta: stripped_meta(&stale_vram, origin_stale_vram),
+            image: Arc::new(stale_img2),
+            pages_kind: RecordPages::Delta {
+                base_origin: [0xCD; 32],
+                base_span: 16,
+                base_pages: 1,
+            },
+            backing_key: Some(backing_key_vram),
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = stale_rec2.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: stale_vram.seq,
+            record: stale_rec2,
+        });
+
+        serving
+            .park_one_victim(&stale_vram, &[2], &mut fence, false)
+            .expect("stale pre-park under allow_sync_gather=false must skip without claiming");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(shared.test_claim_count(), 0);
+        assert_eq!(shared.inflight_len(), 0);
+        assert_eq!(shared.len(), 0);
+
+        // 3. Mismatched-page `Full` pre-park (1 page instead of 2) on Host-VMM
+        //    victim: also recycled BEFORE claiming (`test_claim_count == 0`).
+        let bad_pages_img = HostImage::test_payload(vec![4u8; 128], vec![64], 16, 64).unwrap();
+        assert_eq!(bad_pages_img.pages(), 1);
+        let bad_pages_rec = HostRecord {
+            id: 0,
+            origin: origin_stale_host,
+            meta: stripped_meta(&stale_host, origin_stale_host),
+            image: Arc::new(bad_pages_img),
+            pages_kind: RecordPages::Full,
+            backing_key: Some(backing_key_host),
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = bad_pages_rec.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: stale_host.seq,
+            record: bad_pages_rec,
+        });
+
+        serving
+            .park_one_victim(&stale_host, &[1], &mut fence, true)
+            .expect("page-mismatched pre-park must recycle and skip sync gather without claiming");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(shared.test_claim_count(), 0);
+        assert_eq!(shared.inflight_len(), 0);
+        assert_eq!(shared.len(), 0);
+
+        // 4. Valid 2-page `Full` pre-park (2*64 + 64 = 192 B) on a Host-VMM
+        //    victim STILL claims, O(1)-promotes, and publishes into `SharedHostTier`.
+        let valid_img = HostImage::test_payload(vec![3u8; 192], vec![64], 16, 64).unwrap();
+        assert_eq!(valid_img.pages(), 2);
+        let valid_rec = HostRecord {
+            id: 0,
+            origin: origin_stale_host,
+            meta: stripped_meta(&stale_host, origin_stale_host),
+            image: Arc::new(valid_img),
+            pages_kind: RecordPages::Full,
+            backing_key: Some(backing_key_host),
+            peer_sourced: false,
+            session: None,
+        };
+        serving.host_tier.preparked_bytes = valid_rec.bytes();
+        serving.host_tier.preparked.push_back(PreparkedEntry {
+            seq: stale_host.seq,
+            record: valid_rec,
+        });
+
+        serving
+            .park_one_victim(&stale_host, &[1], &mut fence, true)
+            .expect("valid Full pre-park must still claim, promote, and publish");
+        assert!(serving.host_tier.preparked.is_empty());
+        assert_eq!(shared.test_claim_count(), 1);
+        assert_eq!(shared.inflight_len(), 0);
+        assert_eq!(shared.len(), 1);
     }
 }

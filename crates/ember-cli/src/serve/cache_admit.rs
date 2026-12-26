@@ -100,15 +100,29 @@ pub(crate) fn verify_pooled_stage(
 /// is what a batch trace and the completion record call the row; the second
 /// return value maps it to the lane's current position in `live` (a row whose
 /// lane left `live` has no checks and a `None` entry).
+#[cfg(test)]
 pub(crate) fn collect_page_tag_checks<'a>(
     page_tokens: usize,
     inflight: &DenseInflight,
     live: &'a [Live],
 ) -> Result<(impl Iterator<Item = PageTagCheck> + 'a, Vec<Option<usize>>)> {
+    let row_map = inflight.row_map();
+    collect_page_tag_checks_with_map(page_tokens, inflight, &row_map, live)
+}
+
+/// Shared-map counterpart to [`collect_page_tag_checks`] reusing a hoisted
+/// [`DenseRowMap`] across the dense drain without rebuilding or scanning linearly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn collect_page_tag_checks_with_map<'a>(
+    page_tokens: usize,
+    inflight: &DenseInflight,
+    row_map: &DenseRowMap,
+    live: &'a [Live],
+) -> Result<(impl Iterator<Item = PageTagCheck> + 'a, Vec<Option<usize>>)> {
     let mut spans = Vec::with_capacity(2 * inflight.slots.len());
     let mut row_to_live = vec![None; inflight.slots.len()];
     for (index, lane) in live.iter().enumerate() {
-        let Some(row) = inflight.row_for(lane) else {
+        let Some(row) = row_map.row_for(lane) else {
             continue;
         };
         let restored = lane.prefix_page_count(page_tokens);

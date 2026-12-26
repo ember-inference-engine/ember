@@ -1,6 +1,6 @@
 //! Canonical 6-plane `CsfBlockPayload.storage` layout, validation, and
 //! `page_bases` rebasing for online P2P CSF shadow-expert swaps
-//! (`david/ember#2641 c146354`, `c146361`).
+//! for 4-rank DP-EP shadow replication.
 //!
 //! Each CSF-compressed expert blockscale tensor (`nvfp4_csf.{first,second}.scales.storage`)
 //! is a single contiguous `uint8` buffer containing a `1024 B` header (`[0..8)` holds
@@ -347,7 +347,7 @@ pub(crate) struct ShadowCsfPlaneSpan {
     /// region (`local_experts * layout.page_bases_expert_bytes` bytes starting
     /// at `base_va + layout.page_bases_offset`), populated once at boot shadow
     /// registration so live Phase 1/2 swaps rebase on CPU + `HtoD` with zero
-    /// live serving-time D2H readback (`david/ember#2641 c149574`/`c149585`).
+    /// live serving-time D2H readback.
     pub(crate) host_native_page_bases: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn dsv41_csf_layout_matches_c146354_reference_bytes_exactly() {
-        // Exact DSV4.1 reference numbers from david/ember#2641 c146354:
+        // Exact DSV4.1 reference numbers:
         // hidden=5120, inter=2304, local=96, K_l=8 -> 104 experts, C=256.
         let w13 = CsfStorageLayout::compute(104, 2, 2304, 160, 256).unwrap();
         assert_eq!(w13.num_slots, 208);

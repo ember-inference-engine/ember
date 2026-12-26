@@ -25,6 +25,10 @@ pub(super) struct PendingDurationSlot {
     graph_len: AtomicU8,
     us: AtomicU64,
     graph_words: [AtomicU64; MAX_INLINE_GRAPH_NAME_BYTES / 8],
+    stall_state: AtomicU8,
+    stall_gen: AtomicU64,
+    stall_step: AtomicU64,
+    stall_us: AtomicU64,
 }
 
 impl PendingDurationSlot {
@@ -52,12 +56,91 @@ impl PendingDurationSlot {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            stall_state: AtomicU8::new(DURATION_SLOT_EMPTY),
+            stall_gen: AtomicU64::new(0),
+            stall_step: AtomicU64::new(0),
+            stall_us: AtomicU64::new(0),
         }
     }
 
     #[inline]
     pub(super) fn is_pending(&self) -> bool {
         self.state.load(Ordering::Acquire) != DURATION_SLOT_EMPTY
+    }
+
+    #[inline]
+    pub(super) fn is_stall_pending(&self) -> bool {
+        self.stall_state.load(Ordering::Acquire) != DURATION_SLOT_EMPTY
+    }
+
+    /// Lock-free per-rank wave wall-time publication for closed-loop
+    /// `StallBoundedPrefillSlicer` max-reduction on the coordinator.
+    #[inline]
+    pub(super) fn push_stall(&self, generation: u64, world_step: u64, wall_us: u64) {
+        if wall_us == 0 {
+            return;
+        }
+        loop {
+            let cur = self.stall_state.load(Ordering::Acquire);
+            if cur == DURATION_SLOT_WRITING {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .stall_state
+                .compare_exchange(
+                    cur,
+                    DURATION_SLOT_WRITING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let prev_same = cur == DURATION_SLOT_READY
+                    && self.stall_gen.load(Ordering::Relaxed) == generation
+                    && self.stall_step.load(Ordering::Relaxed) == world_step;
+                let kept_us = if prev_same {
+                    self.stall_us.load(Ordering::Relaxed).max(wall_us)
+                } else {
+                    wall_us
+                };
+                self.stall_gen.store(generation, Ordering::Relaxed);
+                self.stall_step.store(world_step, Ordering::Relaxed);
+                self.stall_us.store(kept_us, Ordering::Relaxed);
+                self.stall_state
+                    .store(DURATION_SLOT_READY, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_stall_locked(&self) -> Option<(u64, u64, u64)> {
+        loop {
+            match self.stall_state.load(Ordering::Acquire) {
+                DURATION_SLOT_EMPTY => return None,
+                DURATION_SLOT_WRITING => std::hint::spin_loop(),
+                _ => {
+                    if self
+                        .stall_state
+                        .compare_exchange(
+                            DURATION_SLOT_READY,
+                            DURATION_SLOT_WRITING,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        let generation = self.stall_gen.load(Ordering::Relaxed);
+                        let world_step = self.stall_step.load(Ordering::Relaxed);
+                        let wall_us = self.stall_us.load(Ordering::Relaxed);
+                        self.stall_state
+                            .store(DURATION_SLOT_EMPTY, Ordering::Release);
+                        return Some((generation, world_step, wall_us));
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -130,17 +213,52 @@ impl DpEpGraphDurationTracker {
         }
     }
 
-    /// Drain all lock-free per-rank staged duration samples in deterministic
-    /// rank order, calling `unix_now_secs()` at most once for the whole batch.
+    /// Drain all lock-free per-rank staged graph-duration samples in
+    /// deterministic rank order, calling `unix_now_secs()` at most once for the
+    /// whole batch.
+    ///
+    /// Stall-slicer wall samples are intentionally NOT drained here because
+    /// mid-wave readers (such as `record_dp_ep_coexec_duration_us`) can run
+    /// before slower sibling ranks publish their wave completion; use
+    /// [`Self::drain_staged_stall`] strictly at the lockstep coordinator
+    /// barrier inside `decide_dp_ep_step`.
     pub(super) fn drain_staged(&mut self) {
         let Some(slots) = self.staged_durations.as_ref().map(Arc::clone) else {
             return;
         };
-        if !slots.iter().any(PendingDurationSlot::is_pending) {
-            return;
+        if slots.iter().any(PendingDurationSlot::is_pending) {
+            let observed_at_secs = duration_cache::unix_now_secs();
+            self.drain_staged_slots_at(&slots, observed_at_secs);
         }
-        let observed_at_secs = duration_cache::unix_now_secs();
-        self.drain_staged_slots_at(&slots, observed_at_secs);
+    }
+
+    /// Drain all lock-free per-rank staged wave wall-time samples at the
+    /// lockstep coordinator barrier and fold `max(wall_us)` across every rank
+    /// that published for the preceding wave into `stall_slicer`.
+    pub(super) fn drain_staged_stall(&mut self) {
+        let Some(slots) = self.staged_durations.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if slots.iter().any(PendingDurationSlot::is_stall_pending) {
+            self.drain_staged_stall_slots(&slots);
+        }
+    }
+
+    fn drain_staged_stall_slots(&mut self, slots: &[PendingDurationSlot]) {
+        let mut max_match_us = 0u64;
+        let expected_key = self
+            .last_wave_stall_meta
+            .map(|m| (m.generation, m.world_step));
+        for slot in slots {
+            if let Some((generation, world_step, wall_us)) = slot.take_stall_locked() {
+                if expected_key == Some((generation, world_step)) {
+                    max_match_us = max_match_us.max(wall_us);
+                }
+            }
+        }
+        if let (Some((generation, world_step)), true) = (expected_key, max_match_us > 0) {
+            self.record_stall_step_us(generation, world_step, max_match_us);
+        }
     }
 
     fn drain_staged_slots_at(&mut self, slots: &[PendingDurationSlot], observed_at_secs: u64) {

@@ -69,8 +69,7 @@ const CANONICAL_GEMMA4_TEMPLATE_SHA256: [&str; 3] = [
 /// The package's executable chat frontend.
 #[derive(Clone)]
 pub(crate) enum ChatFrontendKind {
-    /// The pre-existing text renderers (reference/Qwen3.5 im_start, Gemma,
-    /// Gemma 4, Mistral). They have no native frame parser.
+    /// Legacy text renderers retained for internal replay-harness tests.
     Legacy(ChatFormat),
     /// A shipped native template executed by the embedded Jinja engine.
     Native(ChatFamily),
@@ -474,9 +473,9 @@ impl ChatFrontend {
             // otherwise re-render a no-template Gemma/Mistral package with
             // Qwen markers.
             let style = match format {
-                // These families have no thinking channel in their canonical
-                // templates; the no-template path must not invent one.
-                ChatFormat::Gemma | ChatFormat::Gemma4 | ChatFormat::Mistral => TemplateStyle {
+                // This legacy family has no thinking channel in its canonical
+                // template; the no-template path must not invent one.
+                ChatFormat::Gemma4 => TemplateStyle {
                     format,
                     thinking_by_default: false,
                     reasoning_preamble: false,
@@ -685,9 +684,7 @@ impl ChatFrontend {
 
     pub fn supports_images(&self) -> bool {
         match self.kind {
-            ChatFrontendKind::Legacy(
-                ChatFormat::ImStart | ChatFormat::Gemma | ChatFormat::Gemma4 | ChatFormat::Mistral,
-            ) => true,
+            ChatFrontendKind::Legacy(ChatFormat::ImStart | ChatFormat::Gemma4) => true,
             ChatFrontendKind::Legacy(ChatFormat::Unknown | ChatFormat::DeepSeek) => false,
             ChatFrontendKind::Native(ChatFamily::Qwen38) => true,
             // DeepSeek V4.1's row-major image span is implemented for layout 7
@@ -965,12 +962,8 @@ fn has_other_family_marker(source: &str) -> bool {
 /// Recognise only the legacy marker families. This is the exact set of
 /// renderers `ember_core::chat::render` implements; anything else is `Unknown`.
 fn classify_legacy(template: &str) -> ChatFormat {
-    if template.contains("<start_of_turn>") {
-        ChatFormat::Gemma
-    } else if template.contains("<|turn>") {
+    if template.contains("<|turn>") {
         ChatFormat::Gemma4
-    } else if template.contains("[INST]") {
-        ChatFormat::Mistral
     } else if template.contains("<|im_start|>") {
         ChatFormat::ImStart
     } else {
@@ -979,12 +972,8 @@ fn classify_legacy(template: &str) -> ChatFormat {
 }
 
 fn classify_marker(marker: &str) -> ChatFormat {
-    if marker.contains("<start_of_turn>") {
-        ChatFormat::Gemma
-    } else if marker.contains("<|turn>") {
+    if marker.contains("<|turn>") {
         ChatFormat::Gemma4
-    } else if marker.contains("[INST]") {
-        ChatFormat::Mistral
     } else if marker.contains("<|im_start|>") {
         ChatFormat::ImStart
     } else {

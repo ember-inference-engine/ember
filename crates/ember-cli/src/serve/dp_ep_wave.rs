@@ -54,7 +54,9 @@ use crate::rank_group::{
     DpEpPackedPrefill, DpEpPrefillCandidate, DpEpRankAction, DpEpRankStepReport, DpEpStepKind,
     RankWorld,
 };
-use deferred_joins::{fail_deferred_joins, DeferredDpEpJoin, DeferredDpEpPayload};
+use deferred_joins::{
+    enqueue_deferred_join, fail_deferred_joins, DeferredDpEpJoin, DeferredDpEpPayload,
+};
 use prefill_select::PrefillSelectContext;
 pub(in crate::serve) use wide_p2p_hydration::{AsyncWideHydrationSlot, WidePeerHydrationStep};
 
@@ -276,7 +278,7 @@ pub(crate) fn parse_prefill_capacity(name: &str) -> usize {
     base[digits_start..digits_end].parse().unwrap_or(0)
 }
 
-fn next_prefill_report(lane: &Live) -> Option<(&crate::contract_stage::Report, bool)> {
+pub(super) fn next_prefill_report(lane: &Live) -> Option<(&crate::contract_stage::Report, bool)> {
     prefill_report_at_offset(lane, 0)
 }
 
@@ -581,6 +583,225 @@ pub(super) fn resolved_split_outcome_shape(
             .find(|v| v.name == forced)
             .map(|v| (v.graph.batch, v.graph.packed))
     })
+}
+
+/// Indexed, family-preserving DP-EP speculative graph lookup. Mirrors the base
+/// `packed-verify* -> split_verifiers()` / other -> `graphs()` selection,
+/// including first-occurrence semantics for duplicate names.
+fn dp_ep_spec_named_graph(
+    catalog: &crate::mtp_serve::SpeculativeCatalog,
+    graph: &str,
+) -> Option<NamedSpecGraph> {
+    let found = if graph.starts_with("packed-verify") {
+        catalog.split_verifier_ref_by_name(graph)
+    } else {
+        catalog.graphs.get_by_name(graph)
+    };
+    #[cfg(test)]
+    note_dp_ep_spec_indexed_lookup();
+    found.as_deref().cloned()
+}
+
+const DP_EP_SPEC_PLAN_BUFFER_RETAIN: usize = 1_024;
+
+struct DpEpSpecPlanBuffers {
+    submitted: Vec<usize>,
+    lengths: Vec<Option<usize>>,
+}
+
+thread_local! {
+    static DP_EP_SPEC_PLAN_BUFFERS: std::cell::RefCell<Option<DpEpSpecPlanBuffers>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn take_dp_ep_spec_plan_buffers() -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut buffers = DP_EP_SPEC_PLAN_BUFFERS
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| DpEpSpecPlanBuffers {
+            submitted: Vec::new(),
+            lengths: Vec::new(),
+        });
+    buffers.submitted.clear();
+    buffers.lengths.clear();
+    (buffers.submitted, buffers.lengths)
+}
+
+/// Return plan buffers to the bounded TLS slot after the round consumes `plan`.
+/// Capacity is capped so a pathological wave cannot pin large storage; if the
+/// slot is already occupied or TLS is tearing down, the buffers simply drop.
+fn recycle_dp_ep_spec_plan(plan: RoundPlan) {
+    let mut submitted = plan.submitted;
+    let mut lengths = plan.lengths;
+    if submitted.capacity() > DP_EP_SPEC_PLAN_BUFFER_RETAIN
+        || lengths.capacity() > DP_EP_SPEC_PLAN_BUFFER_RETAIN
+    {
+        return;
+    }
+    submitted.clear();
+    lengths.clear();
+    let recycled = DpEpSpecPlanBuffers { submitted, lengths };
+    let _ = DP_EP_SPEC_PLAN_BUFFERS.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if slot.is_none() {
+                *slot = Some(recycled);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static DP_EP_SPEC_INDEXED_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_dp_ep_spec_indexed_lookup() {
+    DP_EP_SPEC_INDEXED_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn reset_dp_ep_spec_indexed_lookups() {
+    DP_EP_SPEC_INDEXED_LOOKUPS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn dp_ep_spec_indexed_lookups() -> usize {
+    DP_EP_SPEC_INDEXED_LOOKUPS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod spec_plan_recycle_tests {
+    use super::*;
+
+    #[test]
+    fn dp_ep_spec_plan_lookup_is_indexed_and_family_preserving() {
+        use crate::mtp_serve::PackageEligibility;
+
+        const PROPOSAL: &str = "packed-proposal4x8-drafts7";
+        const TARGET: &str = "packed-verify4x8-drafts7-tokens32";
+        let mut names = vec![PROPOSAL.to_string()];
+        for packed in 8..32 {
+            names.push(format!("packed-verify4x8-drafts7-tokens{packed}"));
+        }
+        names.push(TARGET.to_string());
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut pkg, _) = crate::contract_spec::measured_packed_gb202(&refs);
+        pkg.model.graphs.retain(|g| refs.contains(&g.name.as_str()));
+        let PackageEligibility::Eligible(catalog) =
+            crate::mtp_serve::SpeculativeCatalog::classify(&pkg.model)
+        else {
+            panic!("expected paired split catalog");
+        };
+        assert_eq!(catalog.split_verifiers().len(), 25);
+
+        reset_dp_ep_spec_indexed_lookups();
+        let found = dp_ep_spec_named_graph(&catalog, TARGET).expect("indexed verify hit");
+        assert_eq!(found.name, TARGET);
+        assert_eq!(dp_ep_spec_indexed_lookups(), 1);
+        assert!(
+            dp_ep_spec_named_graph(&catalog, PROPOSAL).is_none(),
+            "non-verify lookup checks graphs() only; split proposals are excluded"
+        );
+        assert!(
+            dp_ep_spec_named_graph(&catalog, "packed-verify4x8-drafts7-tokens999").is_none(),
+            "unknown packed-verify name must miss split_verifiers()"
+        );
+    }
+
+    #[test]
+    fn dp_ep_spec_plan_lookup_uses_fused_graph_family() {
+        use crate::mtp_serve::PackageEligibility;
+
+        const TARGET: &str = "packed-speculative4x8-drafts7-tokens32";
+        let mut names: Vec<String> = (16..32)
+            .map(|p| format!("packed-speculative4x8-drafts7-tokens{p}"))
+            .collect();
+        names.push(TARGET.to_string());
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut pkg, _) = crate::contract_spec::measured_packed_gb202(&refs);
+        pkg.model.graphs.retain(|g| refs.contains(&g.name.as_str()));
+        let PackageEligibility::Eligible(catalog) =
+            crate::mtp_serve::SpeculativeCatalog::classify(&pkg.model)
+        else {
+            panic!("expected fused packed catalog");
+        };
+
+        reset_dp_ep_spec_indexed_lookups();
+        let found = dp_ep_spec_named_graph(&catalog, TARGET).expect("indexed fused hit");
+        assert_eq!(found.name, TARGET);
+        assert_eq!(dp_ep_spec_indexed_lookups(), 1);
+        assert!(
+            dp_ep_spec_named_graph(&catalog, "packed-verify4x8-drafts7-tokens32").is_none(),
+            "packed-verify name must not resolve from a fused-only catalog"
+        );
+    }
+
+    #[test]
+    fn dp_ep_spec_plan_recycles_submitted_and_lengths_buffers() {
+        use crate::serve::{sim4, tests::mtp_advanced_live};
+
+        const PROPOSAL: &str = "packed-proposal4x8-drafts7";
+        const VERIFY: &str = "packed-verify4x8-drafts7-tokens8";
+        let (mut pkg, _) = crate::contract_spec::measured_packed_gb202(&[PROPOSAL, VERIFY]);
+        pkg.model
+            .graphs
+            .retain(|g| g.name == PROPOSAL || g.name == VERIFY);
+        let crate::mtp_serve::PackageEligibility::Eligible(catalog) =
+            crate::mtp_serve::SpeculativeCatalog::classify(&pkg.model)
+        else {
+            panic!("expected paired split catalog");
+        };
+        let world = dp_ep_audit_tests::dp4_world();
+        let mut serving = sim4::sim::sim_serving(&Default::default(), 0, &world);
+        serving.mtp_catalog = Some(catalog);
+
+        let _ = DP_EP_SPEC_PLAN_BUFFERS.try_with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        let first = mtp_advanced_live(41, 7, 16, &[]).0;
+        let plan1 = serving
+            .build_dp_ep_spec_plan(&[first], VERIFY)
+            .expect("first plan");
+        assert_eq!(plan1.named.name, VERIFY);
+        let submitted_ptr = plan1.submitted.as_ptr() as usize;
+        let lengths_ptr = plan1.lengths.as_ptr() as usize;
+        recycle_dp_ep_spec_plan(plan1);
+
+        let second = mtp_advanced_live(41, 7, 16, &[]).0;
+        let plan2 = serving
+            .build_dp_ep_spec_plan(&[second], VERIFY)
+            .expect("second plan");
+        assert_eq!(plan2.named.name, VERIFY);
+        assert_eq!(
+            plan2.submitted.as_ptr() as usize,
+            submitted_ptr,
+            "submitted Vec backing storage must be recycled across rounds"
+        );
+        assert_eq!(
+            plan2.lengths.as_ptr() as usize,
+            lengths_ptr,
+            "lengths Vec backing storage must be recycled across rounds"
+        );
+        recycle_dp_ep_spec_plan(plan2);
+
+        // Oversized buffers exceeding the retention cap must drop rather than
+        // pin memory in TLS.
+        let mut oversized = serving
+            .build_dp_ep_spec_plan(&[mtp_advanced_live(41, 7, 16, &[]).0], VERIFY)
+            .expect("oversized plan");
+        oversized
+            .submitted
+            .reserve(DP_EP_SPEC_PLAN_BUFFER_RETAIN + 16);
+        recycle_dp_ep_spec_plan(oversized);
+        assert!(
+            DP_EP_SPEC_PLAN_BUFFERS.with(|cell| cell.borrow().is_none()),
+            "oversized plan buffers must not be retained in TLS"
+        );
+    }
 }
 
 impl Serving {
@@ -1011,21 +1232,13 @@ impl Serving {
         let catalog = self.mtp_catalog.as_ref().ok_or_else(|| {
             anyhow::anyhow!("DP-EP speculative plan requested without MTP catalog")
         })?;
-        let family = if graph.starts_with("packed-verify") {
-            catalog.split_verifiers()
-        } else {
-            catalog.graphs()
-        };
-        let named = family
-            .iter()
-            .find(|g| g.name == graph)
-            .cloned()
-            .with_context(|| {
-                format!("DP-EP speculative graph {graph:?} missing from MTP catalog")
-            })?;
+        let named = dp_ep_spec_named_graph(catalog, graph).with_context(|| {
+            format!("DP-EP speculative graph {graph:?} missing from MTP catalog")
+        })?;
 
         let limit = named.graph.batch.min(ready.len()).max(1);
-        let mut submitted: Vec<usize> = (0..ready.len()).collect();
+        let (mut submitted, mut lengths) = take_dp_ep_spec_plan_buffers();
+        submitted.extend(0..ready.len());
         if ready.len() > limit {
             submitted.sort_by(|&a, &b| {
                 let a_skip = ready[a].mtp.as_ref().map_or(0, |s| s.skipped);
@@ -1037,7 +1250,7 @@ impl Serving {
         }
 
         let policy_limit = self.mtp_policy.draft_tokens.saturating_add(1).max(1);
-        let mut lengths: Vec<Option<usize>> = vec![None; ready.len()];
+        lengths.resize(ready.len(), None);
         let mut total_rows = 0;
         submitted.retain(|&idx| {
             let Some(sidecar) = ready[idx].mtp.as_ref() else {
@@ -1160,16 +1373,23 @@ impl Serving {
         }
 
         let priority_order = continuous && ctx.first_seen.is_some();
+        let allow_interactive_jump = priority_order
+            && crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(ctx.epoch_step);
         let mut lane_indices: Vec<usize> = Vec::with_capacity(lives.len());
         let mut items: Vec<CohortTurnItem> = Vec::with_capacity(lives.len());
         let mut item_waits: Vec<u32> = Vec::new();
         let mut item_pioneers: Vec<bool> = Vec::new();
+        let mut item_interactive: Vec<bool> = Vec::new();
         let empty_catalog = self.contracts.model.graphs.is_empty();
         let graph_index = self.dp_ep_graph_index();
+        #[allow(clippy::type_complexity)]
         let mut ranked_packable: Vec<(
             (
                 bool,
+                bool,
                 u32,
+                bool,
+                bool,
                 bool,
                 bool,
                 bool,
@@ -1181,6 +1401,7 @@ impl Serving {
             usize,
             CohortTurnItem,
             u32,
+            bool,
             bool,
         )> = Vec::new();
         let progress_cooldown_wait = crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS
@@ -1229,6 +1450,11 @@ impl Serving {
                         settings_group: 0,
                     };
                     if priority_order {
+                        let priority = lane.request_priority();
+                        let is_interactive = priority == crate::serve::RequestPriority::Interactive;
+                        let interactive_jump = allow_interactive_jump && is_interactive;
+                        let is_not_background =
+                            priority != crate::serve::RequestPriority::Background;
                         let raw_wait = ctx.lane_wait(lane.lane_uid);
                         let lane_wait = if step_offset > 0 {
                             raw_wait.min(progress_cooldown_wait)
@@ -1246,8 +1472,11 @@ impl Serving {
                             && remaining <= prefill_select::DP_EP_PREFILL_FINISH_THROUGH_MAX_TOKENS;
                         ranked_packable.push((
                             (
+                                interactive_jump,
                                 starved,
                                 starved_wait,
+                                is_interactive,
+                                is_not_background,
                                 is_pioneer,
                                 finishing_in_progress,
                                 item.sample,
@@ -1260,6 +1489,7 @@ impl Serving {
                             item,
                             lane_wait,
                             is_pioneer,
+                            is_interactive,
                         ));
                     } else {
                         lane_indices.push(idx);
@@ -1276,11 +1506,13 @@ impl Serving {
             ranked_packable.sort_unstable_by(|a, b| b.0.cmp(&a.0));
             item_waits.reserve(ranked_packable.len());
             item_pioneers.reserve(ranked_packable.len());
-            for (_, idx, item, wait, is_pioneer) in ranked_packable {
+            item_interactive.reserve(ranked_packable.len());
+            for (_, idx, item, wait, is_pioneer, is_interactive) in ranked_packable {
                 lane_indices.push(idx);
                 items.push(item);
                 item_waits.push(wait);
                 item_pioneers.push(is_pioneer);
+                item_interactive.push(is_interactive);
             }
         } else if items.is_empty() {
             return PackedPrefillOffers::default();
@@ -1320,7 +1552,7 @@ impl Serving {
                     sample,
                     is_mtp,
                 } if !refused_graphs.contains(&graph) => {
-                    let (starved_wait, has_pioneer) = if priority_order {
+                    let (has_interactive, starved_wait, has_pioneer) = if priority_order {
                         let max_w = turn_indices
                             .iter()
                             .map(|&ti| item_waits[ti])
@@ -1332,14 +1564,20 @@ impl Serving {
                             0
                         };
                         let pio = turn_indices.iter().any(|&ti| item_pioneers[ti]);
-                        (sw, pio)
+                        let inter = turn_indices.iter().any(|&ti| item_interactive[ti]);
+                        (inter, sw, pio)
                     } else {
-                        (0, false)
+                        (false, 0, false)
                     };
+                    let interactive_jump = allow_interactive_jump && has_interactive;
                     Some((
-                        starved_wait > 0,
-                        starved_wait,
-                        has_pioneer,
+                        (
+                            interactive_jump,
+                            starved_wait > 0,
+                            starved_wait,
+                            has_interactive,
+                            has_pioneer,
+                        ),
                         PackedPrefillCohort {
                             shape: DpEpPackedPrefill {
                                 graph,
@@ -1356,11 +1594,10 @@ impl Serving {
                 _ => None,
             })
             .max_by(|a, b| {
-                (a.0, a.1, a.2)
-                    .cmp(&(b.0, b.1, b.2))
-                    .then_with(|| a.3.shape.priority().cmp(&b.3.shape.priority()))
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.shape.priority().cmp(&b.1.shape.priority()))
             })
-            .map(|(_, _, _, cohort)| cohort)
+            .map(|(_, cohort)| cohort)
         } else {
             None
         };
@@ -1907,7 +2144,7 @@ impl Serving {
         if let Some(cb) = on_gpu_running.take() {
             cb(self);
         }
-        let sync_res = self.s.cuda.stream_sync(self.stream);
+        let sync_res = self.sync_serving_stream();
         if host_return_shadow {
             self.finish_host_return_shadow();
         }
@@ -2224,6 +2461,7 @@ impl Serving {
             }
         };
         if plan.submitted.is_empty() {
+            recycle_dp_ep_spec_plan(plan);
             ready.extend(waiting);
             *lives = ready;
             let launched = self.launch_dp_ep_zero_live_with(graph, bypass_midpoint);
@@ -2291,28 +2529,29 @@ impl Serving {
         let snapshots =
             || spec_step_snapshot_cursor(pre_inline[..pre_inline_len].iter().chain(&pre_overflow));
 
-        let mut finished =
-            match self.dp_ep_commit_spec_round(&mut ready, trace_step, &plan, bypass_midpoint) {
-                Ok(done) => done,
-                Err(err) => {
-                    if track_drafts {
-                        self.mtp_acceptance = prev_mtp_acceptance;
-                        let mut prior = snapshots();
-                        for lane in &mut ready {
-                            let Some(sidecar) = lane.mtp.as_mut() else {
-                                continue;
-                            };
-                            if let Some((_, prev_acc)) = prior(lane.slot, sidecar.lane.generation) {
-                                sidecar.acceptance = prev_acc;
-                            }
+        let commit = self.dp_ep_commit_spec_round(&mut ready, trace_step, &plan, bypass_midpoint);
+        recycle_dp_ep_spec_plan(plan);
+        let mut finished = match commit {
+            Ok(done) => done,
+            Err(err) => {
+                if track_drafts {
+                    self.mtp_acceptance = prev_mtp_acceptance;
+                    let mut prior = snapshots();
+                    for lane in &mut ready {
+                        let Some(sidecar) = lane.mtp.as_mut() else {
+                            continue;
+                        };
+                        if let Some((_, prev_acc)) = prior(lane.slot, sidecar.lane.generation) {
+                            sidecar.acceptance = prev_acc;
                         }
                     }
-                    ready.extend(waiting);
-                    *lives = ready;
-                    self.finish_dp_ep_decode_round(false);
-                    return Err(err);
                 }
-            };
+                ready.extend(waiting);
+                *lives = ready;
+                self.finish_dp_ep_decode_round(false);
+                return Err(err);
+            }
+        };
 
         let mut emitted_tokens = 0usize;
         let mut offered_trials = 0u32;
@@ -2504,7 +2743,7 @@ impl Serving {
         graph: &str,
         trace_step: i64,
         first_error: &mut Option<anyhow::Error>,
-        homogeneous_world: Option<&RankWorld>,
+        homogeneous_world: Option<(&RankWorld, u64, u64)>,
     ) -> Result<()> {
         // Same round seam as the speculative step: the live count at entry
         // keys this rank's device-time row and opens the always-on summary,
@@ -2523,8 +2762,15 @@ impl Serving {
         }
         ready.sort_by_key(|lane| lane.slot);
 
-        let baseline =
-            homogeneous_world.map(|world| (world, self.graph_builds, std::time::Instant::now()));
+        let baseline = homogeneous_world.map(|(world, generation, world_step)| {
+            (
+                world,
+                generation,
+                world_step,
+                self.graph_builds,
+                std::time::Instant::now(),
+            )
+        });
         let finished = {
             #[cfg(test)]
             if self.s.session.is_none() {
@@ -2597,8 +2843,12 @@ impl Serving {
 
         // The coexec pacer needs the decode-only baseline, not the cost of
         // rendering final replies or waiting for a heterogeneous sibling.
-        if let Some((world, builds_before, began)) = baseline {
-            self.dp_ep_record_homogeneous_duration(world, graph, builds_before, began);
+        if let Some((world, generation, world_step, builds_before, began)) = baseline {
+            if self.graph_builds == builds_before {
+                let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                world.record_dp_ep_graph_duration_us_for_rank(self.rank, graph, us, true);
+                world.record_dp_ep_stall_step_us_for_rank(self.rank, generation, world_step, us);
+            }
         }
         self.settle_finished_lanes(finished, &mut ready, first_error);
         ready.extend(waiting);
@@ -2776,26 +3026,29 @@ impl Serving {
                 if initial_vision_slots_left == 0 {
                     if continuous && self.feature_slots.capacity() > 0 {
                         let internal_self_test_lane = input.test.is_self_test();
-                        deferred_joins.push_back(DeferredDpEpJoin {
-                            payload: DeferredDpEpPayload::Prepared {
-                                join: Box::new(PreparedBatchJoin {
-                                    conn,
-                                    lane: BatchLane {
-                                        input,
-                                        session,
-                                        req,
-                                        reply,
-                                        stamp,
-                                        precomputed_local_chain,
-                                        precomputed_dm_chain,
-                                    },
-                                    internal_self_test_lane,
-                                    enqueued_at: Some(enqueued_at),
-                                }),
-                                head_key: None,
+                        enqueue_deferred_join(
+                            &mut deferred_joins,
+                            DeferredDpEpJoin {
+                                payload: DeferredDpEpPayload::Prepared {
+                                    join: Box::new(PreparedBatchJoin {
+                                        conn,
+                                        lane: BatchLane {
+                                            input,
+                                            session,
+                                            req,
+                                            reply,
+                                            stamp,
+                                            precomputed_local_chain,
+                                            precomputed_dm_chain,
+                                        },
+                                        internal_self_test_lane,
+                                        enqueued_at: Some(enqueued_at),
+                                    }),
+                                    head_key: None,
+                                },
+                                _permit: None,
                             },
-                            _permit: None,
-                        });
+                        );
                     } else {
                         reply_capacity_error(
                             &mut conn,
@@ -2808,6 +3061,10 @@ impl Serving {
                     continue;
                 }
                 initial_vision_slots_left -= 1;
+            }
+            if cold_pioneer_enabled && !self.cached.is_empty() {
+                self.resident_chain_index
+                    .ensure_synced(&self.cached, self.page_tokens);
             }
             let head_key = cold_pioneer_enabled
                 .then(|| {
@@ -2825,26 +3082,29 @@ impl Serving {
                     });
                 if !claimed {
                     let internal_self_test_lane = input.test.is_self_test();
-                    deferred_joins.push_back(DeferredDpEpJoin {
-                        payload: DeferredDpEpPayload::Prepared {
-                            join: Box::new(PreparedBatchJoin {
-                                conn,
-                                lane: BatchLane {
-                                    input,
-                                    session,
-                                    req,
-                                    reply,
-                                    stamp,
-                                    precomputed_local_chain,
-                                    precomputed_dm_chain,
-                                },
-                                internal_self_test_lane,
-                                enqueued_at: Some(enqueued_at),
-                            }),
-                            head_key: Some(key),
+                    enqueue_deferred_join(
+                        &mut deferred_joins,
+                        DeferredDpEpJoin {
+                            payload: DeferredDpEpPayload::Prepared {
+                                join: Box::new(PreparedBatchJoin {
+                                    conn,
+                                    lane: BatchLane {
+                                        input,
+                                        session,
+                                        req,
+                                        reply,
+                                        stamp,
+                                        precomputed_local_chain,
+                                        precomputed_dm_chain,
+                                    },
+                                    internal_self_test_lane,
+                                    enqueued_at: Some(enqueued_at),
+                                }),
+                                head_key: Some(key),
+                            },
+                            _permit: None,
                         },
-                        _permit: None,
-                    });
+                    );
                     continue;
                 }
                 wave_pioneers.push(key);
@@ -2905,8 +3165,8 @@ impl Serving {
         let mut prefill_bypassed = 0usize;
         let mut prefill_epoch_step = 0u64;
         let mut idle_prefix_pages_cache = IdlePrefixPages::default();
-        let mut prefill_first_seen: std::collections::HashMap<u64, u64> =
-            std::collections::HashMap::new();
+        let mut prefill_first_seen: prefill_select::FastU64Map<u64> =
+            prefill_select::FastU64Map::default();
         let mut aged_prefill_cursors: Vec<(u64, (usize, usize))> = Vec::new();
         let hetero_cap = world
             .parallelism()
@@ -2921,13 +3181,21 @@ impl Serving {
             Option<std::sync::Arc<[crate::dp_ep_spec_policy::DpEpSpecCandidate]>>,
         > = std::collections::BTreeMap::new();
         let mut last_spec_obs: Option<crate::dp_ep_spec_policy::DpEpSpecStepObs> = None;
-        let mut dual_epoch = world.dual_mode_arc().map(|dm| {
-            dual_mode_step::DualModeEpochState::with_digests(
-                dm,
-                self.build_narrow_graph_menu(),
-                std::mem::take(&mut self.dual_mode_digests),
-            )
-        });
+        // Narrow mode mirrors peer KV pages through `kv_pool`; a live CUDA
+        // session without a paged KV pool (e.g. `--deterministic` or
+        // static-slice fallback) stays strictly in Wide mode so synthetic test
+        // fallback page IDs can never alias live static-slice KV pages.
+        let mut dual_epoch = if self.s.session.is_some() && self.kv_pool.is_none() {
+            None
+        } else {
+            world.dual_mode_arc().map(|dm| {
+                dual_mode_step::DualModeEpochState::with_digests(
+                    dm,
+                    self.build_narrow_graph_menu(),
+                    std::mem::take(&mut self.dual_mode_digests),
+                )
+            })
+        };
         if let Some(de) = dual_epoch.as_mut() {
             if self.rank == 0 {
                 if let Some(cp_menu) = self.build_cp_sharded_kv_menu(world.degree()) {
@@ -3409,6 +3677,7 @@ impl Serving {
                 0
             };
             report.prefill_epoch_step = prefill_epoch_step;
+            report.qos_flags = super::qos::rank_qos_flags(&lives);
             report.zero_live_full_main_graph = zero_live_full_main_graph.clone();
             report.zero_live_encoder_graph = zero_live_encoder_graph.clone();
             report.zero_live_full_main_two_strip_graph =
@@ -3861,6 +4130,14 @@ impl Serving {
                             builds_before,
                             wall_us,
                         );
+                        if self.graph_builds == builds_before {
+                            world.record_dp_ep_stall_step_us_for_rank(
+                                self.rank,
+                                decision.generation,
+                                decision.world_step,
+                                wall_us,
+                            );
+                        }
                     }
                     let executed_split_shape = resolved_split_outcome_shape(
                         self.mtp_catalog.as_ref(),
@@ -3907,7 +4184,7 @@ impl Serving {
                             &decision.graph,
                             trace_step,
                             &mut first_error,
-                            Some(&world),
+                            Some((&world, decision.generation, decision.world_step)),
                         )
                     } else {
                         self.launch_dp_ep_zero_live(&decision.graph)
@@ -3952,6 +4229,10 @@ impl Serving {
                     let swept_prefill = matches!(
                         action,
                         DpEpRankAction::Prefill(_) | DpEpRankAction::PackedPrefill(_)
+                    );
+                    let is_hetero_decode = matches!(
+                        action,
+                        DpEpRankAction::Decode(_) | DpEpRankAction::SpecWidthOne(_)
                     );
                     let hetero_prefill_graph = swept_prefill.then(|| action.graph().to_owned());
                     let builds_before = self.graph_builds;
@@ -4042,6 +4323,7 @@ impl Serving {
                         if let Some(ref g) = hetero_prefill_graph {
                             self.dp_ep_record_hetero_prefill_duration(
                                 &world,
+                                (decision.generation, decision.world_step),
                                 &decision.per_rank_actions,
                                 g,
                                 hetero_coexec_meta,
@@ -4051,6 +4333,18 @@ impl Serving {
                             );
                         }
                         self.sweep_done_lanes(&mut lives, &mut first_error);
+                    } else if step_res.is_ok()
+                        && self.graph_builds == builds_before
+                        && is_hetero_decode
+                    {
+                        let us =
+                            u64::try_from(step_began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        world.record_dp_ep_stall_step_us_for_rank(
+                            self.rank,
+                            decision.generation,
+                            decision.world_step,
+                            us,
+                        );
                     }
                     if let Err(err) = step_res {
                         wide_cp_helpers.release_all(self, &world);
@@ -4235,10 +4529,11 @@ impl Serving {
     /// this rank, and re-arm `*sample_gate = 1` so the first live request gets
     /// immediate fresh adaptation.
     pub(in crate::serve) fn exit_shadow_self_test_window(&mut self) {
+        let stream = crate::dual_mode::shadow_probe::readback_stream(self.stream);
         if let Some(s) = self.s.session.as_mut() {
             if let Some(probe) = s.shadow_probe.as_mut() {
                 let readback = crate::session::readback::Device::new(&s.cuda, &s.readback);
-                if let Err(err) = probe.drain_deltas(readback) {
+                if let Err(err) = probe.drain_deltas(readback, stream) {
                     serve_err!(
                         "[  warn  ] Shadow probe. rank {} post-self_test baseline drain failed: {err}",
                         self.rank
@@ -4285,6 +4580,7 @@ impl Serving {
         };
         let self_test_active = crate::serve::self_test::window_active(self.self_test.as_deref())
             || dm.shadow_self_test_gated();
+        let stream = crate::dual_mode::shadow_probe::readback_stream(self.stream);
         let Some(s) = self.s.session.as_mut() else {
             return Ok(());
         };
@@ -4293,7 +4589,7 @@ impl Serving {
             let graphs_patched = probe.graphs_patched;
             let nodes_patched = probe.nodes_patched;
             let readback = crate::session::readback::Device::new(&s.cuda, &s.readback);
-            let res = probe.drain_deltas(readback);
+            let res = probe.drain_deltas(readback, stream);
             self.metrics
                 .phase
                 .set_shadow_probe_patched(graphs_patched, nodes_patched);
@@ -4398,6 +4694,7 @@ impl Serving {
                 .rank_world_ref()
                 .and_then(|w| w.dual_mode())
                 .is_some_and(|dm| dm.shadow_self_test_gated());
+        let stream = crate::dual_mode::shadow_probe::readback_stream(self.stream);
         let Some(s) = self.s.session.as_mut() else {
             return;
         };
@@ -4408,7 +4705,7 @@ impl Serving {
         let nodes_patched = probe.nodes_patched;
         let rank = probe.rank;
         let readback = crate::session::readback::Device::new(&s.cuda, &s.readback);
-        let drain_result = probe.drain_deltas(readback);
+        let drain_result = probe.drain_deltas(readback, stream);
         self.metrics
             .phase
             .set_shadow_probe_patched(graphs_patched, nodes_patched);

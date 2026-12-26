@@ -50,6 +50,7 @@ use super::session_reclaim::SessionKey;
 use super::*;
 mod headroom;
 mod metrics;
+mod nvme_vault;
 mod policy;
 mod record_index;
 mod restore_rate;
@@ -69,6 +70,9 @@ pub(crate) use metrics::{
     append_host_tier_metrics_json_fields, append_host_tier_metrics_text,
     insert_host_tier_metrics_json, HostTierMetrics, HostTierMetricsSnapshot,
 };
+use nvme_vault::{NvmeVault, VAULT_CANDIDATE_ID_BIT};
+#[allow(unused_imports)]
+pub(crate) use nvme_vault::{NvmeVaultConfig, NvmeVaultMetrics, NvmeVaultMetricsSnapshot};
 use policy::*;
 use record_index::*;
 use shared::*;
@@ -175,45 +179,6 @@ impl HostRecord {
 
     fn base_origin(&self) -> Option<[u8; 32]> {
         self.pages_kind.base_origin()
-    }
-}
-
-/// The admission that requested a restore can be off the scheduler stack by
-/// the time it finishes. Carry its journal attribution with the upload.
-struct RestoreJournal {
-    owner: Option<u64>,
-    started: Instant,
-    event: cache_events::ResidencyEvent,
-}
-
-impl RestoreJournal {
-    fn begin(record: &HostRecord, events: &cache_events::CacheEvents) -> Self {
-        Self {
-            owner: events.owner(),
-            started: Instant::now(),
-            event: cache_events::ResidencyEvent {
-                op: "restore",
-                at_us: cache_events::now_us(),
-                cause: "host_tier",
-                outcome: "failed",
-                origin: Some(origin_hex(record.origin)),
-                slot: record.meta.slot,
-                span: record.meta.key.span(),
-                pages: record.image.pages() as u64,
-                bytes: Some(record.image_bytes()),
-                duration_us: 0,
-                age_ms: None,
-                was_hit: None,
-                reply: None,
-                chained: None,
-            },
-        }
-    }
-
-    fn finish(mut self, events: &mut cache_events::CacheEvents, outcome: &'static str) {
-        self.event.outcome = outcome;
-        self.event.duration_us = elapsed_us(self.started, Instant::now());
-        events.push_for(self.owner, self.event);
     }
 }
 
@@ -776,6 +741,8 @@ pub(crate) struct HostTier {
     active_rate: restore_rate::ActiveRestoreRate,
     /// Rank-local multi-hit frequency table for offload-aware GDSF eviction.
     pub(crate) prefix_hits: crate::serve::cache::PrefixHitCounts,
+    /// Optional Tier-3 NVMe KV vault spilling RAM-evicted `Full` checkpoints.
+    nvme_vault: Option<NvmeVault>,
     /// CPU-test override simulating a synchronously peer-drained graph launch
     /// (`Cuda::last_launch_peer_drained() == true`) without a live CUDA driver.
     #[cfg(test)]
@@ -857,6 +824,7 @@ impl HostTier {
             last_shared_log: None,
             active_rate: restore_rate::ActiveRestoreRate::new(),
             prefix_hits: crate::serve::cache::PrefixHitCounts::default(),
+            nvme_vault: None,
             #[cfg(test)]
             force_peer_drained_for_test: false,
             #[cfg(test)]
@@ -1405,6 +1373,7 @@ impl HostTier {
         if self.last_pruned_cached == Some(sig) {
             return;
         }
+        let mut seq_to_slot: Option<FastU64Map<i64>> = None;
         let mut idx = 0usize;
         while idx < self.preparked.len() {
             let seq = self.preparked[idx].seq;
@@ -1417,8 +1386,24 @@ impl HostTier {
                 .is_some_and(|ci| cached.get(ci).is_some_and(|entry| entry.seq == seq));
             if fast_alive {
                 idx += 1;
-            } else if let Some(found) = cached.iter().find(|entry| entry.seq == seq) {
-                self.preparked_slot_hints.insert(seq, found.slot);
+                continue;
+            }
+            let found_slot = if let Some(map) = seq_to_slot.as_ref() {
+                map.get(&seq).copied()
+            } else if idx + 1 < self.preparked.len() {
+                let mut map =
+                    FastU64Map::with_capacity_and_hasher(cached.len(), SeededFastBuildHasher);
+                for entry in cached.iter() {
+                    map.entry(entry.seq).or_insert(entry.slot);
+                }
+                let slot = map.get(&seq).copied();
+                seq_to_slot = Some(map);
+                slot
+            } else {
+                cached.iter().find(|entry| entry.seq == seq).map(|e| e.slot)
+            };
+            if let Some(slot) = found_slot {
+                self.preparked_slot_hints.insert(seq, slot);
                 idx += 1;
             } else if let Some(record) = self.remove_preparked_at(idx) {
                 self.recycle_record(record);
@@ -1686,6 +1671,7 @@ impl HostTier {
             self.dropped += 1;
             self.sync_metrics();
             self.unregister_shared_if_absent(&dropped);
+            self.maybe_spill_evicted_record(&dropped);
             if let Some(freed) = dropped.try_into_payload() {
                 let reuse = buffer.is_none()
                     && need.is_some_and(|need| spare_fits(freed.capacity(), need))
@@ -1947,9 +1933,11 @@ impl HostTier {
             };
             self.dropped += 1;
             self.unregister_shared_if_absent(&oldest);
+            self.maybe_spill_evicted_record(&oldest);
             // Freeing it is the room this insert needs; a spare would not be.
             drop(oldest);
         }
+        self.remove_vault_origin(record.origin);
         self.next_id = self.next_id.saturating_add(1);
         record.id = self.next_id;
         self.parked += 1;
@@ -2248,11 +2236,12 @@ impl HostTier {
 
     /// Complete a restore: for peer-sourced DP-EP restores, skip duplicating
     /// the image into local `records` whenever the peer rank still backs it in
-    /// `SharedHostTier` (avoiding `W×` host-DRAM duplication); otherwise retain
-    /// the clean host copy at MRU whenever it fits within the tier bound
-    /// without evicting another parked record, or recycle its payload into
-    /// `spares`. Returns `true` when the restored record was retained/adopted
-    /// into local `records`.
+    /// `SharedHostTier` (avoiding `W×` host-DRAM duplication) and otherwise
+    /// adopt ownership via [`Self::adopt_clean_record_if_room`] if the
+    /// original owner evicted mid-restore; for ordinary local restores, drop
+    /// the clean host copy straight to the OS (not into `spares`) because the
+    /// checkpoint is now live in cache/L2/VRAM (`[OPEN-B7-N2]`). Returns
+    /// `true` when the restored record was adopted into local `records`.
     fn commit_restore(&mut self, mut record: HostRecord) -> bool {
         self.inflight_bytes = self.inflight_bytes.saturating_sub(record.bytes());
         self.restored += 1;
@@ -2279,7 +2268,26 @@ impl HostTier {
             // The original parking rank evicted the image while we uploaded it:
             // adopt ownership locally if it fits without evicting other records.
             record.peer_sourced = false;
+            return self.adopt_clean_record_if_room(record);
         }
+        // Ordinary local restore: the checkpoint is now live in cache/L2/VRAM.
+        // Drop the clean host copy and any duplicate preparked entry straight
+        // to the OS (never into `spares`) so L3 does not keep a second host
+        // copy while L2 has room.
+        if let Some(dup) = self.take_preparked(record.origin) {
+            drop(dup);
+        }
+        self.unregister_shared_if_absent(&record);
+        self.remove_vault_origin(record.origin);
+        drop(record);
+        self.sync_metrics();
+        false
+    }
+
+    /// Adopt a peer-restored record whose original owner evicted mid-restore
+    /// into local `records` whenever it fits within the tier bound without
+    /// evicting another parked record, or recycle its payload into `spares`.
+    fn adopt_clean_record_if_room(&mut self, mut record: HostRecord) -> bool {
         let _ = self.refresh_live_headroom(LIVE_HEADROOM_REFRESH_INTERVAL, record.base_origin());
         let Some(bound) = self.active_bound() else {
             self.recycle_record(record);
@@ -2360,41 +2368,6 @@ pub(crate) fn state_row_stride(plan: &ember_core::LoadPlan) -> Option<usize> {
         .and_then(|buffer| buffer.shape.get(1).copied())
         .filter(|stride| *stride > 0)
         .and_then(|stride| usize::try_from(stride).ok())
-}
-
-/// The device address of one state row, package pool or overflow virtual row.
-/// This is the same translation the state-transfer rows use; the host tier
-/// never replays a physical row id as a lease tag.
-fn state_row_va(
-    plan: &ember_core::LoadPlan,
-    overflow: Option<&SnapshotOverflow>,
-    slot: i64,
-    row_bytes: usize,
-) -> Result<u64> {
-    if let Some(tier) = overflow.filter(|tier| tier.is_virtual(slot)) {
-        return tier
-            .row_va(slot)
-            .with_context(|| format!("virtual state row {slot} has no host-transfer address"));
-    }
-    let pool = crate::warm_restart::state_pool(plan)
-        .context("the host tier needs the package's mapped state pool")?;
-    let slot = u64::try_from(slot).map_err(|_| anyhow::anyhow!("negative state row {slot}"))?;
-    let row_bytes = u64::try_from(row_bytes).context("the state row stride does not fit u64")?;
-    let offset = slot
-        .checked_mul(row_bytes)
-        .context("the state row address overflows")?;
-    let end = offset
-        .checked_add(row_bytes)
-        .context("the state row size overflows")?;
-    if end > pool.bytes {
-        anyhow::bail!(
-            "state row {slot} ends at {end} B, past the state pool's {} B",
-            pool.bytes
-        );
-    }
-    pool.base
-        .checked_add(offset)
-        .context("the state row address overflows")
 }
 
 /// Whether `cached` currently holds an unpoisoned, pooled, chain-attachable
@@ -2508,6 +2481,7 @@ impl Serving {
     }
 
     fn sync_shared_host_tier_with_row_bytes(&mut self, row_bytes: usize) {
+        self.host_tier.poll_nvme_vault();
         if !self.host_tier.vote_scope {
             return;
         }
@@ -2546,36 +2520,8 @@ impl Serving {
             0
         };
         let delta = shared.snapshot_peers_since(self.host_tier.owner_id, since_gen);
-        let entry_valid = |entry: &SharedHostEntry| -> bool {
-            if boot
-                .domain_key_for_namespace(entry.render, entry.namespace.as_ref())
-                .is_none()
-            {
-                return false;
-            }
-            let expected_key = BackingStoreKey::for_checkpoint(
-                boot.world_domain_digest(entry.render),
-                entry.arm,
-                self.page_tokens,
-                self.kv_planes.iter().map(|plane| plane.page_bytes),
-                row_bytes,
-                entry.namespace.as_ref().map(|ns| ns.as_str()),
-            );
-            let total_pages = entry.tokens.len() / page_tokens;
-            let widths_match = entry.image.plane_widths().len() == self.kv_planes.len()
-                && entry
-                    .image
-                    .plane_widths()
-                    .iter()
-                    .zip(&self.kv_planes)
-                    .all(|(width, plane)| *width == plane.page_bytes);
-            entry.backing_key.matches(&expected_key)
-                && entry.image.page_tokens() as usize == page_tokens
-                && entry.image.row_bytes() == row_bytes
-                && widths_match
-                && Some(entry.image.pages()) == entry.pages_kind.expected_image_pages(total_pages)
-                && entry.page_count >= total_pages
-        };
+        let mut validator =
+            PeerEntryValidator::new(boot, self.page_tokens, row_bytes, &self.kv_planes);
         let mut newly_rejected_this_sync = 0u64;
         let synced_gen = match delta {
             PeerSyncDelta::Incremental { generation, ops } => {
@@ -2594,7 +2540,7 @@ impl Serving {
                             {
                                 continue;
                             }
-                            if !entry_valid(&entry) {
+                            if !validator.is_valid(&entry) {
                                 if self.host_tier.shared_rejected_ids.insert(entry.shared_id) {
                                     newly_rejected_this_sync =
                                         newly_rejected_this_sync.saturating_add(1);
@@ -2639,7 +2585,7 @@ impl Serving {
                             continue;
                         }
                     }
-                    if !entry_valid(&entry) {
+                    if !validator.is_valid(&entry) {
                         if next_rejected.insert(entry.shared_id)
                             && !self
                                 .host_tier
@@ -2733,7 +2679,13 @@ impl Serving {
                 (!dup_local && self.record_restorable_now_parts(&peer.meta, peer.entry.pages_kind))
                     .then_some((peer.id, &peer.meta))
             });
-        local.chain(peers)
+        let vaults = self.host_tier.vault_iter().filter(move |(_, meta)| {
+            meta.host_origin.is_none_or(|origin| {
+                !self.host_tier.has_local_origin(origin)
+                    && !self.host_tier.has_pending_origin(origin)
+            })
+        });
+        local.chain(peers).chain(vaults)
     }
 
     /// Indexed O(prompt_blocks) host-tier prefix candidate selection for
@@ -2755,19 +2707,20 @@ impl Serving {
         dense_reader: bool,
         exact: PrefixExact,
     ) -> Option<(usize, u64, [u8; 32], StateArm)> {
-        if self.host_tier.records.is_empty() && self.host_tier.shared_candidates.is_empty() {
+        if self.host_tier.records.is_empty()
+            && self.host_tier.shared_candidates.is_empty()
+            && !self.host_tier.has_vault_candidates()
+        {
             return None;
         }
         let live_hashes = live_chain.hashes();
         // `(span, canonical_order, id, origin, arm)` where `canonical_order`
-        // matches `local.chain(peers)` iteration order:
-        // - local: `(false, u64::MAX - order_epoch)` (strictly increasing from
-        //   MRU head to LRU tail, matching `0..local_len`),
-        // - peer: `(true, peer_idx as u64)` (strictly greater than every local
-        //   record and increasing with `peer_idx`, matching `local_len + peer_idx`)
-        // so equal-span ties select the exact same last candidate as
-        // `Iterator::max_by_key`.
-        let mut best: Option<(usize, (bool, u64), u64, [u8; 32], StateArm)> = None;
+        // ranks RAM tiers strictly above NVMe vault ties while preserving
+        // `local.chain(peers)` last-on-tie ordering:
+        // - vault: `(0u8, vault_seq)` (yields to equal-span RAM/peer hits)
+        // - local: `(1u8, u64::MAX - order_epoch)` (MRU -> LRU)
+        // - peer:  `(2u8, peer_idx as u64)` (after local on equal span)
+        let mut best: Option<(usize, (u8, u64), u64, [u8; 32], StateArm)> = None;
 
         self.host_tier
             .local_endpoints
@@ -2781,7 +2734,7 @@ impl Serving {
                 if span <= floor || span > ids.len() {
                     return;
                 }
-                let ord = (false, u64::MAX - order_epoch);
+                let ord = (1u8, u64::MAX - order_epoch);
                 if best.is_some_and(|(b_span, b_ord, _, _, _)| (span, ord) <= (b_span, b_ord)) {
                     return;
                 }
@@ -2837,7 +2790,7 @@ impl Serving {
                 if span <= floor || span > ids.len() {
                     return;
                 }
-                let ord = (true, peer_idx as u64);
+                let ord = (2u8, peer_idx as u64);
                 if best.is_some_and(|(b_span, b_ord, _, _, _)| (span, ord) <= (b_span, b_ord)) {
                     return;
                 }
@@ -2885,6 +2838,17 @@ impl Serving {
                     }
                 }
             });
+
+        self.consider_vault_candidates(
+            live,
+            ids,
+            live_hashes,
+            floor,
+            mode,
+            dense_reader,
+            exact,
+            &mut best,
+        );
 
         best.map(|(span, _, id, origin, arm)| (span, id, origin, arm))
     }
@@ -3093,6 +3057,9 @@ impl Serving {
             let idx = self.host_tier.peer_index_by_id(id)?;
             return Some(self.host_tier.shared_candidates[idx].entry.image.bytes() as u64);
         }
+        if id & VAULT_CANDIDATE_ID_BIT != 0 {
+            return self.host_tier.vault_candidate_bytes(id);
+        }
         let slot = self.host_tier.record_slot_by_id(id)?;
         Some(self.host_tier.records.get_slot(slot)?.image_bytes())
     }
@@ -3286,27 +3253,7 @@ impl Serving {
             .session_owners
             .key_for_seq(entry.seq)
             .or_else(|| record.session.take());
-        let base_still_valid = match record.pages_kind {
-            RecordPages::Full => true,
-            RecordPages::Delta {
-                base_origin,
-                base_span,
-                base_pages,
-            } => {
-                !self.host_tier.has_delta_referencing(origin)
-                    && (self.host_tier.has_committed_full_origin(base_origin)
-                        || self
-                            .find_compatible_resident_base_slot_fast(
-                                &record.meta,
-                                base_span,
-                                base_pages,
-                            )
-                            .is_some_and(|slot| !excluded_slots.contains(&slot)))
-            }
-        };
-        if base_still_valid
-            && Some(record.image.pages()) == record.expected_image_pages(self.page_tokens)
-        {
+        if self.prepark_record_promotable(&record, &record.meta, origin, excluded_slots) {
             if self.finish_parked_record(entry, endpoint, origin, record, park_started, park_at_us)
             {
                 self.host_tier.prepark_hits = self.host_tier.prepark_hits.saturating_add(1);
@@ -3328,6 +3275,33 @@ impl Serving {
     /// invalidations never reach it: their row has already been overwritten.
     pub(crate) fn park_policy_victims(&mut self, victims: &mut [CachedPrefix]) {
         self.park_policy_victims_with(victims, true);
+    }
+
+    /// Drop any completed shadow pre-parked images matching `victims` straight
+    /// to the OS (without recycling into `spares`) so an L2-room early return
+    /// in [`Self::park_policy_victims_with`] cannot leak charged preparked
+    /// copies.
+    fn drop_preparked_for_victims(&mut self, victims: &[CachedPrefix]) {
+        if self.host_tier.preparked.is_empty() || victims.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < self.host_tier.preparked.len() {
+            let seq = self.host_tier.preparked[idx].seq;
+            if victims.iter().any(|victim| victim.seq == seq) {
+                if let Some(record) = self.host_tier.remove_preparked_at(idx) {
+                    drop(record);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn victim_is_delta_base(&self, entry: &CachedPrefix, row_bytes: usize) -> bool {
+        self.entry_park_origin(entry, row_bytes)
+            .is_some_and(|origin| self.host_tier.has_delta_referencing(origin))
     }
 
     pub(super) fn park_policy_victims_with(
@@ -3357,6 +3331,47 @@ impl Serving {
         if !allow_sync_gather && self.host_tier.preparked.is_empty() {
             return;
         }
+        // On a Two-Tier Host-NUMA VMM boot, un-preparked Host-VMM victims
+        // never run synchronous double-PCIe D2H gathers. When HostTier has no
+        // local records/pending/pre-parks yet and every victim's own lease
+        // already lives in Host-VMM, skip before `host_tier_ready()` so an
+        // early Host-VMM overflow/ring eviction does not lazily activate
+        // HostTier or allocate pinned staging buffers.
+        let host_vmm_bounds = self.host_vmm_page_bounds();
+        if self.host_tier.preparked.is_empty()
+            && self.host_tier.records.is_empty()
+            && self.host_tier.pending.is_empty()
+            && host_vmm_bounds.is_some()
+            && victims
+                .iter()
+                .all(|v| shadow::entry_lease_hits_host_vmm(v, host_vmm_bounds))
+        {
+            return;
+        }
+        // Synchronous L3 parking waits until L2 Host-VMM (or pure-VRAM pool)
+        // reaches the prepark pressure threshold (`<= 20%` free), matching the
+        // shadow pre-park gate (`[OPEN-B7-N2]`). Victims referenced as a base
+        // by an already-parked `Delta` still park so deltas are never orphaned.
+        let l2_has_room =
+            allow_sync_gather && self.kv_pool.is_some() && !self.kv_pool_under_prepark_pressure();
+        let delta_base_row_bytes = if l2_has_room {
+            let load_plan = self.s.session.as_ref().map(|session| &session.plan);
+            #[cfg(test)]
+            let load_plan = self.plan_override.as_ref().or(load_plan);
+            let row_bytes = load_plan.and_then(state_row_stride);
+            let has_delta_base = row_bytes.is_some_and(|rb| {
+                victims
+                    .iter()
+                    .any(|entry| self.victim_is_delta_base(entry, rb))
+            });
+            if !has_delta_base {
+                self.drop_preparked_for_victims(victims);
+                return;
+            }
+            row_bytes
+        } else {
+            None
+        };
         if !self.host_tier_ready() {
             if self.host_tier.is_activation_headroom_deferred() {
                 self.host_tier.record_headroom_decline();
@@ -3385,6 +3400,12 @@ impl Serving {
         let excluded_slots: Vec<i64> = victims.iter().map(|v| v.slot).collect();
         let mut burst_fence = ParkBurstFence::Pending;
         for idx in order {
+            if let Some(rb) = delta_base_row_bytes {
+                if !self.victim_is_delta_base(&victims[idx], rb) {
+                    self.drop_preparked_for_victims(std::slice::from_ref(&victims[idx]));
+                    continue;
+                }
+            }
             if let Err(error) = self.park_one_victim(
                 &victims[idx],
                 &excluded_slots,
@@ -3461,22 +3482,27 @@ impl Serving {
         let pages_kind = self
             .delta_base_for_park(entry, origin, excluded_slots, row_bytes)
             .unwrap_or(RecordPages::Full);
-        let prepark_kind = self
-            .host_tier
-            .preparked
-            .iter()
-            .find(|pre| pre.record.origin == origin)
-            .map(|pre| pre.record.pages_kind);
+        // Validate any matching shadow pre-park BEFORE registering a cross-rank
+        // `PublishClaimGuard`: stale/unpromotable pre-parks are recycled
+        // up-front so `!allow_sync_gather`, the Host-VMM double-PCIe guard, and
+        // `can_fit_park` run before sibling DP-EP ranks can see an in-flight
+        // claim.
+        let prepark_kind = self.inspect_or_recycle_stale_prepark(entry, origin, excluded_slots);
         let claim_kind = prepark_kind.unwrap_or(pages_kind);
-        // When no pre-park exists, check non-mutating room feasibility before
-        // registering a cross-rank in-flight claim so an impossible park never
-        // causes sibling ranks to deduplicate against a doomed claim.
+        let host_vmm_bounds = self.host_vmm_page_bounds();
+        // When no pre-park exists, check Host-VMM double-PCIe guard and
+        // non-mutating room feasibility before registering a cross-rank
+        // in-flight claim so a skipped or impossible park never causes
+        // sibling ranks to deduplicate against a doomed claim.
         if prepark_kind.is_none() {
             if !allow_sync_gather {
                 return Ok(());
             }
             let pages = Self::checkpoint_pages(entry)?;
             let gather_pages = &pages[pages_kind.base_pages()..];
+            if shadow::pages_hit_host_vmm(gather_pages, host_vmm_bounds) {
+                return Ok(());
+            }
             let meta = stripped_meta(entry, origin);
             let payload = self
                 .host_tier
@@ -3544,6 +3570,11 @@ impl Serving {
         if !allow_sync_gather {
             return Ok(());
         }
+        let pages = Self::checkpoint_pages(entry)?;
+        let gather_pages = &pages[pages_kind.base_pages()..];
+        if shadow::pages_hit_host_vmm(gather_pages, host_vmm_bounds) {
+            return Ok(());
+        }
         // If a leftover shadow pre-park was rejected above and its `pages_kind`
         // differed from the synchronous gather's `pages_kind`, re-label the
         // active in-flight claim immediately so peers never dedupe against a
@@ -3553,8 +3584,6 @@ impl Serving {
                 claim.update_kind(pages_kind);
             }
         }
-        let pages = Self::checkpoint_pages(entry)?;
-        let gather_pages = &pages[pages_kind.base_pages()..];
         let meta = stripped_meta(entry, origin);
         let has_direct_host_row = self
             .overflow
@@ -3679,6 +3708,13 @@ impl Serving {
                 return false;
             };
             (record, row_bytes, lookup_us, note)
+        } else if id & VAULT_CANDIDATE_ID_BIT != 0 {
+            let Some((record, row_bytes, lookup_us, note)) =
+                self.validate_and_take_vault_record(id, Some(lane_slot), started)
+            else {
+                return false;
+            };
+            (record, row_bytes, lookup_us, note)
         } else {
             let Some(slot) = self.host_tier.record_slot_by_id(id) else {
                 return false;
@@ -3732,6 +3768,8 @@ impl Serving {
         let started = Instant::now();
         let (record, row_bytes, lookup_us, note) = if id & PEER_CANDIDATE_ID_BIT != 0 {
             self.validate_and_take_peer_record(id, None, started)?
+        } else if id & VAULT_CANDIDATE_ID_BIT != 0 {
+            self.validate_and_take_vault_record(id, None, started)?
         } else {
             let slot = self.host_tier.record_slot_by_id(id)?;
             let rec_ref = self.host_tier.records.get_slot(slot)?;

@@ -99,7 +99,7 @@ const MAX_UPLOAD_SLOTS: usize = 16;
 /// default. Unset, empty, or `0` takes no gate and keeps `_exit(0)`: the
 /// shipped driver-call and exit sequence, unchanged.
 ///
-/// Owner: CUDA tracing. Removal condition: CUPTI tolerating concurrent
+/// Removal condition: CUPTI tolerating concurrent
 /// `cuGraphInstantiate` from several rank threads — re-test by booting at
 /// `--cuda-graph-trace=node` with this switch unset and checking that every
 /// instantiation completes and `/health` is reached — and a complete trace no
@@ -301,6 +301,7 @@ impl DeviceInfo {
 pub const BATCH_COPY_MAX_ENTRIES: usize = 256;
 
 mod htod_batch;
+mod htod_batch_raw;
 
 mod launch_limits;
 pub use launch_limits::{FunctionLimits, LaunchLimits};
@@ -1177,6 +1178,10 @@ pub(crate) fn discover_host_vmm_candidates_for_size(
 #[cfg(feature = "cuda")]
 pub(crate) static HOST_VMM_CREATE_GATE: Mutex<()> = Mutex::new(());
 
+#[cfg(all(not(feature = "cuda"), test))]
+#[path = "lib/imp/graph_pair.rs"]
+mod graph_pair_cpu_tests;
+
 #[cfg(feature = "cuda")]
 #[rustfmt::skip]
 #[path = "lib/imp.rs"]
@@ -2025,6 +2030,25 @@ mod imp {
             anyhow::bail!("no cuda")
         }
 
+        /// Whether native `cuMemcpyBatchAsync_v2` is available on this build.
+        pub fn htod_batch_available(&self) -> bool {
+            false
+        }
+
+        /// Batched `cuMemcpyBatchAsync_v2` from raw host pointers; the no-CUDA
+        /// stub has no stream, so it always fails before reading any source.
+        ///
+        /// # Safety
+        /// Every `(dst, src, len)` with `len > 0` requires `src` to name `len`
+        /// readable bytes valid until `stream` is synchronised.
+        pub unsafe fn copy_htod_batch_async_raw(
+            &self,
+            _stream: u64,
+            _copies: &[(u64, *const u8, usize)],
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("no cuda")
+        }
+
         /// `cuMemcpyDtoHAsync` into a raw host pointer; the no-CUDA stub has
         /// no stream, so it always fails before writing `dst`.
         ///
@@ -2270,6 +2294,54 @@ mod imp {
             _begin: Option<u64>,
             _end: Option<u64>,
         ) -> anyhow::Result<(u64, bool)> {
+            let _ = &self.capture;
+            anyhow::bail!("no cuda")
+        }
+        /// The stub retains no `CUgraph` templates for narrow-pair composition.
+        pub fn graph_pair_note_template(
+            &self,
+            _exec: u64,
+            _graph: u64,
+            _peer_bind: bool,
+            _all_binds_built: bool,
+            _flags: Option<u64>,
+        ) -> bool {
+            false
+        }
+        /// The stub composes no parent `CUgraphExec`; callers take the fallback.
+        pub fn graph_pair_exec(
+            &self,
+            _first_exec: u64,
+            _second_exec: u64,
+            _stream: u64,
+            _launch_label: &str,
+        ) -> anyhow::Result<Option<u64>> {
+            Ok(None)
+        }
+        /// Placeholder gate entry for Entry 1 of chained narrow-split pairing:
+        /// advances the stub ordinal without enqueueing a launch.
+        pub fn graph_launch_gate_placeholder(
+            &self,
+            _exec: u64,
+            _stream: u64,
+            _graph: &str,
+            _fingerprint: BatchFingerprint,
+        ) -> anyhow::Result<()> {
+            self.launch_ordinal.set(self.next_gate_ordinal());
+            Ok(())
+        }
+        /// The stub has no device for an observed pair launch.
+        pub fn graph_launch_pair_observed(
+            &self,
+            _execs: &[u64],
+            _stream: u64,
+            _graph: &str,
+            _fingerprint: BatchFingerprint,
+            _begin: Option<u64>,
+            _end: Option<u64>,
+            submitted_count: &mut usize,
+        ) -> anyhow::Result<(u64, bool)> {
+            *submitted_count = 0;
             let _ = &self.capture;
             anyhow::bail!("no cuda")
         }

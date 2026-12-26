@@ -11,6 +11,8 @@
 use anyhow::Result;
 use ember_core::SUFFIX_AGREE_SINGLE;
 
+use super::direct_pack::{pack_sparse_sa_into_slab, SaDirectPackFn, SparseSaPlan};
+use super::waterfill::high_c_burst::{HighCBurstPlan, HighCBurstScratch};
 use super::waterfill::{unified_causal_waterfill_with_scratch, WaterfillCand};
 #[cfg(test)]
 use super::StagedSaPhase2;
@@ -23,6 +25,10 @@ use crate::dp_ep_spec_policy::hybrid::{
 use crate::mtp_serve::split_depth::{sanitized_conf, SplitDepthController};
 use crate::mtp_serve::{NamedSpecGraph, RoundPlan};
 use crate::session::sa_extension::SaExtensionBuffers;
+
+mod burst_wiring;
+#[cfg(test)]
+mod burst_wiring_tests;
 
 #[derive(Clone, Copy)]
 struct WideSaFrontier {
@@ -93,6 +99,8 @@ impl SaTailRuntime {
         sa_ext_d: usize,
         calibration: Option<&SplitDepthController>,
         waterfill_scratch: &mut Vec<WaterfillCand>,
+        high_c_scratch: &mut HighCBurstScratch,
+        high_c_plan: &mut HighCBurstPlan,
         sa_lens_out: &mut [i32],
         updated_limits_out: &mut [i32],
     ) -> (usize, usize, usize) {
@@ -123,8 +131,9 @@ impl SaTailRuntime {
         let packed_cap = chosen_verify.graph.packed;
         let mut spare = packed_cap.saturating_sub(base_total);
         let min_unified_cap = row_count.saturating_add(prop_width);
-        let no_headroom = if preview.have_confidence {
-            packed_cap < min_unified_cap
+        let use_high_c_burst = preview.any_interactive || preview.any_grammar_forced;
+        let no_headroom = if preview.have_confidence || use_high_c_burst {
+            packed_cap < min_unified_cap && spare == 0
         } else {
             spare == 0
         };
@@ -181,6 +190,21 @@ impl SaTailRuntime {
             for (row, &extra) in max_extras.iter().enumerate() {
                 sa_lens_out[row] = i32::from(extra);
             }
+        } else if use_high_c_burst
+            && burst_wiring::run_wide_high_c_burst_into(
+                preview,
+                max_extras,
+                prop_depth,
+                verify_width,
+                packed_cap,
+                calibration,
+                high_c_scratch,
+                high_c_plan,
+                sa_lens_out,
+                updated_limits_out,
+            )
+        {
+            unified_applied = true;
         } else if preview.have_confidence {
             let mut stack_alloc = [1usize; INLINE_HYBRID_LANES];
             let mut heap_alloc = if row_count > INLINE_HYBRID_LANES {
@@ -340,6 +364,7 @@ impl SaTailRuntime {
     /// Upload trimmed `speculative_prefix_limits` (and zero any previously
     /// dirty `sa_extension_lengths` rows) for a no-SA unified-waterfill round
     /// whose DSpark prefixes were shrunk to fit the chosen packed rung.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_trimmed_prefix_limits_with(
         &mut self,
@@ -407,6 +432,7 @@ impl SaTailRuntime {
     /// `self.h2d_pack_scratch`, invoke `upload` with ascending-VA descriptors,
     /// update `verify_plan`, and arm post-commit SA accounting with zero
     /// intermediate heap allocations.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pack_and_upload_wide_phase2_with(
         &mut self,
@@ -559,6 +585,209 @@ impl SaTailRuntime {
         Ok(Some(limits_bytes))
     }
 
+    /// Direct write-combined upload of trimmed `speculative_prefix_limits`
+    /// (and boot-floor-aware zeroing of any dirty `sa_extension_lengths` rows)
+    /// for a no-SA unified-waterfill round.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upload_trimmed_prefix_limits_direct(
+        &mut self,
+        buffers: SaExtensionBuffers,
+        chosen_verify: &NamedSpecGraph,
+        preview: &SaMidpointPreview,
+        sa_lens: &[i32],
+        updated_prefix_limits: &[i32],
+        verify_plan: &mut RoundPlan,
+        upload_direct: impl for<'a> FnOnce(usize, SaDirectPackFn<'a>) -> Result<usize>,
+    ) -> Result<Option<usize>> {
+        let submitted_len = verify_plan.submitted.len();
+        let limits_bytes = submitted_len * 4;
+        let dirty = self.effective_prev_dirty(buffers.max_batch);
+        let lengths_bytes = dirty * 4;
+        let total_bytes = lengths_bytes + limits_bytes;
+
+        let used = if total_bytes == 0 {
+            self.commit_dirty_sa_rows(0, buffers.max_batch);
+            0usize
+        } else {
+            let limits_slice = &updated_prefix_limits[..submitted_len];
+            let mut pack = |dst: &mut [u8], copies: &mut [(u64, usize, usize)]| {
+                let mut ncopies = 0usize;
+                if lengths_bytes > 0 {
+                    dst[..lengths_bytes].fill(0x00);
+                    copies[ncopies] = (buffers.lengths_va, 0, lengths_bytes);
+                    ncopies += 1;
+                }
+                if limits_bytes > 0 {
+                    for (slot, &lim) in dst[lengths_bytes..total_bytes]
+                        .chunks_exact_mut(4)
+                        .zip(limits_slice)
+                    {
+                        slot.copy_from_slice(&lim.to_le_bytes());
+                    }
+                    copies[ncopies] = (buffers.prefix_limits_va, lengths_bytes, limits_bytes);
+                    ncopies += 1;
+                }
+                copies[..ncopies].sort_unstable_by_key(|&(va, _, _)| va);
+                Ok((total_bytes, ncopies))
+            };
+            match upload_direct(total_bytes, &mut pack) {
+                Ok(used) => {
+                    self.commit_dirty_sa_rows(0, buffers.max_batch);
+                    used
+                }
+                Err(err) => {
+                    self.widen_dirty_sa_rows_on_err(0, buffers.max_batch);
+                    return Err(err);
+                }
+            }
+        };
+
+        let mut new_total = 0usize;
+        for (sub_row, &lane_idx) in verify_plan.submitted.iter().enumerate() {
+            let new_len = usize::try_from(updated_prefix_limits[sub_row])
+                .unwrap_or(1)
+                .max(1);
+            if let Some(slot_len) = verify_plan.lengths.get_mut(lane_idx) {
+                *slot_len = Some(new_len);
+            }
+            new_total = new_total.saturating_add(new_len);
+        }
+        verify_plan.total_rows = new_total;
+
+        self.record_pending_round_from_lens(
+            chosen_verify.graph.drafts,
+            preview,
+            sa_lens,
+            0,
+            0,
+            used as u64,
+        );
+        Ok(Some(limits_bytes))
+    }
+
+    /// Direct sparse write-combined Wide Phase-2 SA packer/uploader packing
+    /// only triggered draft runs + tight `len_rows` + prefix limits straight
+    /// into the pinned WC slab with zero intermediate `h2d_pack_scratch` copy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_and_upload_wide_phase2_direct(
+        &mut self,
+        buffers: SaExtensionBuffers,
+        chosen_verify: &NamedSpecGraph,
+        sa_ext_d: usize,
+        preview: &SaMidpointPreview,
+        sa_lens: &[i32],
+        updated_prefix_limits: &[i32],
+        triggered_lanes: usize,
+        total_sa_tokens: usize,
+        verify_plan: &mut RoundPlan,
+        upload_direct: impl for<'a> FnOnce(usize, SaDirectPackFn<'a>) -> Result<usize>,
+    ) -> Result<Option<usize>> {
+        let submitted_len = verify_plan.submitted.len();
+        let max_graph_sa = chosen_verify
+            .graph
+            .width
+            .saturating_sub(chosen_verify.graph.drafts.saturating_add(1));
+        if submitted_len == 0
+            || submitted_len != preview.slots.len()
+            || sa_ext_d == 0
+            || sa_ext_d > max_graph_sa
+            || buffers.ext_depth != sa_ext_d
+        {
+            let _ = self.zero_dirty_sa_lengths_direct(buffers, upload_direct)?;
+            self.clear_pending_round();
+            return Ok(None);
+        }
+
+        let prev_dirty = self.effective_prev_dirty(buffers.max_batch);
+        if total_sa_tokens == 0 {
+            let limits_changed = updated_prefix_limits.len() >= submitted_len
+                && updated_prefix_limits[..submitted_len]
+                    .iter()
+                    .enumerate()
+                    .any(|(row, &lim)| {
+                        let staged_lim = verify_plan
+                            .submitted
+                            .get(row)
+                            .and_then(|&lane_idx| verify_plan.lengths.get(lane_idx))
+                            .copied()
+                            .flatten()
+                            .or_else(|| preview.base_ceilings.get(row).copied())
+                            .unwrap_or(1)
+                            .max(1);
+                        usize::try_from(lim).unwrap_or(1).max(1) != staged_lim
+                    });
+            if limits_changed {
+                return self.upload_trimmed_prefix_limits_direct(
+                    buffers,
+                    chosen_verify,
+                    preview,
+                    sa_lens,
+                    updated_prefix_limits,
+                    verify_plan,
+                    upload_direct,
+                );
+            }
+            let h2d_bytes = self.zero_dirty_sa_lengths_direct(buffers, upload_direct)?;
+            self.record_pending_round_from_lens(
+                chosen_verify.graph.drafts,
+                preview,
+                sa_lens,
+                0,
+                0,
+                h2d_bytes,
+            );
+            return Ok(None);
+        }
+
+        let plan = SparseSaPlan::compute(buffers, sa_ext_d, submitted_len, sa_lens, prev_dirty);
+        let mut pack = |dst: &mut [u8], copies: &mut [(u64, usize, usize)]| {
+            pack_sparse_sa_into_slab(
+                dst,
+                copies,
+                plan,
+                buffers,
+                sa_ext_d,
+                submitted_len,
+                sa_lens,
+                |r| preview.sa_tokens(r),
+                |r| updated_prefix_limits[r],
+            )
+        };
+        let used = match upload_direct(plan.max_bytes, &mut pack) {
+            Ok(used) => {
+                self.commit_dirty_sa_rows(plan.new_dirty, buffers.max_batch);
+                used
+            }
+            Err(err) => {
+                self.widen_dirty_sa_rows_on_err(plan.new_dirty, buffers.max_batch);
+                return Err(err);
+            }
+        };
+
+        let mut new_total = 0usize;
+        for (sub_row, &lane_idx) in verify_plan.submitted.iter().enumerate() {
+            let new_len = usize::try_from(updated_prefix_limits[sub_row])
+                .unwrap_or(1)
+                .max(1);
+            if let Some(slot_len) = verify_plan.lengths.get_mut(lane_idx) {
+                *slot_len = Some(new_len);
+            }
+            new_total = new_total.saturating_add(new_len);
+        }
+        verify_plan.total_rows = new_total;
+        verify_plan.named.graph = chosen_verify.graph.with_sa_extension_depth(sa_ext_d);
+
+        self.record_pending_round_from_lens(
+            chosen_verify.graph.drafts,
+            preview,
+            sa_lens,
+            triggered_lanes as u64,
+            total_sa_tokens as u64,
+            used as u64,
+        );
+        Ok(Some(plan.limits_bytes))
+    }
+
     /// Build the exact Phase-2 SA staging payload for `chosen_verify` into
     /// owned `Vec`s (used by CPU unit tests and parity checks against the
     /// zero-allocation direct-pack path).
@@ -590,12 +819,16 @@ impl SaTailRuntime {
         let mut sa_extension_lengths = vec![0i32; row_count];
         let mut updated_prefix_limits = vec![1i32; row_count];
         let mut scratch = Vec::new();
+        let mut high_c_scratch = HighCBurstScratch::default();
+        let mut high_c_plan = HighCBurstPlan::default();
         let (triggered_lanes, total_sa_tokens, base_total) = self.compute_wide_phase2_lens_into(
             preview,
             chosen_verify,
             sa_ext_d,
             calibration,
             &mut scratch,
+            &mut high_c_scratch,
+            &mut high_c_plan,
             &mut sa_extension_lengths,
             &mut updated_prefix_limits,
         );
@@ -641,6 +874,7 @@ impl SplitDepthController {
     /// - When `preview.any_sa_candidate` and `row_count <= INLINE_HYBRID_LANES`
     ///   (`512`), runs the exact causal waterfill into stack buffers and packs
     ///   directly into `sa_tail.h2d_pack_scratch` with zero heap allocations.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_and_upload_wide_sa_phase2_with(
         &mut self,
@@ -667,6 +901,8 @@ impl SplitDepthController {
             );
         }
         let mut wf_scratch = std::mem::take(&mut self.sa_tail.waterfill_scratch);
+        let mut high_c_scratch = std::mem::take(&mut self.sa_tail.high_c_burst_scratch);
+        let mut high_c_plan = std::mem::take(&mut self.sa_tail.high_c_burst_plan);
         let res = if row_count <= INLINE_HYBRID_LANES {
             let mut stack_sa_lens = [0i32; INLINE_HYBRID_LANES];
             let mut stack_limits = [1i32; INLINE_HYBRID_LANES];
@@ -676,6 +912,8 @@ impl SplitDepthController {
                 sa_ext_d,
                 Some(self),
                 &mut wf_scratch,
+                &mut high_c_scratch,
+                &mut high_c_plan,
                 &mut stack_sa_lens[..row_count],
                 &mut stack_limits[..row_count],
             );
@@ -700,6 +938,8 @@ impl SplitDepthController {
                 sa_ext_d,
                 Some(self),
                 &mut wf_scratch,
+                &mut high_c_scratch,
+                &mut high_c_plan,
                 &mut heap_sa_lens,
                 &mut heap_limits,
             );
@@ -717,6 +957,98 @@ impl SplitDepthController {
             )
         };
         self.sa_tail.waterfill_scratch = wf_scratch;
+        self.sa_tail.high_c_burst_scratch = high_c_scratch;
+        self.sa_tail.high_c_burst_plan = high_c_plan;
+        res
+    }
+
+    /// Direct sparse write-combined Wide SA Phase-2 planning, packing, upload,
+    /// and arming directly from [`SaMidpointPreview`] using this controller's
+    /// live calibration state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_and_upload_wide_sa_phase2_direct(
+        &mut self,
+        buffers: SaExtensionBuffers,
+        chosen_verify: &NamedSpecGraph,
+        sa_ext_d: usize,
+        preview: &SaMidpointPreview,
+        verify_plan: &mut RoundPlan,
+        upload_direct: impl for<'a> FnOnce(usize, SaDirectPackFn<'a>) -> Result<usize>,
+    ) -> Result<Option<usize>> {
+        let row_count = preview.slots.len();
+        if !preview.any_sa_candidate || row_count == 0 {
+            return self.sa_tail.pack_and_upload_wide_phase2_direct(
+                buffers,
+                chosen_verify,
+                sa_ext_d,
+                preview,
+                &[],
+                &[],
+                0,
+                0,
+                verify_plan,
+                upload_direct,
+            );
+        }
+        let mut wf_scratch = std::mem::take(&mut self.sa_tail.waterfill_scratch);
+        let mut high_c_scratch = std::mem::take(&mut self.sa_tail.high_c_burst_scratch);
+        let mut high_c_plan = std::mem::take(&mut self.sa_tail.high_c_burst_plan);
+        let res = if row_count <= INLINE_HYBRID_LANES {
+            let mut stack_sa_lens = [0i32; INLINE_HYBRID_LANES];
+            let mut stack_limits = [1i32; INLINE_HYBRID_LANES];
+            let (triggered, total_sa, _) = self.sa_tail.compute_wide_phase2_lens_into(
+                preview,
+                chosen_verify,
+                sa_ext_d,
+                Some(self),
+                &mut wf_scratch,
+                &mut high_c_scratch,
+                &mut high_c_plan,
+                &mut stack_sa_lens[..row_count],
+                &mut stack_limits[..row_count],
+            );
+            self.sa_tail.pack_and_upload_wide_phase2_direct(
+                buffers,
+                chosen_verify,
+                sa_ext_d,
+                preview,
+                &stack_sa_lens[..row_count],
+                &stack_limits[..row_count],
+                triggered,
+                total_sa,
+                verify_plan,
+                upload_direct,
+            )
+        } else {
+            let mut heap_sa_lens = vec![0i32; row_count];
+            let mut heap_limits = vec![1i32; row_count];
+            let (triggered, total_sa, _) = self.sa_tail.compute_wide_phase2_lens_into(
+                preview,
+                chosen_verify,
+                sa_ext_d,
+                Some(self),
+                &mut wf_scratch,
+                &mut high_c_scratch,
+                &mut high_c_plan,
+                &mut heap_sa_lens,
+                &mut heap_limits,
+            );
+            self.sa_tail.pack_and_upload_wide_phase2_direct(
+                buffers,
+                chosen_verify,
+                sa_ext_d,
+                preview,
+                &heap_sa_lens,
+                &heap_limits,
+                triggered,
+                total_sa,
+                verify_plan,
+                upload_direct,
+            )
+        };
+        self.sa_tail.waterfill_scratch = wf_scratch;
+        self.sa_tail.high_c_burst_scratch = high_c_scratch;
+        self.sa_tail.high_c_burst_plan = high_c_plan;
         res
     }
 }

@@ -25,6 +25,8 @@ Useful flags:
 - `--history 1800` — rolling in-memory sample buffer (default `1800` = 30 min at 1 s). A drop in lifetime request, decode or prefill counts starts fresh measurement windows without clearing chart history.
 - `--quantile-window 60` — rolling window in seconds for TTFT/ITL/step p50/p95/p99 and acceptance rates.
 - `--api-key <token>` — optional Bearer token if Ember runs with `--api-key`.
+- `--display-target <label>` — optional safe label shown in the Mission Control header (by default the raw `--target` URL/IP is hidden from the header and API payloads so screenshots never leak internal addresses).
+- `--show-target` — opt in to displaying the raw `--target` URL pill in the header.
 - `--bind 0.0.0.0` — expose to other hosts on your LAN/Tailnet if desired.
 
 Includes a searchable **Raw Metrics** drawer for inspecting every exported `ember_*` series live.

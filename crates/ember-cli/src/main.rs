@@ -1,4 +1,4 @@
-//! `ember` — the inspector.
+//! `ember` — standalone Rust/CUDA inference engine and package CLI.
 //!
 //! Everything here works offline and without a GPU, on either a full package
 //! (`.safetensors`) or a bare manifest blob.
@@ -20,6 +20,7 @@
 #[macro_use]
 mod serve_log;
 mod admission;
+mod allocator;
 mod chat_frontend;
 mod continuous;
 mod cuda_env;
@@ -173,7 +174,7 @@ const DEFAULT_WAVE_GATHER_CAP_US: u64 = crate::world_proxy::WAVE_GATHER_CAP.as_m
 #[command(
     name = "ember",
     version,
-    about = "A second implementation of the Flare runtime — package inspector"
+    about = "Ember — standalone Rust/CUDA inference engine for DeepSeek-V4.1-Flash"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -334,7 +335,7 @@ enum Cmd {
         /// Capture replayable chat request bodies under this directory, one
         /// `ember-agent-replay/1` trace per request, gzip, 0600, capped by
         /// `--capture-max-mib` (default 8192 MiB; off by default). Holds our
-        /// users' prompts: keep it local and readable only by the
+        /// own cells' prompts: keep it on Super and readable only by the
         /// serving user.
         #[arg(
             long,
@@ -379,18 +380,6 @@ enum Cmd {
             default_value = "127.0.0.1"
         )]
         bind: String,
-        /// Continue a cached prefix instead of prefilling every request. This
-        /// selects the legacy single-entry path; the default boot uses the
-        /// block-chain session cache and its GPU record (8 sessions x 22 turns,
-        /// 94% cached, 0 errors, cached answers identical to cold,
-        /// david/ember#369). Kept as the acceptance harness's control arm.
-        #[arg(
-            long,
-            help_heading = "Cache",
-            help = "Continue a cached prefix with the legacy single-entry path.",
-            long_help = "Continue a cached prefix with the legacy single-entry path instead of the default block-chain session cache."
-        )]
-        prefix_cache: bool,
         /// Benchmark-only: accept `ignore_eos: true` and `min_tokens` on the
         /// generation routes. Both let a client suppress the package's stop ids
         /// until `max_tokens`; a normal deployment refuses them with a typed 400.
@@ -470,7 +459,7 @@ enum Cmd {
         /// lost answers once a second lane was admitted (docs/177), but the
         /// prefill fix measured in docs/180 makes 4/8/32 lanes match serial and
         /// scores 95.54 % (1,178/1,233) on the full C32 set, so this is the
-        /// measured reference arm. `padded` is official Flare's dense cohort
+        /// measured reference arm. `padded` runs a dense padded cohort
         /// policy: one `decodeN` launch per step, the smallest captured width
         /// that covers the live rows, ascending slot order, and the capture's
         /// trailing rows staged with the package's padding values.
@@ -1626,7 +1615,7 @@ enum Cmd {
         #[arg(long)]
         graph: Option<String>,
     },
-    /// List the operation vocabulary (b12x plus Flare glue).
+    /// List the operation vocabulary (b12x plus runtime glue).
     Ops,
     /// Build a package from a signed recipe. The package bytes are a pure
     /// function of the recipe's pinned inputs, flags, publisher namespace and
@@ -1635,7 +1624,7 @@ enum Cmd {
         /// Signed recipe JSON (`flare.repro.recipe.v1`).
         #[arg(value_name = "RECIPE")]
         recipe: Option<PathBuf>,
-        /// Same as the positional RECIPE; accepted for flarepack-style calls.
+        /// Same as the positional RECIPE; accepted for script compatibility.
         #[arg(long = "recipe", value_name = "RECIPE")]
         recipe_option: Option<PathBuf>,
         /// Root the recipe's relative input paths resolve against.
@@ -2064,6 +2053,7 @@ fn serve_exit(outcome: Result<()>, abort: Option<(Option<u64>, String)>) -> Resu
 }
 
 fn main() -> std::process::ExitCode {
+    allocator::configure_glibc_arenas();
     let _payload_temp_cleanup = PayloadTempCleanup;
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -2322,7 +2312,6 @@ fn run() -> Result<()> {
             no_thinking,
             token_hashes,
             cors_origin,
-            prefix_cache,
             allow_ignore_eos,
             allow_test_requests,
             greedy,
@@ -2411,6 +2400,10 @@ fn run() -> Result<()> {
             .map_err(|error| serve::config_refusal(anyhow::anyhow!("{error}")))?;
             let self_test =
                 crate::serve::self_test::Handle::new(self_test).map_err(serve::config_refusal)?;
+            // Start the dedicated serve-mode background allocator trimmer only
+            // after single-threaded `cuda_env::apply_multi_gpu_cuda_connections_default`
+            // / `resolve_serve_world` and all `ConfigRefusal` validation complete.
+            let _allocator_trimmer = allocator::start_background_trimmer();
             let outcome = serve(
                 &package,
                 &publisher,
@@ -2426,7 +2419,6 @@ fn run() -> Result<()> {
                 capture_dir.as_deref(),
                 crate::dogfood::capture_cap_bytes(capture_max_mib),
                 &cors_origin,
-                prefix_cache,
                 allow_ignore_eos,
                 allow_test_requests,
                 greedy,
@@ -4365,7 +4357,7 @@ fn ops() -> Result<()> {
     for op in kindle_ops() {
         println!("  {}", op.qualname());
     }
-    println!("\nflare glue operations (named here, semantics from the siblings):");
+    println!("\nruntime glue operations:");
     for op in GLUE_OPS {
         println!("  {}", op.qualname());
     }
@@ -4613,5 +4605,13 @@ mod world_abort_tests {
             expected,
             "`ember version` and `ember --version` must emit the exact same version string"
         );
+    }
+
+    #[test]
+    fn serve_rejects_removed_legacy_prefix_cache_flag() {
+        let err = super::parse_cli_from(["ember", "serve", "pkg.flare", "--prefix-cache"])
+            .err()
+            .expect("legacy --prefix-cache CLI flag must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

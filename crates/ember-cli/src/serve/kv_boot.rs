@@ -442,7 +442,7 @@ pub(crate) fn snapshot_ring_for_boot(
         // cannot be rescued, or the fabricated-row defect D12 would be back.
         if declared < slot_lo.saturating_add(1) {
             return Err(format!(
-                "--prefix-cache needs two snapshot rows above the {batch} live state rows; \
+                "resident prefix cache needs two snapshot rows above the {batch} live state rows; \
                  this package declares rows only through {declared}"
             ));
         }
@@ -503,7 +503,7 @@ pub(crate) fn boot_cache(
     // the cache value is used (the same rule docs/68 §9.1 states).
     if prefix_cache && serving_page_tokens != 0 && serving_page_tokens != cache_page_tokens as u64 {
         return Err(format!(
-            "--prefix-cache page size disagrees: the cache contract says {cache_page_tokens} \
+            "resident prefix cache page size disagrees: the cache contract says {cache_page_tokens} \
              tokens/page, the serving contract says {serving_page_tokens}"
         ));
     }

@@ -292,7 +292,7 @@ impl MailboxDelivery {
                         direct_pinned: false,
                     }
                 }
-                #[cfg(test)]
+                #[cfg(all(test, not(feature = "cuda")))]
                 PrefetchBacking::External => {
                     copy_prefetch_slice_to_staging(table, slot, frame, src_row_offset, 0, rows);
                     ConcatUploadSegment {
@@ -478,7 +478,7 @@ impl MailboxDelivery {
                         direct_pinned: false,
                     }
                 }
-                #[cfg(test)]
+                #[cfg(all(test, not(feature = "cuda")))]
                 PrefetchBacking::External => {
                     copy_prefetch_slice_to_staging(table, slot, frame, src_row_offset, 0, rows);
                     ConcatUploadSegment {

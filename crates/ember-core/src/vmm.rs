@@ -24,6 +24,8 @@
 //! memory; the fixture is the compact form produced by `tools/vmm-reduce.py`
 //! from a full `cuMemAddressReserve`/`cuMemCreate`/`cuMemMap` interposition log.
 
+pub mod cold_codec;
+
 use crate::error::{Error, Result};
 
 /// One `cuMemMap`: `bytes` at `offset` inside the allocation, placed at `va`.

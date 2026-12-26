@@ -1,6 +1,8 @@
 use super::*;
 use crate::prefix_cache::{PrefixIdentity, RenderIdentity};
 
+mod sync_park_gate_tests;
+
 fn fake_meta(tokens: Vec<u32>, arm: StateArm, reply: bool) -> CachedPrefix {
     let key = PackageIdentity::new(PrefixIdentity {
         tokens: tokens.into(),
@@ -478,9 +480,10 @@ fn room_takes_a_fitting_spare_or_an_evicted_payload() {
 }
 
 #[test]
-fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_drop() {
+fn commit_restore_drops_local_clean_copy_and_preserves_peer_adoption_and_replace_spares() {
     let mut tier = HostTier::with_bound(64 << 20);
-    let (image, ptr) = image_with_capacity(500, 501);
+    let (image, _ptr) = image_with_capacity(500, 501);
+    let image_bytes = image.bytes() as u64;
     tier.insert_record(HostRecord {
         id: 0,
         origin: [1; 32],
@@ -493,23 +496,53 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
     });
     let record = tier.take_for_restore(0).expect("a record to restore");
     let rec_bytes = record.bytes();
-    tier.commit_restore(record);
+    // Seed a same-origin preparked duplicate before commit_restore so the test
+    // also proves `commit_restore` drops any matching preparked copy straight
+    // to the OS (never into `spares`, leaving `charged_bytes() == 0`).
+    let (dup_pre_img, _) = image_with_capacity(500, 501);
+    tier.push_preparked(PreparkedEntry {
+        seq: 77,
+        record: HostRecord {
+            id: 0,
+            origin: [1; 32],
+            meta: fake_meta(vec![10, 20, 30], StateArm::Dense, false),
+            image: Arc::new(dup_pre_img),
+            pages_kind: RecordPages::Full,
+            backing_key: None,
+            peer_sourced: false,
+            session: None,
+        },
+    });
+    assert_eq!(tier.preparked.len(), 1);
+    assert!(
+        !tier.commit_restore(record),
+        "ordinary local restore must not re-admit a second host copy"
+    );
     assert_eq!(tier.inflight_bytes, 0);
     assert_eq!(tier.restored, 1);
-    assert_eq!(
-        tier.records.len(),
-        1,
-        "clean host copy retained at MRU when room fits"
-    );
-    assert_eq!(tier.spares.len(), 0);
-    assert_eq!(tier.charged_bytes(), rec_bytes);
+    assert_eq!(tier.restored_bytes_total, image_bytes);
     assert!(
-        tier.touch_origin([1; 32]),
-        "unchanged re-eviction hits retained origin in O(1)"
+        tier.records.is_empty(),
+        "ordinary local restore must drop the clean host copy instead of retaining a duplicate"
+    );
+    assert!(
+        tier.preparked.is_empty() && tier.preparked_bytes == 0,
+        "ordinary local restore must drop any same-origin preparked duplicate"
+    );
+    assert!(
+        tier.spares.is_empty(),
+        "ordinary local restore must drop both record and duplicate preparked payloads to the OS, not into spares"
+    );
+    assert_eq!(tier.charged_bytes(), 0);
+    assert!(
+        !tier.touch_origin([1; 32]),
+        "dropped local copy must no longer be present in records"
     );
 
-    // When the tier bound has no room beyond other records, commit_restore
-    // never evicts another parked record: it recycles the payload instead.
+    // Under a tight bound, an ordinary local restore also drops straight to OS
+    // without touching other parked records or retaining a spare; peer-sourced
+    // owner-evicted adoption still uses `adopt_clean_record_if_room` and never
+    // evicts another parked record (recycling its payload into spares).
     let mut tight = HostTier::with_bound(rec_bytes + 501);
     let (img_a, ptr_a) = image_with_capacity(500, 501);
     tight.insert_record(HostRecord {
@@ -522,10 +555,8 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         peer_sourced: false,
         session: None,
     });
-    let taken = tight.take_for_restore(0).expect("record a");
-    // Fill remaining capacity while `taken` is in flight.
+    let mut taken = tight.take_for_restore(0).expect("record a");
     let (img_b, _) = image_with_capacity(500, 501);
-    // Simulate another record filling the bound after `taken` leaves inflight.
     tight.bound = Some(rec_bytes + 501);
     tight.inflight_bytes = 0;
     tight.insert_record(HostRecord {
@@ -538,17 +569,19 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         peer_sourced: false,
         session: None,
     });
+    // Mark `taken` as a peer-sourced record whose original owner evicted
+    // mid-restore so the tight-bound peer-adoption fallback is exercised.
+    taken.peer_sourced = true;
     tight.inflight_bytes = taken.bytes();
-    tight.commit_restore(taken);
+    assert!(!tight.commit_restore(taken));
     assert_eq!(tight.inflight_bytes, 0);
     assert_eq!(
         origins(&tight),
         vec![[12; 32]],
-        "commit never evicts another parked record"
+        "peer adoption commit never evicts another parked record"
     );
     assert_eq!(tight.spares.len(), 1);
     assert_eq!(tight.spares[0].as_ptr(), ptr_a);
-    let _ = ptr;
 
     // Replacing the same origin keeps the replaced payload as a spare.
     let (image, replaced_ptr) = image_with_capacity(500, 501);
@@ -567,7 +600,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         fake_meta(vec![100, 200], StateArm::Dense, false),
         500,
     ));
-    assert_eq!(tier.records.len(), 2);
+    assert_eq!(tier.records.len(), 1);
     assert!(tier
         .spares
         .iter()
@@ -578,7 +611,7 @@ fn commit_retains_clean_copy_when_room_fits_and_recycles_on_pressure_replace_or_
         tier.recycle_record(dropped);
     }
     assert!(tier.records.is_empty());
-    assert_eq!(tier.spares.len(), 3);
+    assert_eq!(tier.spares.len(), 2);
     assert_eq!(tier.charged_bytes(), tier.spares_bytes);
 }
 

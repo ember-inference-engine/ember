@@ -492,32 +492,8 @@ impl<'a> Device<'a> {
         len: usize,
         min_bytes: usize,
     ) -> Result<Option<Ahead>> {
-        if len == 0 || len > CHUNK {
-            return Ok(None);
-        }
-        let want = ahead_arena_bytes(len, min_bytes);
-        if arena.as_ref().is_none_or(|arena| arena.len() < want) {
-            *arena = Some(Pinned::new(want)?);
-        }
-        let Some(arena) = arena.as_mut() else {
-            anyhow::bail!("the read-ahead arena was not allocated");
-        };
-        let halves = &mut arena.as_mut_slice()[..2 * len];
-        for (half, slot) in halves
-            .chunks_exact_mut(len)
-            .take(witness_copies(site))
-            .enumerate()
-        {
-            fill_with(slot, &SENTINELS[half].to_le_bytes());
-            #[allow(clippy::disallowed_methods)] // the guarded split-phase primitive
-            self.cuda.copy_dtoh_async(stream, slot, src)?;
-        }
-        Ok(Some(Ahead {
-            site,
-            src,
-            len,
-            offset: 0,
-        }))
+        let mut ops = self.cuda;
+        enqueue_ahead_with_min_bytes(&mut ops, site, stream, arena, src, len, min_bytes)
     }
 
     /// Enqueue up to `N` read-ahead spans into one shared pinned `slab` using
@@ -533,6 +509,223 @@ impl<'a> Device<'a> {
     ) -> Result<[Option<Ahead>; N]> {
         let mut ops = self.cuda;
         enqueue_ahead_batch_with(&mut ops, stream, slab, specs)
+    }
+}
+
+/// [`Device::enqueue_ahead_with_min_bytes`] generic over [`PinnedD2hOps`] so
+/// CPU tests exercise the exact production sizing, sentinel pre-fill, and
+/// witness-copy submission contract.
+pub(crate) fn enqueue_ahead_with_min_bytes<D: PinnedD2hOps>(
+    ops: &mut D,
+    site: Site,
+    stream: u64,
+    arena: &mut Option<Pinned>,
+    src: u64,
+    len: usize,
+    min_bytes: usize,
+) -> Result<Option<Ahead>> {
+    if len == 0 || len > CHUNK {
+        return Ok(None);
+    }
+    let want = ahead_arena_bytes(len, min_bytes);
+    if arena.as_ref().is_none_or(|arena| arena.len() < want) {
+        *arena = Some(Pinned::new(want)?);
+    }
+    let Some(arena) = arena.as_mut() else {
+        anyhow::bail!("the read-ahead arena was not allocated");
+    };
+    let halves = &mut arena.as_mut_slice()[..2 * len];
+    for (half, slot) in halves
+        .chunks_exact_mut(len)
+        .take(witness_copies(site))
+        .enumerate()
+    {
+        fill_with(slot, &SENTINELS[half].to_le_bytes());
+        ops.copy_dtoh_async(stream, slot, src)?;
+    }
+    Ok(Some(Ahead {
+        site,
+        src,
+        len,
+        offset: 0,
+    }))
+}
+
+/// Dedicated narrow-decode completion-header read-ahead slab.
+///
+/// Enqueues every ready owner lane's `Site::CompletionHeader` D2H copy into
+/// one shared, 64-byte-aligned pinned slab (`>= 64 KiB`, holding up to 512
+/// 64-byte headers in a single allocation) via `copy_dtoh_batch_async` behind
+/// the narrow cohort graph launch and before its single `stream_sync`. Never
+/// aliases `WaveAhead::transfer_header` or `LocalStateBurstArena`, and honors
+/// `#563` by forgetting the slab if the graph sync fails or the guard drops
+/// while DMA is still in flight.
+#[derive(Default)]
+pub(crate) struct NarrowHeaderAhead {
+    slab: Option<Pinned>,
+    aheads: Vec<(i64, Option<Ahead>)>,
+    in_flight: bool,
+    #[cfg(test)]
+    leaked_arenas: usize,
+    #[cfg(test)]
+    slab_allocations: usize,
+}
+
+impl NarrowHeaderAhead {
+    /// Enqueue one `Site::CompletionHeader` copy per supplied `(slot, span)`
+    /// into the shared pinned slab via one batched D2H submission.
+    ///
+    /// Never returns `Err`: allocation or copy failure leaves lanes with `None`
+    /// tokens so `read_record_header_on_stream_or_ahead` falls back unchanged
+    /// while the caller still runs its single unconditional graph `stream_sync`.
+    pub(crate) fn enqueue_with<D: PinnedD2hOps>(
+        &mut self,
+        ops: &mut D,
+        stream: u64,
+        spans: &[(i64, Option<(u64, usize)>)],
+    ) -> usize {
+        assert!(
+            !self.in_flight,
+            "narrow header ahead reused while in flight"
+        );
+        self.aheads.clear();
+        let mut cursor = 0usize;
+        let mut planned: Vec<(i64, Option<(u64, usize, usize)>)> = Vec::with_capacity(spans.len());
+        for &(slot, span) in spans {
+            if let Some((src, len)) = span {
+                if len > 0 && len <= CHUNK {
+                    if let Some(two_len) = len.checked_mul(2) {
+                        let off = cursor;
+                        if let Some(end) = off
+                            .checked_add(two_len)
+                            .and_then(|e| e.checked_add(AHEAD_SLAB_ALIGN - 1))
+                        {
+                            cursor = end & !(AHEAD_SLAB_ALIGN - 1);
+                            planned.push((slot, Some((src, len, off))));
+                            continue;
+                        }
+                    }
+                }
+            }
+            planned.push((slot, None));
+        }
+        if cursor == 0 {
+            return 0;
+        }
+        let Some(want) = cursor.max(AHEAD_MIN_ARENA).checked_next_power_of_two() else {
+            return 0;
+        };
+        if self.slab.as_ref().is_none_or(|slab| slab.len() < want) {
+            match Pinned::new(want) {
+                Ok(pinned) => {
+                    self.slab = Some(pinned);
+                    #[cfg(test)]
+                    {
+                        self.slab_allocations += 1;
+                    }
+                }
+                Err(_) => return 0,
+            }
+        }
+        let Some(slab) = self.slab.as_mut() else {
+            return 0;
+        };
+        let buf = slab.as_mut_slice();
+        let mut copies: Vec<(usize, u64, usize)> = Vec::with_capacity(planned.len());
+        for &(slot, entry) in &planned {
+            if let Some((src, len, off)) = entry {
+                debug_assert_eq!(witness_copies(Site::CompletionHeader), 1);
+                fill_with(&mut buf[off..off + len], &SENTINELS[0].to_le_bytes());
+                copies.push((off, src, len));
+                self.aheads.push((
+                    slot,
+                    Some(Ahead {
+                        site: Site::CompletionHeader,
+                        src,
+                        len,
+                        offset: off,
+                    }),
+                ));
+            } else {
+                self.aheads.push((slot, None));
+            }
+        }
+        if copies.is_empty() {
+            self.aheads.clear();
+            return 0;
+        }
+        if ops.copy_dtoh_batch_async(stream, buf, &copies).is_err() {
+            // Conservative `#563`: partial batch submission may have queued DMA
+            // into `slab`, so mark `in_flight = true` and clear tokens; the
+            // caller's unconditional `stream_sync` + `passed(ok)` decides reuse
+            // versus forget.
+            self.in_flight = true;
+            for (_, ahead) in &mut self.aheads {
+                *ahead = None;
+            }
+            return 0;
+        }
+        self.in_flight = true;
+        copies.len()
+    }
+
+    /// Record the outcome of the graph's single `stream_sync`.
+    ///
+    /// `synced == false` forgets the pinned slab (`#563`) and clears all tokens
+    /// so unproven DMA targets are never freed or reused; `true` unlocks the
+    /// landed tokens for `take_for_slot` and keeps the slab for later rounds.
+    pub(crate) fn passed(&mut self, synced: bool) {
+        if !self.in_flight {
+            return;
+        }
+        self.in_flight = false;
+        if !synced {
+            if let Some(slab) = self.slab.take() {
+                std::mem::forget(slab);
+                #[cfg(test)]
+                {
+                    self.leaked_arenas += 1;
+                }
+            }
+            for (_, ahead) in &mut self.aheads {
+                *ahead = None;
+            }
+        }
+    }
+
+    /// Consume the synced read-ahead token for `slot` together with the shared
+    /// pinned slab, returning `None` while `in_flight`, after a failed sync,
+    /// for mapped/unrequested slots, or on a second call for the same slot.
+    pub(crate) fn take_for_slot(&mut self, slot: i64) -> Option<(Ahead, &mut Option<Pinned>)> {
+        if self.in_flight {
+            return None;
+        }
+        let ai = self
+            .aheads
+            .iter()
+            .position(|(s, a)| *s == slot && a.is_some())?;
+        let ahead = self.aheads[ai].1.take()?;
+        Some((ahead, &mut self.slab))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leaked_arenas_for_test(&self) -> usize {
+        self.leaked_arenas
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slab_allocations_for_test(&self) -> usize {
+        self.slab_allocations
+    }
+}
+
+impl Drop for NarrowHeaderAhead {
+    fn drop(&mut self) {
+        if self.in_flight {
+            if let Some(slab) = self.slab.take() {
+                std::mem::forget(slab);
+            }
+        }
     }
 }
 
@@ -1855,7 +2048,7 @@ fn settle_from(
 /// 200 -> 400 -> 800 -> 1000 µs` (`2.575 ms` worst-case total across all 8
 /// retries) so in-flight PCIe posted writes can drain instead of burning all 9
 /// recopies inside a single microseconds-wide posting window
-/// (`david/ember#2641 c149574`/`c149585`).
+/// across peer transfers.
 #[inline]
 pub(super) fn unlanded_recopy_backoff(attempt: u32) -> std::time::Duration {
     match attempt {

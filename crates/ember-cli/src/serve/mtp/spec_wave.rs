@@ -47,6 +47,142 @@ fn partition_done_in_place(live: &mut Vec<Live>) -> Vec<Live> {
     partition_done_in_place_by(live, |lane| lane.done)
 }
 
+const COHORT_SLOT_LINEAR_LIMIT: usize = 8;
+const COHORT_SLOT_INLINE_SPAN: usize = 512;
+const COHORT_SLOT_HEAP_SPAN: usize = 8_192;
+
+/// Fast physical-slot lookup index over a cohort group's pre-launch `keys`
+/// preserving exact equivalence with `keys.iter().position(|&k| k == slot)`.
+///
+/// Eliminates the `O(|group|^2)` survivor write-back scan in
+/// [`Serving::decode_cohort_plan`] (when a dense cohort runs alongside a
+/// speculative cohort) and the `O(|lanes| * |keys|)` rollback scan in
+/// [`restore_cohort_group`].
+enum CohortSlotIndex<'a> {
+    Linear(&'a [i64]),
+    InlineDense {
+        min: i64,
+        span: u16,
+        first_pos: [u16; COHORT_SLOT_INLINE_SPAN],
+    },
+    HeapDense {
+        min: i64,
+        first_pos: Vec<u32>,
+    },
+    Sorted(Vec<(i64, usize)>),
+}
+
+impl<'a> CohortSlotIndex<'a> {
+    fn build(keys: &'a [i64]) -> Self {
+        if keys.len() <= COHORT_SLOT_LINEAR_LIMIT {
+            return Self::Linear(keys);
+        }
+        let mut min = i64::MAX;
+        let mut max = i64::MIN;
+        for &k in keys {
+            min = min.min(k);
+            max = max.max(k);
+        }
+        let diff = max.abs_diff(min);
+        if diff < COHORT_SLOT_INLINE_SPAN as u64 && keys.len() < usize::from(u16::MAX) {
+            let span = (diff as usize) + 1;
+            let mut first_pos = [u16::MAX; COHORT_SLOT_INLINE_SPAN];
+            // Reverse traversal preserves exact first-match semantics on duplicates.
+            for (at, &k) in keys.iter().enumerate().rev() {
+                first_pos[k.abs_diff(min) as usize] = at as u16;
+            }
+            return Self::InlineDense {
+                min,
+                span: span as u16,
+                first_pos,
+            };
+        }
+        if diff < COHORT_SLOT_HEAP_SPAN as u64 && keys.len() < u32::MAX as usize {
+            let span = (diff as usize) + 1;
+            let mut first_pos = vec![u32::MAX; span];
+            for (at, &k) in keys.iter().enumerate().rev() {
+                first_pos[k.abs_diff(min) as usize] = at as u32;
+            }
+            return Self::HeapDense { min, first_pos };
+        }
+        let mut pairs: Vec<(i64, usize)> = keys
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(at, k)| (k, at))
+            .collect();
+        pairs.sort_unstable();
+        Self::Sorted(pairs)
+    }
+
+    #[inline]
+    fn first_position(&self, slot: i64) -> Option<usize> {
+        match self {
+            Self::Linear(keys) => keys.iter().position(|&k| k == slot),
+            Self::InlineDense {
+                min,
+                span,
+                first_pos,
+            } => {
+                if slot < *min {
+                    return None;
+                }
+                let off = slot.abs_diff(*min);
+                if off >= u64::from(*span) {
+                    return None;
+                }
+                let pos = first_pos[off as usize];
+                (pos != u16::MAX).then_some(usize::from(pos))
+            }
+            Self::HeapDense { min, first_pos } => {
+                if slot < *min {
+                    return None;
+                }
+                let off = usize::try_from(slot.abs_diff(*min)).ok()?;
+                let pos = *first_pos.get(off)?;
+                (pos != u32::MAX).then_some(pos as usize)
+            }
+            Self::Sorted(pairs) => {
+                let idx = pairs.partition_point(|&(k, _)| k < slot);
+                pairs
+                    .get(idx)
+                    .and_then(|&(k, at)| (k == slot).then_some(at))
+            }
+        }
+    }
+}
+
+/// Put one cohort group's lanes back into their wave slots after a failed
+/// group, so the wave abort can answer every client.
+fn restore_cohort_group(
+    slots: &mut [Option<Live>],
+    indices: &[usize],
+    keys: &[i64],
+    lanes: Vec<Live>,
+) {
+    if lanes.is_empty() || indices.is_empty() {
+        return;
+    }
+    let slot_index = CohortSlotIndex::build(keys);
+    // Slots only transition `None -> Some`, so the earliest free `indices`
+    // position is monotonically non-decreasing across the loop.
+    let mut next_free = 0usize;
+    for lane in lanes {
+        let at = slot_index
+            .first_position(lane.slot)
+            .filter(|&at| slots[indices[at]].is_none())
+            .or_else(|| {
+                while next_free < indices.len() && slots[indices[next_free]].is_some() {
+                    next_free += 1;
+                }
+                (next_free < indices.len()).then_some(next_free)
+            });
+        if let Some(at) = at {
+            slots[indices[at]] = Some(lane);
+        }
+    }
+}
+
 impl Serving {
     /// What this multi-lane boundary runs under the cohort mask.
     ///
@@ -339,10 +475,16 @@ impl Serving {
             // The group's physical slots before any lane leaves the wave: a
             // dense launch may reorder rows, and a failed group must restore
             // each lane to its own position, not to the first free one.
-            let keys: Vec<i64> = indices
-                .iter()
-                .map(|&index| slots[index].as_ref().map_or(i64::MIN, |lane| lane.slot))
-                .collect();
+            const INLINE_COHORT_KEYS: usize = 256;
+            let mut keys_buf: super::wide_successor::InlineStackVec<i64, INLINE_COHORT_KEYS> =
+                super::wide_successor::InlineStackVec::new();
+            for &index in indices {
+                keys_buf.push(
+                    slots[index].as_ref().map_or(i64::MIN, |lane| lane.slot),
+                    indices.len(),
+                );
+            }
+            let keys: &[i64] = keys_buf.as_slice();
             let mut group_lanes: Vec<Live> = Vec::with_capacity(indices.len());
             for &index in indices {
                 if let Some(lane) = slots[index].take() {
@@ -350,7 +492,7 @@ impl Serving {
                 }
             }
             if group_lanes.len() != indices.len() {
-                restore_cohort_group(&mut slots, indices, &keys, group_lanes);
+                restore_cohort_group(&mut slots, indices, keys, group_lanes);
                 *live = slots.into_iter().flatten().collect();
                 live.append(&mut done);
                 anyhow::bail!("a wide cohort group lost one of its lanes");
@@ -362,7 +504,7 @@ impl Serving {
                     if self.dense_decode {
                         executor_ledger::demote(
                             ledger_step,
-                            &keys,
+                            keys,
                             "wide",
                             "dense",
                             "dense_group",
@@ -379,28 +521,31 @@ impl Serving {
                     match group_result {
                         Ok(mut finished) => done.append(&mut finished),
                         Err(error) => {
-                            restore_cohort_group(&mut slots, indices, &keys, group_lanes);
+                            restore_cohort_group(&mut slots, indices, keys, group_lanes);
                             *live = slots.into_iter().flatten().collect();
                             live.append(&mut done);
                             return Err(error);
                         }
                     }
-                    let mut unmatched = Vec::new();
-                    for lane in std::mem::take(&mut group_lanes) {
-                        match keys.iter().position(|&slot| slot == lane.slot) {
-                            Some(at) => slots[indices[at]] = Some(lane),
-                            None => unmatched.push(lane),
+                    if !group_lanes.is_empty() {
+                        let slot_index = CohortSlotIndex::build(keys);
+                        let mut unmatched = Vec::new();
+                        for lane in std::mem::take(&mut group_lanes) {
+                            match slot_index.first_position(lane.slot) {
+                                Some(at) => slots[indices[at]] = Some(lane),
+                                None => unmatched.push(lane),
+                            }
                         }
-                    }
-                    if !unmatched.is_empty() {
-                        // A later group may already have committed lanes. Put
-                        // the unmatched survivors and every earlier group's
-                        // finished lanes back into the wave so the abort
-                        // answers them; never drop a held lane on this path.
-                        restore_cohort_group(&mut slots, indices, &keys, unmatched);
-                        *live = slots.into_iter().flatten().collect();
-                        live.append(&mut done);
-                        anyhow::bail!("a dense cohort survivor lost its slot");
+                        if !unmatched.is_empty() {
+                            // A later group may already have committed lanes. Put
+                            // the unmatched survivors and every earlier group's
+                            // finished lanes back into the wave so the abort
+                            // answers them; never drop a held lane on this path.
+                            restore_cohort_group(&mut slots, indices, keys, unmatched);
+                            *live = slots.into_iter().flatten().collect();
+                            live.append(&mut done);
+                            anyhow::bail!("a dense cohort survivor lost its slot");
+                        }
                     }
                 }
                 CohortKind::Packed | CohortKind::WidthOne => {
@@ -409,7 +554,7 @@ impl Serving {
                         // plan; if that invariant is ever broken, keep the
                         // group and every earlier group's commits in the wave
                         // so the abort can answer them.
-                        restore_cohort_group(&mut slots, indices, &keys, group_lanes);
+                        restore_cohort_group(&mut slots, indices, keys, group_lanes);
                         *live = slots.into_iter().flatten().collect();
                         live.append(&mut done);
                         anyhow::bail!("a speculative wide cohort carries no plan");
@@ -427,7 +572,7 @@ impl Serving {
                     let executed = match result {
                         Ok(executed) => executed,
                         Err(error) => {
-                            restore_cohort_group(&mut slots, indices, &keys, group_lanes);
+                            restore_cohort_group(&mut slots, indices, keys, group_lanes);
                             *live = slots.into_iter().flatten().collect();
                             live.append(&mut done);
                             return Err(error);
@@ -442,7 +587,7 @@ impl Serving {
                 }
             }
         }
-        let mut keep = Vec::new();
+        let mut keep = Vec::with_capacity(slots.len().saturating_sub(done.len()));
         for lane in slots.into_iter().flatten() {
             if lane.done {
                 done.push(lane);
@@ -582,9 +727,15 @@ impl Serving {
         // closing clients that already have a committed prefix.
         let mut slots: Vec<Option<Live>> = std::mem::take(live).into_iter().map(Some).collect();
         for positions in groups {
-            let indices: Vec<usize> = positions.iter().map(|&position| active[position]).collect();
+            const INLINE_SPEC_GROUP: usize = 256;
+            let mut indices_buf: super::wide_successor::InlineStackVec<usize, INLINE_SPEC_GROUP> =
+                super::wide_successor::InlineStackVec::new();
+            for &position in &positions {
+                indices_buf.push(active[position], positions.len());
+            }
+            let indices: &[usize] = indices_buf.as_slice();
             let mut group: Vec<Live> = Vec::with_capacity(indices.len());
-            for &index in &indices {
+            for &index in indices {
                 if let Some(lane) = slots[index].take() {
                     group.push(lane);
                 }
@@ -607,7 +758,7 @@ impl Serving {
             }
         }
         let mut done = Vec::new();
-        let mut keep = Vec::new();
+        let mut keep = Vec::with_capacity(slots.len());
         for lane in slots.into_iter().flatten() {
             if lane.done {
                 done.push(lane);
@@ -1956,7 +2107,8 @@ impl Serving {
         live.done = true;
         // Drop the sidecar: the request is finished, so a later request reusing
         // this physical slot must build a fresh lane from its own admission,
-        // never this one.
+        // never this one. Release its host SA entry before clearing `live.mtp`.
+        self.release_sa_tail_slot_id(live.slot, generation);
         live.mtp = None;
     }
 
@@ -2647,5 +2799,252 @@ mod spec_wave_lane_pin_tests {
             "recovered lanes must be packable at width > 1 on the next boundary"
         );
         assert!(lanes[2].width_one(), "a genuinely pinned lane stays pinned");
+    }
+
+    #[test]
+    fn cohort_slot_index_matches_linear_position_across_all_tiers_and_extremes() {
+        let cases: [(&str, Vec<i64>, Vec<i64>); 7] = [
+            ("empty", vec![], vec![0, -1, i64::MIN, i64::MAX]),
+            (
+                "linear_with_dups",
+                vec![7, 3, 7, -5, 100, 3],
+                vec![-6, -5, 0, 3, 7, 100, 101, i64::MIN, i64::MAX],
+            ),
+            (
+                "inline_dense",
+                (0..64i64)
+                    .map(|i| 10 + ((i * 7) % 500))
+                    .chain([10, 509, 10])
+                    .collect(),
+                vec![i64::MIN, 9, 10, 11, 17, 250, 509, 510, 522, i64::MAX],
+            ),
+            (
+                "inline_dense_i64_min_edge",
+                (0..12i64).map(|i| i64::MIN + i * 40).collect(),
+                vec![
+                    i64::MIN,
+                    i64::MIN + 1,
+                    i64::MIN + 40,
+                    i64::MIN + 440,
+                    i64::MIN + 511,
+                    i64::MIN + 512,
+                    0,
+                    i64::MAX,
+                ],
+            ),
+            (
+                "inline_dense_i64_max_edge",
+                (0..12i64).map(|i| i64::MAX - i * 40).collect(),
+                vec![
+                    i64::MIN,
+                    0,
+                    i64::MAX - 512,
+                    i64::MAX - 440,
+                    i64::MAX - 40,
+                    i64::MAX - 1,
+                    i64::MAX,
+                ],
+            ),
+            (
+                "heap_dense",
+                (0..128i64)
+                    .map(|i| -100 + ((i * 53) % 4_000))
+                    .chain([-100, 3_899, -100])
+                    .collect(),
+                vec![
+                    i64::MIN,
+                    -101,
+                    -100,
+                    -47,
+                    0,
+                    1_900,
+                    3_899,
+                    3_900,
+                    10_000,
+                    i64::MAX,
+                ],
+            ),
+            (
+                "sorted_sparse_with_sentinel",
+                vec![i64::MIN, 0, 1, 2, 3, 4, 5, 6, 7, 8, i64::MAX, 5, i64::MIN],
+                vec![
+                    i64::MIN,
+                    i64::MIN + 1,
+                    -1,
+                    0,
+                    5,
+                    8,
+                    9,
+                    i64::MAX - 1,
+                    i64::MAX,
+                ],
+            ),
+        ];
+
+        for (name, keys, probes) in cases {
+            let index = CohortSlotIndex::build(&keys);
+            match name {
+                "empty" | "linear_with_dups" => {
+                    assert!(matches!(index, CohortSlotIndex::Linear(_)), "{name}")
+                }
+                "inline_dense" | "inline_dense_i64_min_edge" | "inline_dense_i64_max_edge" => {
+                    assert!(
+                        matches!(index, CohortSlotIndex::InlineDense { .. }),
+                        "{name}"
+                    )
+                }
+                "heap_dense" => {
+                    assert!(matches!(index, CohortSlotIndex::HeapDense { .. }), "{name}")
+                }
+                "sorted_sparse_with_sentinel" => {
+                    assert!(matches!(index, CohortSlotIndex::Sorted(_)), "{name}")
+                }
+                _ => unreachable!(),
+            }
+            for probe in probes {
+                assert_eq!(
+                    index.first_position(probe),
+                    keys.iter().position(|&k| k == probe),
+                    "case={name} probe={probe}"
+                );
+            }
+            for &k in &keys {
+                assert_eq!(
+                    index.first_position(k),
+                    keys.iter().position(|&x| x == k),
+                    "case={name} member={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_cohort_group_matches_legacy_oracle_across_all_tiers_and_collisions() {
+        fn legacy_restore(
+            slots: &mut [Option<Live>],
+            indices: &[usize],
+            keys: &[i64],
+            lanes: Vec<Live>,
+        ) {
+            for lane in lanes {
+                let at = keys
+                    .iter()
+                    .position(|&slot| slot == lane.slot)
+                    .filter(|&at| slots[indices[at]].is_none())
+                    .or_else(|| indices.iter().position(|&index| slots[index].is_none()));
+                if let Some(at) = at {
+                    slots[indices[at]] = Some(lane);
+                }
+            }
+        }
+
+        fn make_lane(slot: i64, tag: u32) -> Live {
+            let (conn, _client) = crate::serve::tests::deferred_pair();
+            let mut live = crate::serve::tests::test_live(conn);
+            live.slot = slot;
+            live.steps = tag;
+            live
+        }
+
+        let scenarios: [(&str, Vec<i64>, Vec<(i64, u32)>, Vec<usize>); 4] = [
+            // Linear (<= 8): duplicates, unmatched, pre-occupied, and surplus lane.
+            (
+                "linear",
+                vec![10, 20, 30, 20, 40],
+                vec![(20, 1), (999, 2), (20, 3), (10, 4), (40, 5), (888, 6)],
+                vec![2],
+            ),
+            // InlineDense (span <= 512): reversed survivors + collision + unmatched.
+            (
+                "inline_dense",
+                (0..64i64).map(|i| 100 + i * 3).collect(),
+                (0..64i64)
+                    .rev()
+                    .map(|i| {
+                        let slot = if i % 11 == 0 {
+                            9_999
+                        } else if i % 13 == 0 {
+                            100
+                        } else {
+                            100 + i * 3
+                        };
+                        (slot, i as u32 + 1)
+                    })
+                    .collect(),
+                vec![0, 5, 31],
+            ),
+            // HeapDense (512 < span <= 8192).
+            (
+                "heap_dense",
+                (0..96i64).map(|i| i * 40).collect(),
+                (0..96i64)
+                    .map(|i| {
+                        let slot = if i % 17 == 0 {
+                            -42
+                        } else {
+                            ((i * 29) % 96) * 40
+                        };
+                        (slot, i as u32 + 1)
+                    })
+                    .collect(),
+                vec![1, 48, 95],
+            ),
+            // Sorted (sparse with i64::MIN sentinel + i64::MAX).
+            (
+                "sorted",
+                (0..24i64)
+                    .map(|i| match i {
+                        0 => i64::MIN,
+                        23 => i64::MAX,
+                        _ => i * 100_000,
+                    })
+                    .collect(),
+                vec![
+                    (i64::MAX, 1),
+                    (i64::MIN, 2),
+                    (i64::MIN, 3),
+                    (777, 4),
+                    (500_000, 5),
+                    (1_200_000, 6),
+                ],
+                vec![3, 12],
+            ),
+        ];
+
+        for (name, keys, incoming, pre_occupied) in scenarios {
+            // Interleave indices into a wider wave slot table (`index = 2 * pos + 1`).
+            let indices: Vec<usize> = (0..keys.len()).map(|pos| pos * 2 + 1).collect();
+            let total_slots = keys.len() * 2 + 2;
+            let mut got_slots: Vec<Option<Live>> = (0..total_slots).map(|_| None).collect();
+            let mut want_slots: Vec<Option<Live>> = (0..total_slots).map(|_| None).collect();
+            for &pos in &pre_occupied {
+                got_slots[indices[pos]] = Some(make_lane(keys[pos], 10_000 + pos as u32));
+                want_slots[indices[pos]] = Some(make_lane(keys[pos], 10_000 + pos as u32));
+            }
+            let got_lanes: Vec<Live> = incoming
+                .iter()
+                .map(|&(slot, tag)| make_lane(slot, tag))
+                .collect();
+            let want_lanes: Vec<Live> = incoming
+                .iter()
+                .map(|&(slot, tag)| make_lane(slot, tag))
+                .collect();
+
+            restore_cohort_group(&mut got_slots, &indices, &keys, got_lanes);
+            legacy_restore(&mut want_slots, &indices, &keys, want_lanes);
+
+            let got_sig: Vec<Option<(i64, u32)>> = got_slots
+                .iter()
+                .map(|o| o.as_ref().map(|l| (l.slot, l.steps)))
+                .collect();
+            let want_sig: Vec<Option<(i64, u32)>> = want_slots
+                .iter()
+                .map(|o| o.as_ref().map(|l| (l.slot, l.steps)))
+                .collect();
+            assert_eq!(
+                got_sig, want_sig,
+                "restore_cohort_group mismatch for {name}"
+            );
+        }
     }
 }

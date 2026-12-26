@@ -1,0 +1,277 @@
+### 000001 tools=1 tool_choice="auto" thinking=off raw_chars=1003
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#1⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:28⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:310⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:280⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩"⟨unclosed-tag:55⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000002 tools=1 tool_choice="auto" thinking=off raw_chars=887
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#1⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:28⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:230⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:250⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩"⟨unclosed-tag:54⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000003 tools=5 tool_choice="auto" thinking=on raw_chars=14004
+⟨reasoning:9200⟩ `<｜DSML｜ calls>`⟨reasoning:4400⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#1⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:59⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:54⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:38⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000004 tools=5 tool_choice="auto" thinking=on raw_chars=35943
+⟨reasoning:2700⟩</think>⟨prose:10000⟩ `<think>` ⟨prose:79⟩ `<think>` ⟨prose:32⟩ `</think>`⟨prose:4100⟩｜DSML｜⟨prose:82⟩ `<think>` ⟨prose:12⟩ `｜DSML｜` ⟨prose:2700⟩ `<think>`⟨prose:1⟩ `</think>` ⟨prose:67⟩ `｜DSML｜` ⟨prose:37⟩ `<｜DSML｜ calls>` ⟨prose:1⟩ `<｜DSML｜calls>` ⟨prose:1⟩ `<｜DSML｜ tool_calls>` ⟨prose:1⟩ `<｜DSML｜tool_calls>` ⟨prose:73⟩ `<｜DSML｜ invoke` ⟨prose:12⟩ `</｜DSML｜ invoke>` ⟨prose:31⟩ `<｜DSML｜ parameter` ⟨prose:2⟩ `</｜DSML｜ parameter>` ⟨prose:4500⟩<｜DSML｜⟨prose:1200⟩<think>⟨prose:9800⟩
+
+### 000005 tools=1 tool_choice="auto" thinking=off raw_chars=1092
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#1⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:42⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:410⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:250⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩"⟨unclosed-tag:62⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000006 tools=10 tool_choice="auto" thinking=on raw_chars=23063
+⟨reasoning:2500⟩</think>⟨prose:36⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#10⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:2100⟩ `<｜DSML｜ calls>` ⟨value:1⟩ `<｜DSML｜ invoke ⟨value:64⟩ `<｜DSML｜tool_calls>` ⟨value:310⟩</｜DSML｜ calls>⟨value:8⟩</｜DSML｜calls>⟨value:8⟩</｜DSML｜ tool_calls>⟨value:8⟩</｜DSML｜tool_calls>⟨value:54⟩<｜DSML｜ invoke⟨value:4⟩<｜DSML｜invoke⟨value:53⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:56⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:370⟩<｜DSML｜ calls>⟨prose:8⟩<｜DSML｜calls>⟨prose:8⟩<｜DSML｜ tool_calls>⟨prose:8⟩<｜DSML｜tool_calls>⟨prose:8⟩</｜DSML｜ calls>⟨prose:8⟩</｜DSML｜calls>⟨prose:8⟩</｜DSML｜ tool_calls>⟨prose:8⟩</｜DSML｜tool_calls>⟨prose:8⟩</｜DSML｜ invoke>⟨prose:8⟩</｜DSML｜invoke>⟨prose:8⟩</｜DSML｜ parameter>⟨prose:8⟩</｜DSML｜parameter>⟨prose:98⟩｜DSML｜⟨prose:16000⟩
+</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000007 tools=10 tool_choice="auto" thinking=on raw_chars=6755
+⟨reasoning:2600⟩</think>⟨prose:63⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#10⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:2200⟩ `<｜DSML｜ calls>` ⟨value:1⟩ `<｜DSML｜ invoke ⟨value:64⟩ `<｜DSML｜tool_calls>` ⟨value:310⟩</｜DSML｜ calls>⟨value:8⟩</｜DSML｜calls>⟨value:8⟩</｜DSML｜ tool_calls>⟨value:8⟩</｜DSML｜tool_calls>⟨value:54⟩<｜DSML｜ invoke⟨value:4⟩<｜DSML｜invoke⟨value:53⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:56⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:370⟩<｜DSML｜ calls>⟨prose:8⟩<｜DSML｜calls>⟨prose:8⟩<｜DSML｜ tool_calls>⟨prose:8⟩<｜DSML｜tool_calls>⟨prose:8⟩</｜DSML｜ calls>⟨prose:8⟩</｜DSML｜calls>⟨prose:8⟩</｜DSML｜ tool_calls>⟨prose:8⟩</｜DSML｜tool_calls>⟨prose:8⟩</｜DSML｜ invoke>⟨prose:8⟩</｜DSML｜invoke>⟨prose:8⟩</｜DSML｜ parameter>⟨prose:8⟩</｜DSML｜parameter>⟨prose:98⟩｜DSML｜⟨prose:2⟩
+</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000008 tools=10 tool_choice="auto" thinking=on raw_chars=1741
+⟨reasoning:150⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#3⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:13⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:330⟩ `<｜DSML｜ calls>` ⟨value:1⟩ `<｜DSML｜ invoke ⟨value:64⟩ `<｜DSML｜tool_calls>` ⟨value:310⟩</｜DSML｜ calls>⟨value:8⟩</｜DSML｜calls>⟨value:8⟩</｜DSML｜ tool_calls>⟨value:8⟩</｜DSML｜tool_calls>⟨value:54⟩<｜DSML｜ invoke⟨value:4⟩<｜DSML｜invoke⟨value:53⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:56⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:3⟩
+</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000009 tools=10 tool_choice="auto" thinking=on raw_chars=1649
+⟨reasoning:180⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#3⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:51⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:170⟩ `<｜DSML｜ calls>` ⟨value:1⟩ `<｜DSML｜ invoke ⟨value:64⟩ `<｜DSML｜tool_calls>` ⟨value:310⟩</｜DSML｜ calls>⟨value:8⟩</｜DSML｜calls>⟨value:8⟩</｜DSML｜ tool_calls>⟨value:8⟩</｜DSML｜tool_calls>⟨value:54⟩<｜DSML｜ invoke⟨value:4⟩<｜DSML｜invoke⟨value:53⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:56⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:3⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000010 tools=10 tool_choice="auto" thinking=on raw_chars=1053
+⟨reasoning:55⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#3⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:53⟩</｜DSML｜ calls>⟨value:8⟩</｜DSML｜calls>⟨value:8⟩</｜DSML｜ tool_calls>⟨value:8⟩</｜DSML｜tool_calls>⟨value:54⟩<｜DSML｜ invoke⟨value:4⟩<｜DSML｜invoke⟨value:53⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:60⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:84⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:47⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000011 tools=10 tool_choice="auto" thinking=on raw_chars=801
+</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#3⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:49⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:55⟩<｜DSML｜ parameter⟨value:4⟩<｜DSML｜parameter⟨value:56⟩</｜DSML｜ parameter>⟨prose:4⟩</｜DSML｜parameter>⟨prose:84⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:49⟩</｜DSML｜ invoke>⟨value:4⟩</｜DSML｜invoke>⟨value:3⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:65⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000012 tools=1 tool_choice="auto" thinking=off raw_chars=1198
+
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#1⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:33⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:450⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:300⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩"⟨unclosed-tag:82⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000013 tools=11 tool_choice="auto" thinking=on raw_chars=775
+⟨reasoning:16⟩ `<｜DSML｜tool_calls>` ⟨reasoning:110⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:42⟩<｜DSML｜calls⟨value:1⟩<｜DSML｜invoke⟨value:200⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:96⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000014 tools=11 tool_choice="auto" thinking=on raw_chars=974
+⟨reasoning:31⟩ `<｜DSML｜ calls>` ⟨reasoning:370⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:150⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:140⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000015 tools=11 tool_choice="auto" thinking=on raw_chars=13045
+⟨reasoning:1500⟩ `<｜DSML｜>` ⟨reasoning:1800⟩ `<｜DSML｜ calls>`⟨reasoning:940⟩ `</think>` ⟨prose:640⟩ `<｜DSML｜` ⟨prose:170⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩" string="true">⟨value:7⟩</｜DSML｜ parameter>` ⟨prose:66⟩`<｜DSML｜tool_calls>`⟨prose:2700⟩<｜DSML｜ calls>⟨prose:26⟩ `<｜DSML｜>` ⟨prose:39⟩ `<｜DSML｜>` ⟨prose:360⟩ `<｜DSML｜>` ⟨prose:200⟩ `<｜DSML｜>` ⟨prose:3800⟩ `<｜DSML｜ parameter⟨prose:310⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:150⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000016 tools=11 tool_choice="auto" thinking=on raw_chars=10984
+⟨reasoning:4800⟩ `<｜DSML｜ calls>` ⟨reasoning:140⟩ `<｜DSML｜tool_calls>` ⟨reasoning:1800⟩ `<｜DSML｜ invoke name="⟨name:undeclared⟩">` ⟨reasoning:62⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩" string="⟨attr:10⟩">⟨value:5⟩</｜DSML｜ parameter>`⟨reasoning:3700⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:110⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000017 tools=11 tool_choice="auto" thinking=on raw_chars=17148
+</think>⟨prose:3100⟩ `<｜DSML｜ calls>` ⟨prose:3300⟩ `<｜DSML｜tool_calls>`⟨prose:400⟩ `｜DSML｜` ⟨prose:10⟩ `<think>` ⟨prose:7⟩ `</think>` ⟨prose:220⟩ `<｜DSML｜parameter name="⟨param:undeclared⟩" string="true">` ⟨value:140⟩ `｜DSML｜` ⟨value:670⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩" string="true">⟨value:7⟩</｜DSML｜ parameter>` ⟨prose:4⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩"⟨unclosed-tag:56⟩</｜DSML｜ parameter>`⟨prose:4400⟩ `<｜DSML｜ calls>` ⟨prose:20⟩ `<｜DSML｜ tool_calls>` ⟨prose:28⟩ `<｜DSML｜ calls>`⟨prose:1⟩ `<｜DSML｜calls>`⟨prose:1⟩ `<｜DSML｜ tool_calls>`⟨prose:1⟩ `<｜DSML｜tool_calls>`⟨prose:39⟩ `<｜DSML｜tool_calls><｜DSML｜invoke name="⟨name:undeclared⟩"><｜DSML｜parameter name="⟨param:undeclared⟩" string="true">⟨value:7⟩</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>`⟨prose:4200⟩
+
+### 000018 tools=11 tool_choice="auto" thinking=on raw_chars=24318
+⟨reasoning:300⟩ `<｜DSML｜` ⟨reasoning:6800⟩ `</｜DSML｜ parameter>` ⟨reasoning:740⟩ `<｜DSML｜ calls>` ⟨reasoning:130⟩<｜DSML｜ invoke ⟨reasoning:13000⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩" string="true">⟨value:7⟩</｜DSML｜ parameter>` ⟨reasoning:11⟩ `<｜DSML｜ parameter name="⟨param:undeclared⟩"⟨unclosed-tag:56⟩</｜DSML｜ parameter>`⟨reasoning:35⟩
+`<｜DSML｜ calls>` ⟨reasoning:16⟩ `<｜DSML｜ invoke name="⟨name:undeclared⟩">` ⟨reasoning:110⟩ `<｜DSML｜ calls>⟨reasoning:2⟩<｜DSML｜ invoke name="⟨name:undeclared⟩">⟨reasoning:2⟩<｜DSML｜ parameter name="⟨param:undeclared⟩" string="true">⟨value:7⟩</｜DSML｜ parameter>⟨reasoning:2⟩<｜DSML｜ parameter name="⟨param:undeclared⟩"⟨unclosed-tag:7⟩</｜DSML｜ parameter>⟨reasoning:2⟩</｜DSML｜ invoke>⟨reasoning:2⟩</｜DSML｜ calls>`⟨reasoning:1900⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:670⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000019 tools=11 tool_choice="auto" thinking=on raw_chars=16448
+⟨reasoning:5400⟩<｜DSML｜ tool_calls>⟨reasoning:94⟩<｜DSML｜ invoke ⟨reasoning:72⟩<｜DSML｜ parameter ⟨reasoning:81⟩</｜DSML｜ parameter>⟨reasoning:20⟩</｜DSML｜ invoke>⟨reasoning:19⟩</｜DSML｜ tool_calls>⟨reasoning:320⟩`<｜DSML｜ calls>` ⟨reasoning:590⟩ `</｜DSML｜ tool_calls>` ⟨reasoning:3100⟩ `<｜DSML｜ invoke`⟨reasoning:4000⟩
+```
+<｜DSML｜ tool_calls>
+<｜DSML｜ invoke name="⟨name:undeclared⟩">
+<｜DSML｜ parameter name="⟨param:undeclared⟩" string="⟨attr:12⟩">⟨value:7⟩</｜DSML｜ parameter>
+⟨reasoning:3⟩
+</｜DSML｜ invoke>
+</｜DSML｜ tool_calls>
+```
+⟨reasoning:2100⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:190⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000020 tools=11 tool_choice="auto" thinking=on raw_chars=736
+⟨reasoning:240⟩ `<｜DSML｜ calls><｜DSML｜ invoke ⟨reasoning:180⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:130⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000021 tools=11 tool_choice="auto" thinking=on raw_chars=1779
+⟨reasoning:170⟩ `<｜DSML｜tool_calls>` ⟨reasoning:830⟩ `<｜DSML｜⟨reasoning:210⟩ `<｜DSML｜ calls><｜DSML｜ invoke name="⟨name:undeclared⟩">` ⟨reasoning:230⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:110⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000022 tools=11 tool_choice="auto" thinking=on raw_chars=4442
+⟨reasoning:210⟩ `<｜DSML｜` ⟨reasoning:1500⟩ `<｜DSML｜ calls>`⟨reasoning:1⟩ `<｜DSML｜ invoke name="⟨name:undeclared⟩">`⟨reasoning:640⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#4⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:2⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:1900⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000023 tools=11 tool_choice="auto" thinking=on raw_chars=4496
+⟨reasoning:2500⟩
+```
+<｜DSML｜tool_calls>
+<｜DSML｜invoke name="⟨name:undeclared⟩">
+⟨reasoning:1500⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:85⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:79⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000024 tools=11 tool_choice="auto" thinking=on raw_chars=1259
+⟨reasoning:360⟩</think>⟨prose:1⟩
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#4⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:2⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:180⟩ </｜DSML｜ parameter> ⟨prose:260⟩
+</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:23⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:2⟩</｜DSML｜ parameter>
+<｜DSML｜ parameter name="⟨param:declared⟩" string="false">⟨value:json:5⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+### 000025 tools=11 tool_choice="auto" thinking=on raw_chars=4109
+⟨reasoning:1800⟩ `<｜DSML｜` ⟨reasoning:12⟩ `<｜DSML｜tool_calls>` ⟨reasoning:10⟩ `<｜DSML｜`⟨reasoning:31⟩</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="⟨name:declared#2⟩">
+<｜DSML｜ parameter name="⟨param:declared⟩" string="true">⟨value:2000⟩</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>

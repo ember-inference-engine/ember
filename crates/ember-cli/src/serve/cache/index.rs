@@ -48,6 +48,16 @@ impl Hasher for SlotMixHasher {
     }
 
     #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
     fn write_i64(&mut self, i: i64) {
         self.write_u64(i as u64);
     }
@@ -2286,17 +2296,24 @@ pub(super) fn try_linear_branch(
 
 /// Fused single-pass pre-insert scan result for
 /// `insert_checkpoint_releasing_with_victims_and_chain`.
-pub(super) struct InsertPrecheck {
-    pub(super) has_same_slot: bool,
-    pub(super) parent: Option<usize>,
-    pub(super) resident_pages: u64,
+pub(crate) struct InsertPrecheck {
+    pub(crate) has_same_slot: bool,
+    /// Existing resident entries with `parent_slot() == Some(parent_slot)`
+    /// before this insertion (includes hidden reply children and
+    /// duplicate-slot children).
+    pub(crate) parent_child_count: usize,
+    /// Existing resident entries with `slot == parent_slot` before this
+    /// insertion (`1` = unique parent; `> 1` = duplicate-slot alias).
+    pub(crate) parent_slot_count: usize,
+    pub(crate) parent: Option<usize>,
+    pub(crate) resident_pages: u64,
     /// When `Some((indices, len))`, `parent` was proven to be the tip of an
     /// unforked, duplicate-free linear branch of `len` entries (`len == 0` when
     /// `parent` is a head) and no existing entry has `parent_slot == Some(slot)`.
     /// Provided no same-slot replacement or capacity eviction mutates `cached`,
     /// pushing `slot` at index 0 produces the exact linear branch
     /// `[0, indices[0] + 1, ..., indices[len - 1] + 1]` of length `len + 1`.
-    pub(super) linear_parent_branch: Option<([usize; MAX_LINEAR_BRANCH], usize)>,
+    pub(crate) linear_parent_branch: Option<([usize; MAX_LINEAR_BRANCH], usize)>,
 }
 
 /// Fuse same-slot detection, parent resolution, resident page summation, and
@@ -2368,6 +2385,8 @@ pub(super) fn precheck_checkpoint_insert(
     };
 
     let mut has_same_slot = false;
+    let mut parent_child_count = 0usize;
+    let mut parent_slot_count = 0usize;
     let mut parent: Option<usize> = None;
     let mut resident_pages = 0u64;
     let mut head_children = 0usize;
@@ -2377,6 +2396,14 @@ pub(super) fn precheck_checkpoint_insert(
         for (rel, entry) in slice.iter().enumerate() {
             let idx = base + rel;
             let s = entry.slot;
+            if let Some(wanted) = parent_slot {
+                if s == wanted {
+                    parent_slot_count += 1;
+                }
+                if entry.parent_slot() == Some(wanted) {
+                    parent_child_count += 1;
+                }
+            }
             if s == slot {
                 has_same_slot = true;
             }
@@ -2442,6 +2469,8 @@ pub(super) fn precheck_checkpoint_insert(
 
     InsertPrecheck {
         has_same_slot,
+        parent_child_count,
+        parent_slot_count,
         parent,
         resident_pages,
         linear_parent_branch: linear_ok.then_some((chain_indices, chain_len)),

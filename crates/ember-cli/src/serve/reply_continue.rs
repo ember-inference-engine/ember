@@ -441,7 +441,62 @@ thread_local! {
 thread_local! {
     static RETIRE_FRONT_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETIRE_BACK_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLY_PLAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLY_PLAN_CHAIN_EXTENSIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static REPLY_PLAN_INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLY_PARENT_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(crate) fn reset_reply_parent_scan_visits() {
+    REPLY_PARENT_SCAN_VISITS.with(|v| v.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn reply_parent_scan_visits() -> usize {
+    REPLY_PARENT_SCAN_VISITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_reply_parent_scan_visit() {
+    REPLY_PARENT_SCAN_VISITS.with(|v| v.set(v.get().saturating_add(1)));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_reply_parent_scan_visit() {}
+
+#[cfg(test)]
+pub(crate) fn reset_reply_plan_visits() {
+    REPLY_PLAN_VISITS.with(|v| v.set(0));
+    REPLY_PLAN_CHAIN_EXTENSIONS.with(|v| v.set(0));
+    REPLY_PLAN_INDEXED_PROBES.with(|v| v.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn reply_plan_visits() -> usize {
+    REPLY_PLAN_VISITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reply_plan_chain_extensions() -> usize {
+    REPLY_PLAN_CHAIN_EXTENSIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reply_plan_indexed_probes() -> usize {
+    REPLY_PLAN_INDEXED_PROBES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn note_reply_plan_visit() {
+    REPLY_PLAN_VISITS.with(|v| v.set(v.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_reply_plan_visit() {}
 
 #[cfg(test)]
 pub(crate) fn reset_reply_scratch() {
@@ -691,6 +746,21 @@ fn spare_reply_leaf_pages(cached: &std::collections::VecDeque<CachedPrefix>, pag
         .sum()
 }
 
+#[cfg(test)]
+thread_local! {
+    static STALE_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_stale_scan_visits() {
+    STALE_SCAN_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn stale_scan_visits() -> usize {
+    STALE_SCAN_VISITS.with(std::cell::Cell::get)
+}
+
 /// The reply leaves a new decode-end row under `parent` supersedes: every
 /// unpinned reply leaf hanging off `parent` or one of its ancestors below the
 /// shared head. Those are this conversation's earlier replies the next turn
@@ -711,6 +781,8 @@ pub(crate) fn stale_reply_leaves(
             scratch.reply_cands.clear();
             let (s0, s1) = cached.as_slices();
             for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+                #[cfg(test)]
+                STALE_SCAN_VISITS.with(|c| c.set(c.get() + 1));
                 let Ok(slot_u) = usize::try_from(entry.slot) else {
                     return None;
                 };
@@ -789,6 +861,8 @@ pub(crate) fn stale_reply_leaves(
         SeededSlotSet::with_capacity_and_hasher(cached.len(), SeededSlotBuildHasher::default());
     let mut reply_cands: Vec<(i64, i64)> = Vec::new();
     for (idx, entry) in s0.iter().chain(s1.iter()).enumerate() {
+        #[cfg(test)]
+        STALE_SCAN_VISITS.with(|c| c.set(c.get() + 1));
         first_slot.entry(entry.slot).or_insert(idx);
         if let Some(p) = entry.parent_slot() {
             parents.insert(p);
@@ -831,6 +905,74 @@ pub(crate) fn stale_reply_leaves(
         }
     }
     stale
+}
+
+/// Indexed O(depth + reply_slots) fast path for [`stale_reply_leaves`] using
+/// [`crate::serve::cache::ResidentChainIndex`]'s `slot -> deque_index`,
+/// `reply_slots`, and `parent_counts` topology. Falls back to the full ring
+/// scan whenever the index is unsynced or duplicate slots exist.
+pub(crate) fn stale_reply_leaves_with_index(
+    cached: &crate::serve::cache::CachedRing,
+    index: &crate::serve::cache::ResidentChainIndex,
+    parent: i64,
+) -> Vec<i64> {
+    if index.is_synced_to_ring(cached) && !index.has_duplicate_slots() {
+        return stale_reply_leaves_fast(cached, index, parent);
+    }
+    stale_reply_leaves(cached, parent)
+}
+
+fn stale_reply_leaves_fast(
+    cached: &crate::serve::cache::CachedRing,
+    index: &crate::serve::cache::ResidentChainIndex,
+    parent: i64,
+) -> Vec<i64> {
+    if cached.is_empty() || index.reply_slots().is_empty() {
+        return Vec::new();
+    }
+    let parent_idx = match index.slot_deque_index(parent) {
+        Some(idx) if cached.get(idx).is_some_and(|e| e.slot == parent) => idx,
+        _ => return Vec::new(),
+    };
+    if cached[parent_idx].is_head() {
+        return Vec::new();
+    }
+    let mut path: Vec<i64> = Vec::with_capacity(24);
+    path.push(parent);
+    let mut current = cached[parent_idx].parent_slot();
+    for _ in 1..=cached.len() {
+        let Some(slot) = current else {
+            break;
+        };
+        let Some(idx) = index.slot_deque_index(slot) else {
+            break;
+        };
+        let entry = &cached[idx];
+        if entry.slot != slot || entry.is_head() || path.contains(&slot) {
+            break;
+        }
+        path.push(slot);
+        current = entry.parent_slot();
+    }
+    let mut stale = Vec::new();
+    for &slot in index.reply_slots() {
+        let Some(idx) = index.slot_deque_index(slot) else {
+            continue;
+        };
+        let entry = &cached[idx];
+        if entry.slot != slot || !entry.is_reply() || entry.in_use {
+            continue;
+        }
+        if index.parent_count(slot) != 0 {
+            continue;
+        }
+        if entry.parent_slot().is_some_and(|p| path.contains(&p)) {
+            stale.push((idx, slot));
+        }
+    }
+    stale.sort_unstable_by_key(|&(idx, _)| idx);
+    stale.dedup_by_key(|&mut (_, slot)| slot);
+    stale.into_iter().map(|(_, slot)| slot).collect()
 }
 
 /// Fused single-pass check computing both:
@@ -1266,6 +1408,15 @@ impl Serving {
                 .is_some_and(|world| world.degree() > 1 && !world.parallelism().is_dp_ep())
     }
 
+    /// Opportunistically return stale reply leaves hanging off `parent` or its
+    /// ancestors below the shared head via the O(depth + reply_slots) indexed
+    /// fast path when `resident_chain_index` is already synced and
+    /// duplicate-free, falling back directly to `stale_reply_leaves` without
+    /// triggering an O(N) `ResidentChainIndex::rebuild` when unsynced.
+    pub(crate) fn stale_reply_leaves_indexed(&self, parent: i64) -> Vec<i64> {
+        stale_reply_leaves_with_index(&self.cached, &self.resident_chain_index, parent)
+    }
+
     fn keep_lane_reply(&mut self, lane: &mut Live) {
         let (consumed, parent_span) = match self.reply_endpoint(lane) {
             Ok(endpoint) => endpoint,
@@ -1308,7 +1459,7 @@ impl Serving {
             Ok(plan) => plan,
             Err(reason) => return self.reply_skip(lane.slot, reason),
         };
-        let stale = stale_reply_leaves(&self.cached, plan.parent);
+        let stale = self.stale_reply_leaves_indexed(plan.parent);
         self.retire_reply_slots(&stale, "superseded");
         let Some(row) = self.reply_row(Some(plan.parent)) else {
             return self.reply_skip(lane.slot, "no_free_row");
@@ -1473,25 +1624,133 @@ impl Serving {
             turn.cache_salt,
         );
         let fed_slice = key.prefix.tokens.as_slice();
-        let parent = self
-            .cached
-            .iter()
-            .find(|entry| {
-                entry.in_chain()
-                    && !entry.poisoned
-                    && entry.lease.is_some()
-                    && entry.arm == StateArm::Speculative
-                    && entry.key.span() == parent_span
-                    && (parent_span == turn.prompt.len()
-                        || (parent_span < turn.prompt.len() && entry.is_head()))
-                    && same_session_lineage(entry, &key, fed_slice)
-            })
-            .ok_or("no_exact_parent")?;
-        if self
-            .cached
-            .iter()
-            .any(|entry| entry.key.span() == span && same_session_lineage(entry, &key, fed_slice))
+        let page = self.page_tokens.max(1);
+        let matches_parent = |entry: &CachedPrefix| {
+            entry.in_chain()
+                && !entry.poisoned
+                && entry.lease.is_some()
+                && entry.arm == StateArm::Speculative
+                && entry.key.span() == parent_span
+                && (parent_span == turn.prompt.len()
+                    || (parent_span < turn.prompt.len() && entry.is_head()))
+                && same_session_lineage(entry, &key, fed_slice)
+        };
+        const REPLY_PARENT_INDEX_MIN_RING: usize = 64;
+        let mut parent = self.cached.front().filter(|&entry| {
+            note_reply_plan_visit();
+            note_reply_parent_scan_visit();
+            matches_parent(entry)
+        });
+        let mut indexed_parent_checked = false;
+        if parent.is_none()
+            && self.cached.len() > REPLY_PARENT_INDEX_MIN_RING
+            && parent_span == turn.prompt.len()
+            && parent_span > 0
+            && self
+                .resident_chain_index
+                .is_synced_to_ring_for_page(&self.cached, page)
+            && !self.resident_chain_index.has_duplicate_slots()
         {
+            let prompt_blocks = parent_span / page;
+            if prompt_blocks > 0 {
+                let prompt_chain = crate::prompt_token_cache::PromptTokenCache::chain_for_mutex(
+                    &self.prompt_tokens,
+                    turn.prompt,
+                    page,
+                    key.domain_digest(),
+                );
+                if prompt_chain.block_tokens() == page
+                    && prompt_chain.domain() == key.domain_digest()
+                    && prompt_chain.blocks() == prompt_blocks
+                {
+                    let mut best: Option<usize> = None;
+                    let indexed = self.resident_chain_index.for_each_endpoint_match(
+                        &self.cached,
+                        page,
+                        &prompt_chain.hashes()[prompt_blocks - 1],
+                        |idx| {
+                            note_reply_plan_visit();
+                            note_reply_parent_scan_visit();
+                            let entry = &self.cached[idx];
+                            if best.is_none_or(|best_idx| idx < best_idx) && matches_parent(entry) {
+                                best = Some(idx);
+                            }
+                        },
+                    );
+                    if indexed {
+                        indexed_parent_checked = true;
+                        if let Some(idx) = best {
+                            parent = Some(&self.cached[idx]);
+                        }
+                    }
+                }
+            }
+        }
+        let parent = match parent {
+            Some(entry) => entry,
+            None if indexed_parent_checked => return Err("no_exact_parent"),
+            None => self
+                .cached
+                .iter()
+                .skip(1)
+                .find(|&entry| {
+                    note_reply_plan_visit();
+                    note_reply_parent_scan_visit();
+                    matches_parent(entry)
+                })
+                .ok_or("no_exact_parent")?,
+        };
+        let mut equal_span = false;
+        let mut indexed_equal_check = false;
+        // Stale, duplicate-slot, or wrong-width index falls straight to the
+        // original full scan with zero chain extension/hashing overhead.
+        if self
+            .resident_chain_index
+            .is_synced_to_ring_for_page(&self.cached, page)
+            && !self.resident_chain_index.has_duplicate_slots()
+        {
+            if let Some(parent_chain) = parent.chain.as_deref() {
+                let span_blocks = span / page;
+                let domain = key.domain_digest();
+                if span_blocks > 0
+                    && parent_chain.block_tokens() == page
+                    && parent_chain.domain() == domain
+                    && parent_chain.covered_tokens() <= parent.key.span()
+                    && parent.key.span() <= fed_slice.len()
+                {
+                    #[cfg(test)]
+                    REPLY_PLAN_CHAIN_EXTENSIONS.with(|v| v.set(v.get() + 1));
+                    if let Some(live_chain) = parent_chain.extend(fed_slice) {
+                        if live_chain.blocks() == span_blocks {
+                            #[cfg(test)]
+                            REPLY_PLAN_INDEXED_PROBES.with(|v| v.set(v.get() + 1));
+                            indexed_equal_check =
+                                self.resident_chain_index.for_each_endpoint_match(
+                                    &self.cached,
+                                    page,
+                                    &live_chain.hashes()[span_blocks - 1],
+                                    |idx| {
+                                        note_reply_plan_visit();
+                                        let entry = &self.cached[idx];
+                                        if entry.key.span() == span
+                                            && same_session_lineage(entry, &key, fed_slice)
+                                        {
+                                            equal_span = true;
+                                        }
+                                    },
+                                );
+                        }
+                    }
+                }
+            }
+        }
+        if !indexed_equal_check {
+            equal_span = self.cached.iter().any(|entry| {
+                note_reply_plan_visit();
+                entry.key.span() == span && same_session_lineage(entry, &key, fed_slice)
+            });
+        }
+        if equal_span {
             return Err("equal_span");
         }
         Ok(ReplyPlan {
@@ -1514,15 +1773,27 @@ impl Serving {
         let lease = lease.ok_or("no_lease")?;
         let lease_offset =
             reply_lease_offset(lease, turn.pages, plan.parent_pages).ok_or("lease_shape")?;
-        let whole = plan.key.span() / self.page_tokens.max(1);
+        let page = self.page_tokens.max(1);
+        let whole = plan.key.span() / page;
         let page_ids = turn.pages.get(..whole).ok_or("lease_too_short")?.to_vec();
+        let budget = CHECKPOINTS_PER_CONVERSATION + 1;
+        // Run the read-only insertion precheck once here so `capacity_pages`
+        // keeps its exact pre-`budget` refusal precedence without rescanning
+        // `self.cached` inside `insert_reply_checkpoint_releasing_with_victims_chain_and_share`.
+        let precheck = cache::precheck_checkpoint_insert_at(
+            &self.cached,
+            row,
+            Some(plan.parent),
+            capacity_pages,
+            page,
+            budget,
+        );
         // The capacity victims a store takes are leaves, reply leaves first:
         // refuse a reply whose pages only an exact leaf's eviction would make
         // room for, so a reply never costs an exact checkpoint its pages.
         if let Some(capacity) = capacity_pages {
-            let page = self.page_tokens.max(1);
             let owned = whole.saturating_sub(plan.parent_pages) as u64;
-            let resident: u64 = self.cached.iter().map(|entry| entry.pages(page)).sum();
+            let resident = precheck.resident_pages;
             if resident.saturating_add(owned) > capacity {
                 let spare = spare_reply_leaf_pages(&self.cached, page);
                 if resident.saturating_sub(spare).saturating_add(owned) > capacity {
@@ -1564,7 +1835,7 @@ impl Serving {
         let mut released = Vec::new();
         let mut victims = Vec::new();
         let mut dropped_prefix_share: Option<ember_core::PageLease> = None;
-        let outcome = insert_checkpoint_releasing_with_victims_chain_and_share(
+        let outcome = cache::insert_reply_checkpoint_releasing_with_victims_chain_and_share(
             &mut self.cached,
             self.page_tokens,
             capacity_pages,
@@ -1581,13 +1852,14 @@ impl Serving {
             StateArm::Speculative,
             // The reply leaf is not a turn boundary the budget should merge
             // an exact checkpoint for.
-            CHECKPOINTS_PER_CONVERSATION + 1,
+            budget,
             &mut self.prefix_seq,
             &mut self.prefix_hook,
             &mut released,
             &mut victims,
             None,
             Some(&mut dropped_prefix_share),
+            precheck,
         );
         // A reply under its own turn prompt isn't a fork. Directly under a
         // cold shared head it *is* a new conversation branch: keep the
@@ -1809,7 +2081,7 @@ impl Serving {
         if self.free_ring_row().is_some() {
             return false;
         }
-        let Some(entry) = self.cached.iter().find(|entry| entry.slot == leaf) else {
+        let Some(entry) = self.cached_entry_by_slot(leaf) else {
             return false;
         };
         if !entry.is_reply() || entry.shared_readers > 0 {
@@ -1821,15 +2093,16 @@ impl Serving {
         let leaf_seq = entry.seq;
         if crate::serve::cache::chain_branch_root(&self.cached, leaf) == Some(parent)
             || self.reserved_snapshots.contains(&parent)
-            || !self.cached.iter().any(|entry| {
-                entry.slot == parent
-                    && !entry.in_use
-                    && entry.shared_readers == 0
-                    && !entry.poisoned
-                    && !entry.row_reuse_inflight
-                    && !entry.is_head()
-                    && entry.last_used <= leaf_seq
-            })
+            || self
+                .cached_entry_by_slot_matching(parent, |entry| {
+                    !entry.in_use
+                        && entry.shared_readers == 0
+                        && !entry.poisoned
+                        && !entry.row_reuse_inflight
+                        && !entry.is_head()
+                        && entry.last_used <= leaf_seq
+                })
+                .is_none()
         {
             return false;
         }
@@ -1862,14 +2135,7 @@ impl Serving {
     /// of the per-conversation budget once the turn ends; a replay of either
     /// turn still restores its exact end. A leaf with a reader or a second
     /// child stays an ordinary boundary.
-    pub(crate) fn fold_continued_reply(&mut self, slot: i64) -> bool {
-        if !self
-            .cached
-            .iter()
-            .any(|entry| entry.slot == slot && !entry.in_use && entry.shared_readers == 0)
-        {
-            return false;
-        }
+    pub(crate) fn fold_continued_reply(&mut self, slot: i64, extra_child: bool) -> bool {
         if self
             .pinned_anchor_protected_slots()
             .is_some_and(|pins| pins.contains(&slot))
@@ -1877,7 +2143,22 @@ impl Serving {
             return false;
         }
         let mut released = Vec::new();
-        let merged = merge_interior_slot(&mut self.cached, slot, &mut released);
+        let fast = !extra_child
+            && self.cached.len() >= 2
+            && self.cached[0].slot != slot
+            && self.cached[0].parent_slot() == Some(slot)
+            && self.cached[1].slot == slot
+            && !self.cached[1].poisoned
+            && !self.cached[1].in_use
+            && self.cached[1].shared_readers == 0
+            && self.cached[1]
+                .link
+                .is_some_and(|link| link.had_child && !link.shared_or_forked);
+        let merged = if fast {
+            cache::merge_interior_indices(&mut self.cached, 1, 0, &mut released)
+        } else {
+            cache::merge_idle_interior_slot(&mut self.cached, slot, &mut released)
+        };
         // The row account before the flag clear below: the folded leaf was a
         // reply leaf, and it was continued (that is why it folds), so the
         // account records a used reply row freed, not a lost one.
@@ -1895,6 +2176,26 @@ impl Serving {
         self.clear_released_entries_caused(released, "reply_fold");
         merged
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FOLD_SCAN_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_fold_scan_entry() {
+    FOLD_SCAN_ENTRIES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_fold_scan_entries() {
+    FOLD_SCAN_ENTRIES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn fold_scan_entries() -> usize {
+    FOLD_SCAN_ENTRIES.with(|c| c.get())
 }
 
 /// Stack-backed occupancy bitset for package snapshot rings: covers up to 256
@@ -2643,6 +2944,269 @@ mod tests {
             stale_reply_leaves(&cyclic, 10),
             oracle_stale_reply_leaves(&cyclic, 10)
         );
+    }
+
+    #[test]
+    fn stale_reply_leaves_indexed_matches_oracle_and_visits_zero_ring_entries() {
+        let mut cached: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        cached.push_back(mk_entry(1, None, false, false, 1, 1));
+        let mut parent = 1i64;
+        for step in 2..=48i64 {
+            cached.push_back(mk_entry(
+                step,
+                Some(parent),
+                false,
+                false,
+                step as u64,
+                step as u64,
+            ));
+            parent = step;
+        }
+        for k in 0..8i64 {
+            cached.push_back(mk_entry(
+                1000 + k,
+                Some(2 + k),
+                true,
+                false,
+                500 + k as u64,
+                1,
+            ));
+        }
+        cached.push_back(mk_entry(2000, Some(1005), false, false, 900, 900));
+        cached.push_back(mk_entry(3000, Some(1), false, false, 901, 901));
+        cached.push_back(mk_entry(3001, Some(3000), true, false, 902, 902));
+        let ring: crate::serve::cache::CachedRing = cached.into_iter().collect();
+        let mut index = crate::serve::cache::ResidentChainIndex::new();
+        index.ensure_synced(&ring, 128);
+        for probe in [1i64, 2, 10, 48, 3000, 9999] {
+            let expect = oracle_stale_reply_leaves(&ring, probe);
+            reset_stale_scan_visits();
+            let got = stale_reply_leaves_with_index(&ring, &index, probe);
+            assert_eq!(got, expect, "probe={probe}");
+            assert_eq!(
+                stale_scan_visits(),
+                0,
+                "indexed path must not walk the ring (probe={probe})"
+            );
+        }
+        let unsynced = crate::serve::cache::ResidentChainIndex::new();
+        reset_stale_scan_visits();
+        assert_eq!(
+            stale_reply_leaves_with_index(&ring, &unsynced, 48),
+            oracle_stale_reply_leaves(&ring, 48)
+        );
+        assert!(stale_scan_visits() > 0);
+    }
+
+    #[test]
+    fn stale_reply_leaves_fast_path_tracks_rekey_slot_and_children() {
+        // 1. Single-slot childless reply leaf rename (`rekey_slot_in_place`).
+        let mut leaf_only: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        leaf_only.push_back(mk_entry(1, None, false, false, 1, 1));
+        leaf_only.push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        leaf_only.push_back(mk_entry(10, Some(2), true, false, 3, 3));
+        let mut ring_only: crate::serve::cache::CachedRing = leaf_only.into_iter().collect();
+        let mut idx_only = crate::serve::cache::ResidentChainIndex::new();
+        idx_only.ensure_synced(&ring_only, 128);
+        assert!(ring_only.rekey_slot_in_place(2, 10, 20, &mut idx_only));
+        assert!(idx_only.is_synced_to_ring(&ring_only));
+        reset_stale_scan_visits();
+        assert_eq!(
+            stale_reply_leaves_with_index(&ring_only, &idx_only, 2),
+            oracle_stale_reply_leaves(&ring_only, 2),
+            "rekeyed childless reply leaf 10->20 must still be stale"
+        );
+        assert_eq!(stale_scan_visits(), 0);
+
+        // 2. Reply leaf + live child rename (`rekey_slot_and_children_in_place`, rekey_count == 1).
+        let mut with_child: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        with_child.push_back(mk_entry(1, None, false, false, 1, 1));
+        with_child.push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        with_child.push_back(mk_entry(10, Some(2), true, false, 3, 3));
+        with_child.push_back(mk_entry(11, Some(10), false, false, 4, 4));
+        let mut ring_child: crate::serve::cache::CachedRing = with_child.into_iter().collect();
+        let mut idx_child = crate::serve::cache::ResidentChainIndex::new();
+        idx_child.ensure_synced(&ring_child, 128);
+        ring_child.rekey_slot_and_children_in_place(10, 20, &mut idx_child);
+        assert!(idx_child.is_synced_to_ring(&ring_child));
+        assert_eq!(idx_child.parent_count(10), 0);
+        assert_eq!(idx_child.parent_count(20), 1);
+        for probe in [1i64, 2, 20] {
+            reset_stale_scan_visits();
+            assert_eq!(
+                stale_reply_leaves_with_index(&ring_child, &idx_child, probe),
+                oracle_stale_reply_leaves(&ring_child, probe),
+                "rekeyed reply leaf 20 with child 11 must not be retired, probe={probe}"
+            );
+            assert_eq!(stale_scan_visits(), 0);
+        }
+
+        // 3. Children-only parent rewrite (`rekey_slot_and_children_in_place`, rekey_count == 0).
+        let mut orphan_child: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        orphan_child.push_back(mk_entry(1, None, false, false, 1, 1));
+        orphan_child.push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        orphan_child.push_back(mk_entry(11, Some(50), false, false, 3, 3));
+        let mut ring_orphan: crate::serve::cache::CachedRing = orphan_child.into_iter().collect();
+        let mut idx_orphan = crate::serve::cache::ResidentChainIndex::new();
+        idx_orphan.ensure_synced(&ring_orphan, 128);
+        ring_orphan.rekey_slot_and_children_in_place(50, 60, &mut idx_orphan);
+        assert!(idx_orphan.is_synced_to_ring(&ring_orphan));
+        assert_eq!(idx_orphan.parent_count(50), 0);
+        assert_eq!(idx_orphan.parent_count(60), 1);
+
+        // 4. Negative-slot sparse parity (`slot < 0`).
+        let mut sparse: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        sparse.push_back(mk_entry(1, None, false, false, 1, 1));
+        sparse.push_back(mk_entry(-5, Some(1), false, false, 2, 2));
+        sparse.push_back(mk_entry(-7, Some(-5), true, false, 3, 3));
+        let sparse_ring: crate::serve::cache::CachedRing = sparse.into_iter().collect();
+        let mut sparse_idx = crate::serve::cache::ResidentChainIndex::new();
+        sparse_idx.ensure_synced(&sparse_ring, 128);
+        for probe in [-5i64, 1] {
+            reset_stale_scan_visits();
+            assert_eq!(
+                stale_reply_leaves_with_index(&sparse_ring, &sparse_idx, probe),
+                oracle_stale_reply_leaves(&sparse_ring, probe),
+                "negative-slot sparse parity probe={probe}"
+            );
+            assert_eq!(stale_scan_visits(), 0);
+        }
+    }
+
+    #[test]
+    fn on_push_front_records_reply_slot_and_parent_counts_once() {
+        let mut cached: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        cached.push_back(mk_entry(1, None, false, false, 1, 1));
+        cached.push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        let mut ring: crate::serve::cache::CachedRing = cached.into_iter().collect();
+        let mut idx = crate::serve::cache::ResidentChainIndex::new();
+        idx.ensure_synced(&ring, 128);
+
+        let pre = ring.structural_epoch();
+        ring.push_front(mk_entry(10, Some(2), true, false, 3, 3));
+        idx.on_push_front(&ring, 128, pre);
+        assert!(idx.is_synced_to_ring(&ring));
+        assert_eq!(idx.reply_slots(), &[10i64][..]);
+        assert_eq!(idx.parent_count(2), 1);
+        assert_eq!(idx.parent_count(1), 1);
+
+        reset_stale_scan_visits();
+        assert_eq!(stale_reply_leaves_with_index(&ring, &idx, 2), vec![10]);
+        assert_eq!(stale_scan_visits(), 0);
+
+        let pre2 = ring.structural_epoch();
+        ring.push_front(mk_entry(11, Some(10), false, false, 4, 4));
+        idx.on_push_front(&ring, 128, pre2);
+        assert!(idx.is_synced_to_ring(&ring));
+        assert_eq!(idx.reply_slots(), &[10i64][..]);
+        assert_eq!(idx.parent_count(2), 1);
+        assert_eq!(idx.parent_count(10), 1);
+        assert_eq!(idx.parent_count(1), 1);
+
+        reset_stale_scan_visits();
+        assert!(stale_reply_leaves_with_index(&ring, &idx, 2).is_empty());
+        assert_eq!(stale_scan_visits(), 0);
+    }
+
+    #[test]
+    fn rekey_slot_in_place_with_live_children_fails_closed_and_matches_oracle() {
+        let mut cached: std::collections::VecDeque<CachedPrefix> =
+            std::collections::VecDeque::new();
+        cached.push_back(mk_entry(1, None, false, false, 1, 1));
+        cached.push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        cached.push_back(mk_entry(10, Some(2), true, false, 3, 3));
+        cached.push_back(mk_entry(11, Some(10), false, false, 4, 4));
+        let mut ring: crate::serve::cache::CachedRing = cached.into_iter().collect();
+        let mut idx = crate::serve::cache::ResidentChainIndex::new();
+        idx.ensure_synced(&ring, 128);
+        assert!(ring.rekey_slot_in_place(2, 10, 20, &mut idx));
+        assert!(
+            !idx.is_synced_to_ring(&ring),
+            "single-slot rekey of a slot with live children must fail closed (children not rewritten)"
+        );
+        assert_eq!(
+            stale_reply_leaves_with_index(&ring, &idx, 2),
+            oracle_stale_reply_leaves(&ring, 2),
+            "unsynced fallback after live-child rekey must match the oracle"
+        );
+        idx.ensure_synced(&ring, 128);
+        assert_eq!(
+            stale_reply_leaves_with_index(&ring, &idx, 2),
+            oracle_stale_reply_leaves(&ring, 2)
+        );
+    }
+
+    #[test]
+    fn stale_reply_leaves_indexed_never_rebuilds_unsynced_ring_and_uses_fast_path_when_synced() {
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.page_tokens = 128;
+        serving
+            .cached
+            .push_back(mk_entry(1, None, false, false, 1, 1));
+        serving
+            .cached
+            .push_back(mk_entry(2, Some(1), false, false, 2, 2));
+        serving
+            .cached
+            .push_back(mk_entry(3, Some(2), false, false, 3, 3));
+        serving
+            .cached
+            .push_back(mk_entry(10, Some(2), true, false, 4, 4));
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, serving.page_tokens);
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+
+        // Synced index: O(depth + reply_slots) fast path, zero ring visits.
+        reset_stale_scan_visits();
+        assert_eq!(
+            serving.stale_reply_leaves_indexed(3),
+            oracle_stale_reply_leaves(&serving.cached, 3)
+        );
+        assert_eq!(stale_scan_visits(), 0);
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+
+        // Unsynced ring (simulating hit extension / fold DerefMut without index update):
+        // falls back directly to dense scan and must NOT trigger an O(N) rebuild.
+        serving
+            .cached
+            .push_front(mk_entry(4, Some(3), false, false, 5, 5));
+        assert!(!serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+        reset_stale_scan_visits();
+        assert_eq!(
+            serving.stale_reply_leaves_indexed(4),
+            oracle_stale_reply_leaves(&serving.cached, 4)
+        );
+        assert!(stale_scan_visits() > 0);
+        assert!(
+            !serving
+                .resident_chain_index
+                .is_synced_to_ring(&serving.cached),
+            "stale_reply_leaves_indexed must not trigger ResidentChainIndex::rebuild when unsynced"
+        );
+
+        // Once synced again, zero-scan indexed path resumes immediately.
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, serving.page_tokens);
+        reset_stale_scan_visits();
+        assert_eq!(
+            serving.stale_reply_leaves_indexed(4),
+            oracle_stale_reply_leaves(&serving.cached, 4)
+        );
+        assert_eq!(stale_scan_visits(), 0);
     }
 
     #[test]

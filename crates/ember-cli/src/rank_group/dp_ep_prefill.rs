@@ -430,9 +430,9 @@ fn best_matching_packed_offer<'a>(
     win_sig: PrefillStripSig,
     remaining: usize,
     strip_policy: EpStripPolicy,
-) -> Option<(String, usize, usize)> {
-    let mut best: Option<(usize, usize, &'a str, usize)> = None;
-    let mut consider = |graph: &'a str, capacity: usize, tokens: usize| {
+) -> Option<(String, usize, usize, bool)> {
+    let mut best: Option<(bool, usize, usize, &'a str, usize)> = None;
+    let mut consider = |graph: &'a str, capacity: usize, tokens: usize, interactive: bool| {
         if crate::prefill_policy::is_terminal_prefill(graph) != win_complete
             || strip_policy.prefill_strip_sig(graph, capacity, win_complete) != Some(win_sig)
         {
@@ -445,19 +445,29 @@ fn best_matching_packed_offer<'a>(
         }
         let replace = match best {
             None => true,
-            Some((bt, bc, bg, _)) => (toks, capacity, graph) > (bt, bc, bg),
+            Some((bi, bt, bc, bg, _)) => (interactive, toks, capacity, graph) > (bi, bt, bc, bg),
         };
         if replace {
-            best = Some((toks, capacity, graph, cost));
+            best = Some((interactive, toks, capacity, graph, cost));
         }
     };
     if let Some(p) = r.packed_prefill.as_ref() {
-        consider(&p.graph, p.capacity as usize, p.tokens);
+        consider(
+            &p.graph,
+            p.capacity as usize,
+            p.tokens,
+            crate::dp_ep_schedule::packed_trigger_is_interactive(r),
+        );
     }
-    for c in &r.packed_prefill_candidates {
-        consider(&c.graph, c.capacity, c.tokens);
+    for (idx, c) in r.packed_prefill_candidates.iter().enumerate() {
+        consider(
+            &c.graph,
+            c.capacity,
+            c.tokens,
+            crate::dp_ep_schedule::packed_candidate_is_interactive(r, idx),
+        );
     }
-    best.map(|(toks, _, graph, cost)| (graph.to_owned(), toks, cost))
+    best.map(|(interactive, toks, _, graph, cost)| (graph.to_owned(), toks, cost, interactive))
 }
 
 /// Try to form a deadlock-free [`DpEpStepKind::HeteroMain`] step anchored by
@@ -492,6 +502,8 @@ pub(super) fn try_decide_hetero_prefill(
     let continuous = reports.iter().any(|r| r.continuous);
     let decode_active = continuous && crate::dp_ep_schedule::has_runnable_decode(reports);
     let rescue_active = continuous && crate::dp_ep_schedule::hetero_prefill_rescue_active(reports);
+    let allow_interactive_jump =
+        continuous && crate::dp_ep_schedule::interactive_prefill_jump_ahead_active(reports);
     // Require the triggering rank's native winning prefill to fit strictly
     // inside `strip_budget`; oversized chunks cleanly stay on the homogeneous
     // path where `default_max_ep = W * chunk` covers them.
@@ -505,13 +517,27 @@ pub(super) fn try_decide_hetero_prefill(
                 .filter(|(_, c)| c.native && c.graph == winner_graph && c.complete == win_complete)
                 .map(|(idx, c)| {
                     let wait = crate::dp_ep_schedule::candidate_wait(r, idx);
-                    (wait, c.tokens.max(1), std::cmp::Reverse(rank))
+                    let interactive = crate::dp_ep_schedule::candidate_is_interactive(r, idx);
+                    let interactive_jump = allow_interactive_jump && interactive;
+                    let starved =
+                        rescue_active && wait >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
+                    (
+                        interactive_jump,
+                        starved,
+                        if starved { wait } else { 0 },
+                        interactive,
+                        wait,
+                        c.tokens.max(1),
+                        std::cmp::Reverse(rank),
+                    )
                 })
                 .max()
-                .map(|(wait, toks, _)| (rank, wait, toks))
+                .map(|(ij, st, sw, inter, wait, toks, _)| (rank, ij, st, sw, inter, wait, toks))
         })
-        .max_by_key(|&(rank, wait, toks)| (wait, toks, std::cmp::Reverse(rank)))
-        .map(|(rank, _, toks)| (rank, toks))?;
+        .max_by_key(|&(rank, ij, st, sw, inter, wait, toks)| {
+            (ij, st, sw, inter, wait, toks, std::cmp::Reverse(rank))
+        })
+        .map(|(rank, _, _, _, _, _, toks)| (rank, toks))?;
     if strip_policy.strip_token_cost(win_strips, trigger_rank.1, win_cap) > strip_budget {
         return None;
     }
@@ -523,9 +549,21 @@ pub(super) fn try_decide_hetero_prefill(
     // Pass 1: assign the triggering rank (locked to `winner_graph`) and any
     // sibling ranks with native same-strip prefills of the exact same
     // collective class (`win_complete`) and strip signature (`win_sig`),
-    // honoring starvation rescue and shortest-completing-first ordering on
-    // active-decode `FullMainOnly` steps.
-    let mut prefill_ranks: Vec<(usize, String, usize, usize, bool, u32, usize, u32)> = reports
+    // honoring bounded `8:1` interactive jump-ahead, starvation rescue, and
+    // shortest-completing-first ordering on active-decode `FullMainOnly` steps.
+    struct HeteroPrefillRank {
+        rank: usize,
+        graph: String,
+        toks: usize,
+        cost: usize,
+        interactive_jump: bool,
+        starved: bool,
+        starved_wait: u32,
+        interactive: bool,
+        cap_order: usize,
+        wait: u32,
+    }
+    let mut prefill_ranks: Vec<HeteroPrefillRank> = reports
         .iter()
         .enumerate()
         .filter_map(|(rank, r)| {
@@ -550,6 +588,10 @@ pub(super) fn try_decide_hetero_prefill(
                     .max_by(|&(ai, a), &(bi, b)| {
                         let aw = crate::dp_ep_schedule::candidate_wait(r, ai);
                         let bw = crate::dp_ep_schedule::candidate_wait(r, bi);
+                        let a_inter = crate::dp_ep_schedule::candidate_is_interactive(r, ai);
+                        let b_inter = crate::dp_ep_schedule::candidate_is_interactive(r, bi);
+                        let a_jump = allow_interactive_jump && a_inter;
+                        let b_jump = allow_interactive_jump && b_inter;
                         let a_starved = rescue_active
                             && aw >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
                         let b_starved = rescue_active
@@ -565,16 +607,20 @@ pub(super) fn try_decide_hetero_prefill(
                             decode_active,
                         );
                         (
+                            a_jump,
                             a_starved,
                             if a_starved { aw } else { 0 },
+                            a_inter,
                             a_cap,
                             aw,
                             a.tokens,
                             a.graph.as_str(),
                         )
                             .cmp(&(
+                                b_jump,
                                 b_starved,
                                 if b_starved { bw } else { 0 },
+                                b_inter,
                                 b_cap,
                                 bw,
                                 b.tokens,
@@ -584,6 +630,8 @@ pub(super) fn try_decide_hetero_prefill(
             };
             picked.map(|(idx, c)| {
                 let wait = crate::dp_ep_schedule::candidate_wait(r, idx);
+                let interactive = crate::dp_ep_schedule::candidate_is_interactive(r, idx);
+                let interactive_jump = allow_interactive_jump && interactive;
                 let starved =
                     rescue_active && wait >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
                 let cap_order = crate::dp_ep_schedule::hetero_capacity_order(
@@ -593,30 +641,41 @@ pub(super) fn try_decide_hetero_prefill(
                 );
                 let toks = c.tokens.max(1);
                 let cost = strip_policy.strip_token_cost(win_strips, toks, c.capacity);
-                (
+                HeteroPrefillRank {
                     rank,
-                    c.graph.clone(),
+                    graph: c.graph.clone(),
                     toks,
                     cost,
+                    interactive_jump,
                     starved,
-                    if starved { wait } else { 0 },
+                    starved_wait: if starved { wait } else { 0 },
+                    interactive,
                     cap_order,
                     wait,
-                )
+                }
             })
         })
         .collect();
     prefill_ranks.sort_by(|a, b| {
-        (b.0 == trigger_rank.0)
-            .cmp(&(a.0 == trigger_rank.0))
-            .then_with(|| b.4.cmp(&a.4))
-            .then_with(|| b.5.cmp(&a.5))
-            .then_with(|| b.6.cmp(&a.6))
-            .then_with(|| b.7.cmp(&a.7))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(&b.0))
+        (b.rank == trigger_rank.0)
+            .cmp(&(a.rank == trigger_rank.0))
+            .then_with(|| b.interactive_jump.cmp(&a.interactive_jump))
+            .then_with(|| b.starved.cmp(&a.starved))
+            .then_with(|| b.starved_wait.cmp(&a.starved_wait))
+            .then_with(|| b.interactive.cmp(&a.interactive))
+            .then_with(|| b.cap_order.cmp(&a.cap_order))
+            .then_with(|| b.wait.cmp(&a.wait))
+            .then_with(|| b.toks.cmp(&a.toks))
+            .then_with(|| a.rank.cmp(&b.rank))
     });
-    for (rank, graph, toks, cost, _, _, _, _) in prefill_ranks {
+    for entry in prefill_ranks {
+        let HeteroPrefillRank {
+            rank,
+            graph,
+            toks,
+            cost,
+            ..
+        } = entry;
         if cost <= remaining {
             actions[rank] = Some(DpEpRankAction::Prefill(graph));
             local_live_tokens[rank] = toks;
@@ -635,7 +694,7 @@ pub(super) fn try_decide_hetero_prefill(
         if actions[rank].is_some() {
             continue;
         }
-        if let Some((graph, toks, cost)) =
+        if let Some((graph, toks, cost, _)) =
             best_matching_packed_offer(r, win_complete, win_sig, remaining, strip_policy)
         {
             actions[rank] = Some(DpEpRankAction::PackedPrefill(graph));
@@ -659,6 +718,7 @@ pub(super) fn try_decide_hetero_prefill(
                 strip_policy,
                 decode_active,
                 rescue_active,
+                allow_interactive_jump,
                 pacer,
             ) {
                 actions[rank] = Some(DpEpRankAction::Prefill(graph));
@@ -878,20 +938,16 @@ pub(super) fn try_decide_hetero_packed_prefill(
     let continuous = reports.iter().any(|r| r.continuous);
     let decode_active = continuous && crate::dp_ep_schedule::has_runnable_decode(reports);
     let rescue_active = continuous && crate::dp_ep_schedule::hetero_prefill_rescue_active(reports);
+    let allow_interactive_jump =
+        continuous && crate::dp_ep_schedule::interactive_prefill_jump_ahead_active(reports);
     let mut coexec_pacer: Option<CoexecItlPacer> = None;
     for (rank, r) in reports.iter().enumerate() {
         if actions[rank].is_some() {
             continue;
         }
-        if let Some((graph, toks, cost)) =
-            best_matching_packed_offer(r, win_complete, win_sig, remaining, strip_policy)
-        {
-            actions[rank] = Some(DpEpRankAction::PackedPrefill(graph));
-            local_live_tokens[rank] = toks;
-            remaining -= cost;
-            continue;
-        }
-        if let Some((graph, toks, cost)) = r
+        let packed_offer =
+            best_matching_packed_offer(r, win_complete, win_sig, remaining, strip_policy);
+        let single_offer = r
             .prefill_candidates
             .iter()
             .enumerate()
@@ -906,6 +962,10 @@ pub(super) fn try_decide_hetero_packed_prefill(
             .max_by(|&(ai, a), &(bi, b)| {
                 let aw = crate::dp_ep_schedule::candidate_wait(r, ai);
                 let bw = crate::dp_ep_schedule::candidate_wait(r, bi);
+                let a_inter = crate::dp_ep_schedule::candidate_is_interactive(r, ai);
+                let b_inter = crate::dp_ep_schedule::candidate_is_interactive(r, bi);
+                let a_jump = allow_interactive_jump && a_inter;
+                let b_jump = allow_interactive_jump && b_inter;
                 let a_starved =
                     rescue_active && aw >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
                 let b_starved =
@@ -921,28 +981,45 @@ pub(super) fn try_decide_hetero_packed_prefill(
                     decode_active,
                 );
                 (
+                    a_jump,
                     a_starved,
                     if a_starved { aw } else { 0 },
+                    a_inter,
                     a_cap,
                     aw,
                     a.tokens,
                     a.graph.as_str(),
                 )
                     .cmp(&(
+                        b_jump,
                         b_starved,
                         if b_starved { bw } else { 0 },
+                        b_inter,
                         b_cap,
                         bw,
                         b.tokens,
                         b.graph.as_str(),
                     ))
             })
-            .map(|(_, c)| {
+            .map(|(idx, c)| {
                 let toks = c.tokens.max(1);
                 let cost = strip_policy.strip_token_cost(win_strips, toks, c.capacity);
-                (c.graph.clone(), toks, cost)
-            })
-        {
+                let inter = crate::dp_ep_schedule::candidate_is_interactive(r, idx);
+                (c.graph.clone(), toks, cost, inter)
+            });
+        let single_preempts_packed = single_offer
+            .as_ref()
+            .is_some_and(|(_, _, _, si)| *si && allow_interactive_jump)
+            && packed_offer.as_ref().is_none_or(|(_, _, _, pi)| !*pi);
+        if !single_preempts_packed {
+            if let Some((graph, toks, cost, _)) = packed_offer {
+                actions[rank] = Some(DpEpRankAction::PackedPrefill(graph));
+                local_live_tokens[rank] = toks;
+                remaining -= cost;
+                continue;
+            }
+        }
+        if let Some((graph, toks, cost, _)) = single_offer {
             actions[rank] = Some(DpEpRankAction::Prefill(graph));
             local_live_tokens[rank] = toks;
             remaining -= cost;
@@ -964,6 +1041,7 @@ pub(super) fn try_decide_hetero_packed_prefill(
                     strip_policy,
                     decode_active,
                     rescue_active,
+                    allow_interactive_jump,
                     pacer,
                 ) {
                     actions[rank] = Some(DpEpRankAction::Prefill(graph));
@@ -1370,6 +1448,7 @@ const COEXEC_LADDERS: [&[(usize, &str, &str)]; 4] = [
 #[derive(Clone, Copy, Debug, Default)]
 struct CoexecItlPacer {
     itl_ceiling_us: Option<u64>,
+    stall_cap_tokens: Option<usize>,
     ctx_us: CoexecContextTable<u64>,
     /// Legacy/disk-seeded observations per series and rung.
     direct_us: [[Option<u64>; 4]; COEXEC_LADDERS.len()],
@@ -1379,6 +1458,33 @@ struct CoexecItlPacer {
 
 impl CoexecItlPacer {
     fn from_reports(
+        reports: &[DpEpRankStepReport],
+        enc_live: &[usize],
+        strip_policy: EpStripPolicy,
+    ) -> Self {
+        Self::from_reports_with_stall_decision(reports, enc_live, strip_policy, None)
+    }
+
+    fn from_reports_with_stall_decision(
+        reports: &[DpEpRankStepReport],
+        enc_live: &[usize],
+        strip_policy: EpStripPolicy,
+        stall_decision: Option<crate::prefill_policy::stall_slicer::StallSliceDecision>,
+    ) -> Self {
+        let mut pacer = Self::from_reports_base(reports, enc_live, strip_policy);
+        if let Some(dec) = stall_decision {
+            if dec.allowed_tokens > 0 {
+                pacer.itl_ceiling_us =
+                    Some(pacer.itl_ceiling_us.map_or(dec.target_envelope_us, |cur| {
+                        cur.min(dec.target_envelope_us)
+                    }));
+                pacer.stall_cap_tokens = Some(dec.chosen_rung.unwrap_or(dec.allowed_tokens).max(1));
+            }
+        }
+        pacer
+    }
+
+    fn from_reports_base(
         reports: &[DpEpRankStepReport],
         enc_live: &[usize],
         strip_policy: EpStripPolicy,
@@ -1464,6 +1570,7 @@ impl CoexecItlPacer {
 
         Self {
             itl_ceiling_us: Some(ceiling),
+            stall_cap_tokens: None,
             ctx_us,
             direct_us,
             anchor,
@@ -1542,6 +1649,8 @@ impl CoexecItlPacer {
     }
 
     /// Isochronous pacing sort key (higher is better):
+    /// - When a closed-loop `StallSliceDecision` bounds `stall_cap_tokens`,
+    ///   candidates with `capacity <= cap` strictly outrank wider rungs.
     /// - With no pacing signal, prefer finishing a signed terminal tail to
     ///   splitting off a prefix. Keep the existing chunk order otherwise.
     /// - Isochronous fits (`est_us <= itl_ceiling_us`) strictly outrank
@@ -1556,27 +1665,47 @@ impl CoexecItlPacer {
         tokens: usize,
         kv_context_tokens: usize,
         starved: bool,
-    ) -> (bool, usize, u64, usize) {
+    ) -> (bool, bool, usize, u64, usize) {
+        let within_stall_cap = self
+            .stall_cap_tokens
+            .is_none_or(|cap| capacity <= cap && tokens.max(1) <= cap);
         let unpaced = || {
             if crate::prefill_policy::is_coexec_terminal_prefill(graph) {
-                (true, tokens, 0, 0)
+                (within_stall_cap, true, tokens, 0, 0)
             } else {
-                (false, 0, 0, 0)
+                (within_stall_cap, false, 0, 0, 0)
             }
         };
-        if starved {
+        if starved && self.stall_cap_tokens.is_none() {
             return unpaced();
         }
         let Some(ceiling) = self.itl_ceiling_us else {
-            return unpaced();
+            return if self.stall_cap_tokens.is_some() {
+                if within_stall_cap {
+                    (true, true, tokens.max(1), 0, capacity)
+                } else {
+                    (false, false, 0, 0, usize::MAX.saturating_sub(capacity))
+                }
+            } else {
+                unpaced()
+            };
         };
         let Some(est_us) = self.estimate_us(graph, capacity, tokens, kv_context_tokens) else {
-            return unpaced();
+            return if self.stall_cap_tokens.is_some() {
+                if within_stall_cap {
+                    (true, true, tokens.max(1), 0, capacity)
+                } else {
+                    (false, false, 0, 0, usize::MAX.saturating_sub(capacity))
+                }
+            } else {
+                unpaced()
+            };
         };
         if est_us <= ceiling {
-            (true, tokens.max(1), 0, capacity)
+            (within_stall_cap, true, tokens.max(1), 0, capacity)
         } else {
             (
+                within_stall_cap,
                 false,
                 0,
                 u64::MAX.saturating_sub(est_us),
@@ -1592,6 +1721,7 @@ fn best_coexec_offer(
     strip_policy: EpStripPolicy,
     decode_active: bool,
     rescue_active: bool,
+    allow_interactive_jump: bool,
     pacer: &CoexecItlPacer,
 ) -> Option<(String, usize)> {
     if max_tokens == 0 {
@@ -1609,6 +1739,10 @@ fn best_coexec_offer(
         .max_by(|&(ai, a), &(bi, b)| {
             let aw = coexec_candidate_wait(r, ai);
             let bw = coexec_candidate_wait(r, bi);
+            let a_inter = crate::dp_ep_schedule::coexec_candidate_is_interactive(r, ai);
+            let b_inter = crate::dp_ep_schedule::coexec_candidate_is_interactive(r, bi);
+            let a_jump = allow_interactive_jump && a_inter;
+            let b_jump = allow_interactive_jump && b_inter;
             let a_ctx = coexec_candidate_kv_context(r, ai);
             let b_ctx = coexec_candidate_kv_context(r, bi);
             let a_starved =
@@ -1628,8 +1762,10 @@ fn best_coexec_offer(
                 decode_active && !b_starved,
             );
             (
+                a_jump,
                 a_starved,
                 if a_starved { aw } else { 0 },
+                a_inter,
                 a_pace,
                 a_cap,
                 aw,
@@ -1637,8 +1773,10 @@ fn best_coexec_offer(
                 a.graph.as_str(),
             )
                 .cmp(&(
+                    b_jump,
                     b_starved,
                     if b_starved { bw } else { 0 },
+                    b_inter,
                     b_pace,
                     b_cap,
                     bw,
@@ -1660,6 +1798,7 @@ fn best_coexec_offer(
 /// package enables `--dp-ep-prefill-tbo`. Callers must keep the returned wave
 /// only when at least one sibling rank executes `Decode`, `SpecWidthOne`,
 /// `SplitVerify`, or a non-coexec `FullMainOnly` prefill.
+#[cfg(test)]
 pub(super) fn try_decide_coexec_prefill(
     reports: &[DpEpRankStepReport],
     enc_live: &[usize],
@@ -1671,6 +1810,30 @@ pub(super) fn try_decide_coexec_prefill(
     crate::dp_ep_schedule::ElectedDpEpPrefill,
     Option<DpEpStepDecision>,
 )> {
+    try_decide_coexec_prefill_with_stall(
+        reports,
+        enc_live,
+        generation,
+        world_step,
+        hetero_cap,
+        strip_policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_decide_coexec_prefill_with_stall(
+    reports: &[DpEpRankStepReport],
+    enc_live: &[usize],
+    generation: u64,
+    world_step: u64,
+    hetero_cap: usize,
+    strip_policy: EpStripPolicy,
+    stall_decision: Option<crate::prefill_policy::stall_slicer::StallSliceDecision>,
+) -> Option<(
+    crate::dp_ep_schedule::ElectedDpEpPrefill,
+    Option<DpEpStepDecision>,
+)> {
     if hetero_cap == 0 || strip_policy.ep_coexec_prefill_max_tokens == 0 {
         return None;
     }
@@ -1678,7 +1841,14 @@ pub(super) fn try_decide_coexec_prefill(
     let continuous = reports.iter().any(|r| r.continuous);
     let decode_active = continuous && crate::dp_ep_schedule::has_runnable_decode(reports);
     let rescue_active = continuous && crate::dp_ep_schedule::hetero_prefill_rescue_active(reports);
-    let pacer = CoexecItlPacer::from_reports(reports, enc_live, strip_policy);
+    let allow_interactive_jump =
+        continuous && crate::dp_ep_schedule::interactive_prefill_jump_ahead_active(reports);
+    let pacer = CoexecItlPacer::from_reports_with_stall_decision(
+        reports,
+        enc_live,
+        strip_policy,
+        stall_decision,
+    );
 
     // Pick the triggering rank + `coexec_prefill{T}` candidate that leaves room
     // for at least one sibling rank that would have sat `ZeroLive` in the
@@ -1722,11 +1892,16 @@ pub(super) fn try_decide_coexec_prefill(
                     );
                     let toks = c.tokens.max(1);
                     let was_enc_owner = enc_live.get(rank).copied().unwrap_or(0) > 0;
+                    let is_interactive =
+                        crate::dp_ep_schedule::coexec_candidate_is_interactive(r, idx);
+                    let interactive_jump = allow_interactive_jump && is_interactive;
                     (
                         (
+                            interactive_jump,
                             was_enc_owner,
                             starved,
                             if starved { wait } else { 0 },
+                            is_interactive,
                             !rank_has_single_strip_decode(r, strip_policy),
                             pace,
                             cap_order,
@@ -1788,15 +1963,9 @@ pub(super) fn try_decide_coexec_prefill(
                 encoder: 1,
                 suffix: 1,
             };
-            if let Some((graph, toks, cost)) =
-                best_matching_packed_offer(r, true, single_sig, max_cost, strip_policy)
-            {
-                actions[rank] = Some(DpEpRankAction::PackedPrefill(graph));
-                local_live_tokens[rank] = toks;
-                remaining -= cost;
-                continue;
-            }
-            if let Some((graph, toks)) = r
+            let packed_offer =
+                best_matching_packed_offer(r, true, single_sig, max_cost, strip_policy);
+            let single_offer = r
                 .prefill_candidates
                 .iter()
                 .enumerate()
@@ -1810,10 +1979,53 @@ pub(super) fn try_decide_coexec_prefill(
                 .max_by(|&(ai, a), &(bi, b)| {
                     let aw = crate::dp_ep_schedule::candidate_wait(r, ai);
                     let bw = crate::dp_ep_schedule::candidate_wait(r, bi);
-                    (aw, a.tokens, a.graph.as_str()).cmp(&(bw, b.tokens, b.graph.as_str()))
+                    let a_inter = crate::dp_ep_schedule::candidate_is_interactive(r, ai);
+                    let b_inter = crate::dp_ep_schedule::candidate_is_interactive(r, bi);
+                    let a_jump = allow_interactive_jump && a_inter;
+                    let b_jump = allow_interactive_jump && b_inter;
+                    let a_starved =
+                        rescue_active && aw >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
+                    let b_starved =
+                        rescue_active && bw >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
+                    (
+                        a_jump,
+                        a_starved,
+                        if a_starved { aw } else { 0 },
+                        a_inter,
+                        aw,
+                        a.tokens,
+                        a.graph.as_str(),
+                    )
+                        .cmp(&(
+                            b_jump,
+                            b_starved,
+                            if b_starved { bw } else { 0 },
+                            b_inter,
+                            bw,
+                            b.tokens,
+                            b.graph.as_str(),
+                        ))
                 })
-                .map(|(_, c)| (c.graph.clone(), c.tokens.max(1)))
-            {
+                .map(|(idx, c)| {
+                    (
+                        c.graph.clone(),
+                        c.tokens.max(1),
+                        crate::dp_ep_schedule::candidate_is_interactive(r, idx),
+                    )
+                });
+            let single_preempts_packed = single_offer
+                .as_ref()
+                .is_some_and(|(_, _, si)| *si && allow_interactive_jump)
+                && packed_offer.as_ref().is_none_or(|(_, _, _, pi)| !*pi);
+            if !single_preempts_packed {
+                if let Some((graph, toks, cost, _)) = packed_offer {
+                    actions[rank] = Some(DpEpRankAction::PackedPrefill(graph));
+                    local_live_tokens[rank] = toks;
+                    remaining -= cost;
+                    continue;
+                }
+            }
+            if let Some((graph, toks, _)) = single_offer {
                 actions[rank] = Some(DpEpRankAction::Prefill(graph));
                 local_live_tokens[rank] = toks;
                 remaining -= toks;
@@ -1824,13 +2036,16 @@ pub(super) fn try_decide_coexec_prefill(
             && r.coexec_prefill_candidate_waits
                 .iter()
                 .any(|&w| w >= crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS);
-        if was_enc_owner || !has_decode || starved_coexec {
+        let interactive_coexec =
+            allow_interactive_jump && r.coexec_prefill_candidate_interactive_mask != 0;
+        if was_enc_owner || !has_decode || starved_coexec || interactive_coexec {
             if let Some((graph, toks)) = best_coexec_offer(
                 r,
                 max_cost,
                 strip_policy,
                 decode_active,
                 rescue_active,
+                allow_interactive_jump,
                 &pacer,
             ) {
                 actions[rank] = Some(DpEpRankAction::Prefill(graph));
@@ -2118,6 +2333,7 @@ pub(super) fn should_accept_coexec_prefill(
     enc_live: &[usize],
     coexec_decision: &DpEpStepDecision,
     strip_policy: EpStripPolicy,
+    stall_bounded_qos: bool,
 ) -> bool {
     let enc_owners = enc_live.iter().filter(|&&t| t > 0).count();
     let enc_tokens: usize = enc_live.iter().copied().sum();
@@ -2176,6 +2392,14 @@ pub(super) fn should_accept_coexec_prefill(
 
     if coexec_prefill_owners < enc_owners || !rescued_zero_live {
         return false;
+    }
+    // When closed-loop stall slicing intentionally narrowed a non-interactive
+    // prefill chunk into a smaller `coexec_prefill` rung to honor the active
+    // interactive/background ITL envelope, accept the sliced co-exec wave
+    // instead of rejecting it back to an oversized un-sliced `EncoderOnly`
+    // chunk.
+    if stall_bounded_qos {
+        return true;
     }
 
     let tbo_active = strip_policy.ep_prefill_tbo_min_tokens > 0;

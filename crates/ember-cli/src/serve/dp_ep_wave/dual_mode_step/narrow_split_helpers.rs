@@ -150,7 +150,7 @@ impl Serving {
             verify_engram_tokens,
             || {
                 let t_sync = host_trace::armed().then(Instant::now);
-                let waited = self.s.cuda.stream_sync(self.stream);
+                let waited = self.sync_serving_stream();
                 if let Some(t) = t_sync {
                     host_trace::note_sync(
                         u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),

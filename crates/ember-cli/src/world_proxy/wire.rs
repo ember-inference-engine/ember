@@ -654,6 +654,7 @@ pub(super) struct CachedBodyPrefixes {
     pub(super) has_prompt_cache_key: bool,
     pub(super) has_explicit_prompt_cache_key: bool,
     pub(super) body_cache_salt: Option<crate::prefix_cache::CacheSalt>,
+    pub(super) body_priority_tier: Option<u8>,
     pub(super) continuation_prefix_tokens: usize,
     pub(super) continuation_routing_id: u64,
 }
@@ -673,6 +674,7 @@ pub(super) fn apply_request_json_scan(
             .continuation_id
             .map(crate::serve::continuations::dispatch::Dispatch::Pending),
         body_cache_salt,
+        body_priority_tier: summary.priority_tier,
         continuation_prefix_tokens: 0,
         continuation_routing_id: 0,
     });
@@ -3279,6 +3281,7 @@ mod tests {
             ("PUT", "/v1/continuations", "GET, HEAD, POST"),
             ("POST", "/v1/continuations/root", "GET, HEAD, DELETE"),
             ("GET", "/v1/continuations/root/append", "POST"),
+            ("GET", "/v1/continuations/root/fork", "POST"),
             ("DELETE", "/v1/responses", "GET, HEAD, POST"),
             ("OPTIONS", "/v1/chat/completions", "POST"),
         ] {
@@ -3404,6 +3407,7 @@ mod tests {
             ("HEAD", "/v1/continuations/root", vec![]),
             ("DELETE", "/v1/continuations/root", vec![]),
             ("POST", "/v1/continuations/root/append", vec![]),
+            ("POST", "/v1/continuations/root/fork", vec![]),
             ("POST", "/v1/messages/count_tokens", vec![]),
             ("POST", "/anthropic/v1/messages/count_tokens", vec![]),
             ("POST", "/v1/files", vec![]),

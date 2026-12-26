@@ -2115,17 +2115,37 @@ impl ShadowProbeDeviceState {
     /// Read back monotonic counters at a quiescent wave boundary and compute
     /// exact deltas since the prior drain.
     ///
+    /// Keeps both `Site::SchedulerBytes` copies stream-ordered on `stream`
+    /// (`Via::Stream` when `Some`, avoiding legacy stream-0 `cuMemcpyDtoH_v2`
+    /// against `CU_STREAM_NON_BLOCKING` serving streams, matching `78a6206f8`,
+    /// while fusing healthy `Witness::Agree` syncs `2 -> 1`).
+    ///
     /// Fast path: reads only `64 B` (`summary_va`) and returns `Ok(None)` when
     /// `route_launches` has not advanced (e.g., idle or Narrow TP-attention steps).
     pub(crate) fn drain_deltas(
         &mut self,
         readback: crate::session::readback::Device<'_>,
+        stream: Option<u64>,
     ) -> Result<Option<ShadowProbeDrain>> {
-        readback.read(
-            crate::session::readback::Site::SchedulerBytes,
-            &mut self.scratch_summary,
-            self.summary_va,
-        )?;
+        self.drain_deltas_with_reader(|va, dst| {
+            readback.read_on(
+                crate::session::readback::Site::SchedulerBytes,
+                stream,
+                dst,
+                va,
+            )
+        })
+    }
+
+    /// Reader-generic core of [`Self::drain_deltas`] so CPU unit tests exercise
+    /// the fast path (`route_launches` unchanged), failure isolation (zero
+    /// baseline drift on summary or histogram readback failure), and exact
+    /// next-drain recovery.
+    fn drain_deltas_with_reader(
+        &mut self,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<Option<ShadowProbeDrain>> {
+        read(self.summary_va, &mut self.scratch_summary)?;
         let mut cur_summary = [0u64; SUMMARY_WORDS];
         for (dst, chunk) in cur_summary
             .iter_mut()
@@ -2138,11 +2158,7 @@ impl ShadowProbeDeviceState {
         if cur_summary[0] == self.prev_summary[0] {
             return Ok(None);
         }
-        readback.read(
-            crate::session::readback::Site::SchedulerBytes,
-            &mut self.scratch_hist,
-            self.hist_base_va,
-        )?;
+        read(self.hist_base_va, &mut self.scratch_hist)?;
         Ok(Some(self.apply_snapshot_bytes(cur_summary)))
     }
 
@@ -2193,6 +2209,18 @@ impl ShadowProbeDeviceState {
             eliminated_remote_sends: delta_s[7],
             layer_hist_deltas,
         }
+    }
+}
+
+/// Convert a raw CUDA stream handle (`0` = legacy default stream) into the
+/// optional `Via::Stream` selector passed to [`crate::session::readback::Device::read_on`].
+#[inline]
+#[must_use]
+pub(crate) const fn readback_stream(stream: u64) -> Option<u64> {
+    if stream == 0 {
+        None
+    } else {
+        Some(stream)
     }
 }
 
@@ -2752,6 +2780,110 @@ mod tests {
         assert_eq!(d2.shadow_hit_tokens, 2);
         assert_eq!(d2.eliminated_remote_sends, 1);
         assert_eq!(d2.layer_hist_deltas[0].1[1], 2);
+    }
+
+    #[test]
+    fn drain_deltas_preserves_baseline_across_readback_failures_and_selects_stream() {
+        assert_eq!(readback_stream(0), None);
+        assert_eq!(readback_stream(0x5000), Some(0x5000));
+
+        let tables = vec![ShadowTableLocation {
+            model_layer: 0,
+            dense_layer: 0,
+            table_va: 0x1000,
+            table_bytes: 16 * 4,
+        }];
+        let mut st = ShadowProbeDeviceState::from_mapped_va(
+            0x2000,
+            2 << 20,
+            0,
+            4,
+            4,
+            4,
+            EpExpertLayout::Interleaved,
+            &tables,
+            false,
+        )
+        .unwrap();
+        let summary_va = st.summary_va;
+        let hist_va = st.hist_base_va;
+        let encode_summary = |words: [u64; SUMMARY_WORDS]| -> [u8; SUMMARY_BYTES] {
+            let mut out = [0u8; SUMMARY_BYTES];
+            for (dst, w) in out.chunks_exact_mut(8).zip(words) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Unchanged `route_launches == 0` fast-paths without reading histogram.
+        let mut reads = Vec::new();
+        let none = st
+            .drain_deltas_with_reader(|va, dst| {
+                reads.push((va, dst.len()));
+                dst.fill(0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(none.is_none());
+        assert_eq!(reads, vec![(summary_va, SUMMARY_BYTES)]);
+
+        // 2. Summary readback failure leaves baseline untouched.
+        let err = st
+            .drain_deltas_with_reader(|va, _| {
+                anyhow::bail!("injected summary failure at {va:#x}");
+            })
+            .expect_err("summary error must propagate");
+        assert!(err.to_string().contains("injected summary failure"));
+        assert_eq!(st.prev_summary, [0u64; SUMMARY_WORDS]);
+
+        // 3. Histogram readback failure (after summary advanced) ALSO leaves
+        //    both `prev_summary` and `prev_hist` untouched.
+        let s1 = [10, 60, 15, 45, 5, 30, 27, 3];
+        let s1_bytes = encode_summary(s1);
+        let err = st
+            .drain_deltas_with_reader(|va, dst| {
+                if va == summary_va {
+                    dst.copy_from_slice(&s1_bytes);
+                    Ok(())
+                } else {
+                    anyhow::bail!("injected hist failure at {va:#x}");
+                }
+            })
+            .expect_err("hist error must propagate");
+        assert!(err.to_string().contains("injected hist failure"));
+        assert_eq!(st.prev_summary, [0u64; SUMMARY_WORDS]);
+        assert!(st.prev_hist.iter().all(|&v| v == 0));
+
+        // 4. Subsequent successful drain recovers the exact cumulative delta
+        //    across both summary and histogram with zero lost or double-counted events.
+        let s2 = [14, 84, 21, 63, 7, 42, 38, 4];
+        let s2_bytes = encode_summary(s2);
+        let mut seen_vas = Vec::new();
+        let drain = st
+            .drain_deltas_with_reader(|va, dst| {
+                seen_vas.push((va, dst.len()));
+                if va == summary_va {
+                    dst.copy_from_slice(&s2_bytes);
+                } else if va == hist_va {
+                    dst.fill(0);
+                    dst[8..16].copy_from_slice(&7u64.to_le_bytes());
+                } else {
+                    anyhow::bail!("unexpected va {va:#x}");
+                }
+                Ok(())
+            })
+            .unwrap()
+            .expect("advanced summary must return drain");
+        assert_eq!(
+            seen_vas,
+            vec![(summary_va, SUMMARY_BYTES), (hist_va, 16 * 8)]
+        );
+        assert_eq!(drain.route_launches, 14);
+        assert_eq!(drain.shadow_hit_tokens, 7);
+        assert_eq!(drain.eliminated_remote_sends, 4);
+        assert_eq!(drain.layer_hist_deltas.len(), 1);
+        assert_eq!(drain.layer_hist_deltas[0].1[1], 7);
+        assert_eq!(st.prev_summary, s2);
     }
 
     #[test]

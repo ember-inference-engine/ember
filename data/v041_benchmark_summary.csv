@@ -1,0 +1,42 @@
+suite,benchmark,concurrency,context_tokens,power_cap_w_per_card,clock_offset_mhz,throughput_tok_s,ttft_p50_ms,cached_pct,failed_turns,notes
+lil-bench_1.7.1,cold_prefill,1,32768,325,+250/+6000,43208,,,0,public unmodified lil-bench 1.7.1 (v0.4.1 pkg @ c94fea15)
+lil-bench_1.7.1,cold_prefill,1,131072,325,+250/+6000,49329,,,0,public unmodified lil-bench 1.7.1 (v0.4.1 pkg @ c94fea15)
+niah_cold_prefill,cold_prefill,1,262144,325,+250/+6000,49700,5090,0.00,0,8/8 32k-256k NIAH exact recall (49.3-49.7k tok/s at 256k)
+lil-bench_1.7.1,decode,1,0,325,+250/+6000,366.8,,,0,empty-ctx random prompt (SA-16 inactive)
+lil-bench_1.7.1,decode,1,65536,325,+250/+6000,343.6,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,1,131072,325,+250/+6000,315.5,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,8,0,325,+250/+6000,1254,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,8,65536,325,+250/+6000,1220,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,8,131072,325,+250/+6000,1224,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,16,0,325,+250/+6000,1762,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,16,65536,325,+250/+6000,1701,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,16,131072,325,+250/+6000,1718,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,32,0,325,+250/+6000,2330,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,32,65536,325,+250/+6000,2250,,,0,public unmodified lil-bench 1.7.1
+lil-bench_1.7.1,decode,32,131072,325,+250/+6000,2247,,,0,public unmodified lil-bench 1.7.1
+llm_decode_bench,pure_decode,1,0,325,+250/+6000,365.4,8.0,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,32,0,325,+250/+6000,2241.9,43.0,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,128,0,325,+250/+6000,5441.8,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,256,0,325,+250/+6000,7875.0,,,0,public script; ctx=0; 30s window
+llm_decode_bench,pure_decode,512,0,325,+250/+6000,10777.1,,,0,+1.0% vs v0.4.0 (10669.2)
+llm_decode_bench,pure_decode,1024,0,325,+250/+6000,13395.3,1240,,0,10.30 tok/s/W TDP cap (1300W)
+real_agent_ladder,ember_v0.4.1,1,multi_turn,325,+250/+6000,582.5,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,4,multi_turn,325,+250/+6000,1170.7,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,8,multi_turn,325,+250/+6000,1471.9,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,16,multi_turn,325,+250/+6000,1974.7,,,0,new 325W record
+real_agent_ladder,ember_v0.4.1,32,multi_turn,325,+250/+6000,2766.7,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,64,multi_turn,325,+250/+6000,4392.2,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,128,multi_turn,325,+250/+6000,6844.6,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,256,multi_turn,325,+250/+6000,9606.9,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,512,multi_turn,325,+250/+6000,11993.8,,,0,Two-Tier 180.0M KV + k4 Shadow ON
+real_agent_ladder,ember_v0.4.1,1024,multi_turn,325,+250/+6000,14670.7,,,0,warm pass 2; pass 1 = 14395.7
+real_agent_ladder,ember_v0.4.1_600w_warm,1,multi_turn,600,+250/+6000,595.2,,100.00,0,72 turns; 1745/1820W fleet avg/max; 71C max
+real_agent_ladder,ember_v0.4.1_600w_warm,4,multi_turn,600,+250/+6000,1235.8,,99.90,0,133 turns; 1864/1920W fleet avg/max; 71C max
+real_agent_ladder,ember_v0.4.1_600w_warm,8,multi_turn,600,+250/+6000,1574.4,,99.67,0,194 turns; 1844/1957W fleet avg/max; 73C max
+real_agent_ladder,ember_v0.4.1_600w_warm,16,multi_turn,600,+250/+6000,2127.8,,99.86,0,267 turns; 1896/1989W fleet avg/max; 77C max
+real_agent_ladder,ember_v0.4.1_600w_warm,32,multi_turn,600,+250/+6000,3245.0,,100.00,0,453 turns; 2025/2210W fleet avg/max; 78C max
+real_agent_ladder,ember_v0.4.1_600w_warm,64,multi_turn,600,+250/+6000,5313.0,,100.00,0,888 turns; 2118/2271W fleet avg/max; 82C max
+real_agent_ladder,ember_v0.4.1_600w_warm,128,multi_turn,600,+250/+6000,8272.7,,100.00,0,1432 turns; 2100/2294W fleet avg/max; 81C max
+real_agent_ladder,ember_v0.4.1_600w_warm,256,multi_turn,600,+250/+6000,11968.7,,100.00,0,2126 turns; 2009/2307W fleet avg/max; 79C max
+real_agent_ladder,ember_v0.4.1_600w_warm,512,multi_turn,600,+250/+6000,16098.5,,100.00,0,3035 turns; 1961/2279W fleet avg/max; 77C max
+real_agent_ladder,ember_v0.4.1_600w_warm,1024,multi_turn,600,+250/+6000,18554.6,,100.00,0,3940 turns; 1920/2258W fleet avg/max; 72C max

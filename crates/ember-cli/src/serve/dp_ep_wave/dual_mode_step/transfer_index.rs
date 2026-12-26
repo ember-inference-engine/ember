@@ -41,6 +41,16 @@ impl Hasher for FastIntHasher {
     }
 
     #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
     fn write_i64(&mut self, i: i64) {
         self.write_u64(i as u64);
     }
@@ -49,6 +59,8 @@ impl Hasher for FastIntHasher {
 pub(super) type FastIntBuildHasher = BuildHasherDefault<FastIntHasher>;
 pub(super) type FastU64Map<V> = HashMap<u64, V, FastIntBuildHasher>;
 pub(super) type FastSlotMap<V> = HashMap<i64, V, FastIntBuildHasher>;
+pub(super) type FastSlotSet = std::collections::HashSet<i64, FastIntBuildHasher>;
+pub(super) type FastI32Set = std::collections::HashSet<i32, FastIntBuildHasher>;
 
 #[inline]
 pub(super) fn fast_u64_map<V>(cap: usize) -> FastU64Map<V> {
@@ -388,7 +400,7 @@ pub(super) struct LivePhysicalSlotIndex {
     slot_lo: i64,
     dense_span: usize,
     dense: SmallBitset,
-    extra: Option<std::collections::HashSet<i64>>,
+    extra: Option<FastSlotSet>,
 }
 
 impl LivePhysicalSlotIndex {
@@ -407,7 +419,7 @@ impl LivePhysicalSlotIndex {
             0
         };
         let mut dense = SmallBitset::new(dense_span);
-        let mut extra: Option<std::collections::HashSet<i64>> = None;
+        let mut extra: Option<FastSlotSet> = None;
         let span_u64 = dense_span as u64;
         for entry in cached {
             if !entry.poisoned
@@ -420,7 +432,7 @@ impl LivePhysicalSlotIndex {
                     dense.set(rel as usize);
                 } else {
                     extra
-                        .get_or_insert_with(std::collections::HashSet::new)
+                        .get_or_insert_with(FastSlotSet::default)
                         .insert(entry.slot);
                 }
             }
@@ -456,7 +468,7 @@ pub(super) struct UniquePageScratch {
     pub(super) words: Vec<(u32, u64)>,
     pub(super) cur_gen: u32,
     small_streak: u32,
-    pub(super) overflow: std::collections::HashSet<i32>,
+    pub(super) overflow: FastI32Set,
 }
 
 impl UniquePageScratch {
@@ -465,7 +477,7 @@ impl UniquePageScratch {
             words: Vec::new(),
             cur_gen: 0,
             small_streak: 0,
-            overflow: std::collections::HashSet::new(),
+            overflow: FastI32Set::default(),
         }
     }
 
@@ -554,7 +566,7 @@ pub(in crate::serve::dp_ep_wave) fn unique_active_lane_pages(lives: &[lanes::Liv
                 .iter()
                 .filter(|l| !l.done && !l.host_return_pending())
                 .flat_map(|l| l.pages.iter().copied().filter(|&p| p >= 0))
-                .collect::<std::collections::HashSet<i32>>()
+                .collect::<FastI32Set>()
                 .len()
         }
     })
@@ -1066,7 +1078,7 @@ impl Serving {
     /// exist). Preserves leaves-first chain eviction order and never peels a
     /// Host-VMM child whose VRAM ancestor is pinned by an active or protected
     /// slot.
-    pub(in crate::serve::dp_ep_wave) fn evict_idle_vram_prefixes_until(
+    pub(in crate::serve) fn evict_idle_vram_prefixes_until(
         &mut self,
         want_vram_free: usize,
     ) -> usize {
@@ -1123,7 +1135,20 @@ impl Serving {
                     crate::serve::cache::reclaim_slot_presence(&self.cached, &evict_ctx, true, None)
                 {
                     for (&slot, node) in &mut slots {
-                        node.blocked = blocked.contains(slot);
+                        node.blocked |= blocked.contains(slot);
+                    }
+                }
+                if !self.phase1_source_hold.active_pages.is_empty() {
+                    for entry in &self.cached {
+                        let Some(lease) = entry.lease.as_ref() else {
+                            continue;
+                        };
+                        if !self.phase1_source_hold_overlaps_lease(lease) {
+                            continue;
+                        }
+                        if let Some(node) = slots.get_mut(&entry.slot) {
+                            node.blocked = true;
+                        }
                     }
                 }
             }
@@ -1194,7 +1219,9 @@ impl Serving {
     /// Allocate one physical KV page from this rank's `kv_pool` (evicting
     /// unpinned follower `peer_block_cache` pages first and then idle
     /// `SessionCache` prefixes on demand so warm caches never starve Narrow
-    /// mode), or return a synthetic ID when running without a paged pool.
+    /// mode), or return a synthetic ID in CPU-only unit tests (`session = None`).
+    /// Fails closed on a live CUDA session without `kv_pool` so synthetic IDs
+    /// can never alias static-slice KV pages.
     pub(super) fn alloc_rank_mirror_page(
         &mut self,
         fallback_next: &mut u32,
@@ -1216,8 +1243,8 @@ impl Serving {
             let pid = u32::try_from(lease.pages()[0]).context("KV page id overflows u32")?;
             Ok((pid, Some(lease)))
         } else {
-            let pid = *fallback_next;
-            *fallback_next = fallback_next.saturating_add(1);
+            let pid =
+                alloc_synthetic_mirror_page(self.rank, self.s.session.is_some(), fallback_next)?;
             Ok((pid, None))
         }
     }
@@ -1281,13 +1308,12 @@ impl Serving {
             return Ok(vec![self.alloc_rank_mirror_page_for_write(fallback_next)?]);
         }
         let Some(pool) = self.kv_pool.clone() else {
-            let mut out = Vec::with_capacity(count);
-            for _ in 0..count {
-                let pid = *fallback_next;
-                *fallback_next = fallback_next.saturating_add(1);
-                out.push((pid, None));
-            }
-            return Ok(out);
+            return alloc_synthetic_mirror_pages(
+                self.rank,
+                self.s.session.is_some(),
+                count,
+                fallback_next,
+            );
         };
         let is_vmm = pool.has_host_vmm_tier();
         let free_now = |p: &ember_core::PagePool| {
@@ -1613,6 +1639,133 @@ fn cached_entry_owns_page_hint(entry: &CachedPrefix, pid: u32, pos_hint: Option<
     }
 }
 
+/// Dense bitset / sorted-slice probe over `phase1_source_hold.active_pages`
+/// eliminating the O(|cached| × |active_pages| × |entry.pages|) nested scan in
+/// [`Serving::arm_phase1_source_hold`] while preserving exact equivalence with
+/// `entry.lease` + `CachedPrefix::owns_page` across all `i32`/`u32`/`i64` ranges.
+pub(super) enum Phase1ActivePageProbe {
+    InlineBitset {
+        min: u32,
+        max: u32,
+        words: [u64; INLINE_BITSET_WORDS],
+    },
+    HeapBitset {
+        min: u32,
+        max: u32,
+        words: Vec<u64>,
+    },
+    Sorted {
+        min: u32,
+        max: u32,
+        sorted: Vec<u32>,
+    },
+}
+
+impl Phase1ActivePageProbe {
+    const INLINE_SPAN: u64 = (INLINE_BITSET_WORDS * 64) as u64;
+    const HEAP_SPAN: u64 = TRANSFER_ALIAS_PAGE_DENSE_LIMIT as u64;
+
+    pub(super) fn from_set(active: &std::collections::HashSet<u32>, min: u32, max: u32) -> Self {
+        debug_assert!(!active.is_empty() && min <= max);
+        let span = u64::from(max) - u64::from(min) + 1;
+        if span <= Self::INLINE_SPAN {
+            let mut words = [0u64; INLINE_BITSET_WORDS];
+            for &pid in active {
+                let off = (pid - min) as usize;
+                words[off >> 6] |= 1u64 << (off & 63);
+            }
+            return Self::InlineBitset { min, max, words };
+        }
+        if span <= Self::HEAP_SPAN {
+            let mut words = vec![0u64; (span as usize).div_ceil(64)];
+            for &pid in active {
+                let off = (pid - min) as usize;
+                words[off >> 6] |= 1u64 << (off & 63);
+            }
+            return Self::HeapBitset { min, max, words };
+        }
+        let mut sorted: Vec<u32> = active.iter().copied().collect();
+        sorted.sort_unstable();
+        Self::Sorted { min, max, sorted }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, pid: u32) -> bool {
+        match self {
+            Self::InlineBitset { min, max, words } => {
+                if pid < *min || pid > *max {
+                    return false;
+                }
+                let off = (pid - *min) as usize;
+                (words[off >> 6] & (1u64 << (off & 63))) != 0
+            }
+            Self::HeapBitset { min, max, words } => {
+                if pid < *min || pid > *max {
+                    return false;
+                }
+                let off = (pid - *min) as usize;
+                (words[off >> 6] & (1u64 << (off & 63))) != 0
+            }
+            Self::Sorted { min, max, sorted } => {
+                pid >= *min && pid <= *max && sorted.binary_search(&pid).is_ok()
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn intersects_i64_range(&self, base: i64, count: usize) -> bool {
+        let end = base.saturating_add(count as i64);
+        if base >= end {
+            return false;
+        }
+        let (min, max) = match *self {
+            Self::InlineBitset { min, max, .. }
+            | Self::HeapBitset { min, max, .. }
+            | Self::Sorted { min, max, .. } => (min, max),
+        };
+        if end <= i64::from(min) || base > i64::from(max) {
+            return false;
+        }
+        let lo = base.max(i64::from(min)) as u32;
+        let hi_incl = (end - 1).min(i64::from(max)) as u32;
+        match self {
+            Self::InlineBitset { min, words, .. } => {
+                let start_off = (lo - *min) as usize;
+                let end_off = (hi_incl - *min) as usize + 1;
+                bitset_any_set_in_range(words, start_off, end_off)
+            }
+            Self::HeapBitset { min, words, .. } => {
+                let start_off = (lo - *min) as usize;
+                let end_off = (hi_incl - *min) as usize + 1;
+                bitset_any_set_in_range(words, start_off, end_off)
+            }
+            Self::Sorted { sorted, .. } => {
+                let pos = sorted.partition_point(|&pid| pid < lo);
+                sorted.get(pos).is_some_and(|&pid| pid <= hi_incl)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn overlaps_entry(&self, entry: &CachedPrefix) -> bool {
+        if entry.lease.as_ref().is_some_and(|l| {
+            l.pages()
+                .iter()
+                .any(|&p| u32::try_from(p).is_ok_and(|pid| self.contains(pid)))
+        }) {
+            return true;
+        }
+        if entry.pages.is_empty() {
+            self.intersects_i64_range(entry.page_base, entry.stored_pages)
+        } else {
+            // For every `pid: u32`, `entry.owns_page(i64::from(pid))` checks
+            // `entry.pages.contains(&(pid as i32))`; `i32 <-> u32` bit-cast is
+            // bijective, so `p == (pid as i32)` iff `(p as u32) == pid`.
+            entry.pages.iter().any(|&p| self.contains(p as u32))
+        }
+    }
+}
+
 impl Serving {
     /// Arm owner-rank source-page protection for every physical KV page on
     /// `self.rank` referenced by `plan.phase1_page_copies`, pinning any
@@ -1624,28 +1777,27 @@ impl Serving {
             self.release_phase1_source_hold();
         }
         let my_rank = self.rank;
-        let mut active_pages = std::collections::HashSet::new();
+        let mut active_pages = std::mem::take(&mut self.phase1_source_hold.active_pages);
+        active_pages.clear();
+        let mut min_pid = u32::MAX;
+        let mut max_pid = 0u32;
         for copy in &plan.phase1_page_copies {
             if copy.src_rank == my_rank {
-                active_pages.insert(copy.src_page_id);
+                let pid = copy.src_page_id;
+                if active_pages.insert(pid) {
+                    min_pid = min_pid.min(pid);
+                    max_pid = max_pid.max(pid);
+                }
             }
         }
         if active_pages.is_empty() {
+            self.phase1_source_hold.active_pages = active_pages;
             return;
         }
+        let probe = Phase1ActivePageProbe::from_set(&active_pages, min_pid, max_pid);
         let mut pinned_seqs = Vec::new();
         for idx in 0..self.cached.len() {
-            let overlaps = {
-                let entry = &self.cached[idx];
-                entry.lease.as_ref().is_some_and(|l| {
-                    l.pages()
-                        .iter()
-                        .any(|&p| u32::try_from(p).is_ok_and(|pid| active_pages.contains(&pid)))
-                }) || active_pages
-                    .iter()
-                    .any(|&pid| entry.owns_page(i64::from(pid)))
-            };
-            if overlaps {
+            if probe.overlaps_entry(&self.cached[idx]) {
                 let seq = self.cached[idx].seq;
                 self.cached
                     .mutate_metadata_at(idx, &mut self.resident_chain_index, |entry| {
@@ -1672,9 +1824,23 @@ impl Serving {
         let pinned_seqs = std::mem::take(&mut self.phase1_source_hold.pinned_seqs);
         if !pinned_seqs.is_empty() {
             let mut remaining = pinned_seqs.len();
-            let seq_set: std::collections::HashSet<u64> = pinned_seqs.into_iter().collect();
+            let seq_set = if pinned_seqs.len() <= 8 {
+                None
+            } else {
+                let mut set = std::collections::HashSet::with_capacity_and_hasher(
+                    pinned_seqs.len(),
+                    FastIntBuildHasher::default(),
+                );
+                set.extend(pinned_seqs.iter().copied());
+                Some(set)
+            };
             for idx in 0..self.cached.len() {
-                if seq_set.contains(&self.cached[idx].seq) {
+                let seq = self.cached[idx].seq;
+                let matched = match seq_set.as_ref() {
+                    Some(set) => set.contains(&seq),
+                    None => pinned_seqs.contains(&seq),
+                };
+                if matched {
                     self.cached
                         .mutate_metadata_at(idx, &mut self.resident_chain_index, |entry| {
                             release_readers_n(entry, 1);
@@ -1840,6 +2006,43 @@ fn release_readers_n(entry: &mut CachedPrefix, count: usize) {
     }
 }
 
+/// Allocate one synthetic mirror KV page ID for CPU-only unit tests
+/// (`has_session == false`), failing closed on a live CUDA session so
+/// synthetic IDs can never alias static-slice KV pages.
+fn alloc_synthetic_mirror_page(
+    rank: usize,
+    has_session: bool,
+    fallback_next: &mut u32,
+) -> Result<u32> {
+    if has_session {
+        anyhow::bail!("rank {rank} cannot allocate live mirror KV page without a paged kv_pool");
+    }
+    let pid = *fallback_next;
+    *fallback_next = fallback_next.saturating_add(1);
+    Ok(pid)
+}
+
+/// Batch version of [`alloc_synthetic_mirror_page`].
+fn alloc_synthetic_mirror_pages(
+    rank: usize,
+    has_session: bool,
+    count: usize,
+    fallback_next: &mut u32,
+) -> Result<Vec<(u32, Option<ember_core::PageLease>)>> {
+    if has_session {
+        anyhow::bail!(
+            "rank {rank} cannot allocate {count} live mirror KV pages without a paged kv_pool"
+        );
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pid = *fallback_next;
+        *fallback_next = fallback_next.saturating_add(1);
+        out.push((pid, None));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod zero_refusal_tests {
     use super::*;
@@ -1977,5 +2180,46 @@ mod zero_refusal_tests {
         assert!(vmm.cached.iter().any(|e| e.slot == 20));
         drop(vl0);
         drop(vbatch);
+    }
+
+    #[test]
+    fn non_pooled_live_session_mirror_fallback_fails_closed_and_locks_wide_only() {
+        let mut next = 100u32;
+        assert!(
+            alloc_synthetic_mirror_page(0, true, &mut next).is_err(),
+            "live GPU session without kv_pool must never mint synthetic mirror page IDs"
+        );
+        assert_eq!(next, 100);
+        assert!(
+            alloc_synthetic_mirror_pages(1, true, 4, &mut next).is_err(),
+            "live GPU session without kv_pool must never mint synthetic batch mirror page IDs"
+        );
+        assert_eq!(next, 100);
+
+        // CPU-only unit tests (`has_session = false`) retain synthetic IDs.
+        assert_eq!(
+            alloc_synthetic_mirror_page(0, false, &mut next).unwrap(),
+            100
+        );
+        let batch = alloc_synthetic_mirror_pages(0, false, 3, &mut next).unwrap();
+        assert_eq!(
+            batch.iter().map(|&(p, _)| p).collect::<Vec<_>>(),
+            vec![101, 102, 103]
+        );
+        assert_eq!(next, 104);
+
+        // Locking DualModeWorldState to Wide-only holds across idle resets.
+        let dm = crate::dual_mode::runtime::DualModeWorldState::new(
+            crate::dual_mode::DualModePolicy::for_narrow_lanes(4, 16),
+        );
+        assert_eq!(dm.active_mode(), crate::dual_mode::ExecutionMode::Narrow);
+        dm.lock_wide_only();
+        assert_eq!(dm.active_mode(), crate::dual_mode::ExecutionMode::Wide);
+        dm.reset_to_narrow_on_idle();
+        assert_eq!(
+            dm.active_mode(),
+            crate::dual_mode::ExecutionMode::Wide,
+            "wide-only lock must survive reset_to_narrow_on_idle on non-pooled live GPU boots"
+        );
     }
 }

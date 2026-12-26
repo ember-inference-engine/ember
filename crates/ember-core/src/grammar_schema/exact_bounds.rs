@@ -2031,6 +2031,38 @@ pub fn validate_raw_request_schema_bounds(
     Ok(())
 }
 
+/// Validate exact raw decimal numeric bounds for every branch's `tools` schema
+/// carried in a `POST /v1/continuations/{id}/fork` body.
+///
+/// Fast-paths without scanning `raw_body` when no branch in `body["branches"]`
+/// carries a numeric bound keyword.
+pub fn validate_raw_continuation_fork_schema_bounds(
+    body: &Value,
+    raw_body: &[u8],
+) -> Result<(), SchemaRefusal> {
+    let Some(branches) = body.get("branches").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if !branches.iter().any(request_has_any_numeric_bound) {
+        return Ok(());
+    }
+    let Ok(raw_text) = simd::fast_from_utf8(raw_body) else {
+        return Ok(());
+    };
+    let Some([Some(branches_raw)]) = extract_object_fields(raw_text, ["branches"]) else {
+        return Ok(());
+    };
+    let Some(raw_branches) = raw_json_array_elements(branches_raw) else {
+        return Ok(());
+    };
+    for (idx, branch_raw) in raw_branches.into_iter().enumerate() {
+        if let Some(branch_val) = branches.get(idx) {
+            validate_raw_request_schema_bounds(branch_val, branch_raw.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod review_notes_tests {
     use super::*;
@@ -2114,5 +2146,19 @@ mod review_notes_tests {
         assert!(raw_json_matches_value(bad_raw, &matched_val));
         let err_matched = check_raw_schema_slice(bad_raw, Some(&matched_val)).unwrap_err();
         assert_eq!(err_matched.to_string(), expected_err.to_string());
+    }
+
+    #[test]
+    fn validate_raw_continuation_fork_schema_bounds_catches_invalid_branch_tools() {
+        let ok_raw = r#"{"branches":[{"messages":[{"role":"user","content":"a"}]},{"messages":[{"role":"user","content":"b"}],"tools":[{"type":"function","function":{"name":"ok","parameters":{"type":"object","properties":{"x":{"type":"integer","minimum":1,"maximum":10}}}}}]}]}"#;
+        let ok_val: Value = serde_json::from_str(ok_raw).unwrap();
+        validate_raw_continuation_fork_schema_bounds(&ok_val, ok_raw.as_bytes())
+            .expect("valid fork branch bounds pass");
+
+        let bad_raw = r#"{"branches":[{"messages":[{"role":"user","content":"a"}]},{"messages":[{"role":"user","content":"b"}],"tools":[{"type":"function","function":{"name":"calc","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1000000000000000000001,"maximum":1000000000000000000000}}}}}]}]}"#;
+        let bad_val: Value = serde_json::from_str(bad_raw).unwrap();
+        let err = validate_raw_continuation_fork_schema_bounds(&bad_val, bad_raw.as_bytes())
+            .expect_err("inverted exact decimal branch tool bounds must fail");
+        assert_eq!(err.path, "#/properties/x/minimum");
     }
 }

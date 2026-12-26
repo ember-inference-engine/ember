@@ -1233,3 +1233,306 @@ fn phase1_source_hold_defers_abandoned_lane_lease_until_release() {
     serving.release_phase1_source_hold();
     assert_eq!(pool.free_pages(), free_before + 3);
 }
+
+#[test]
+fn phase1_active_page_probe_matches_legacy_oracle_across_all_tiers_and_boundaries() {
+    use super::transfer_index::Phase1ActivePageProbe;
+    use std::collections::HashSet;
+
+    fn legacy_overlaps(active: &HashSet<u32>, entry: &CachedPrefix) -> bool {
+        entry.lease.as_ref().is_some_and(|l| {
+            l.pages()
+                .iter()
+                .any(|&p| u32::try_from(p).is_ok_and(|pid| active.contains(&pid)))
+        }) || active.iter().any(|&pid| entry.owns_page(i64::from(pid)))
+    }
+
+    fn make_probe_entry(
+        page_base: i64,
+        stored_pages: usize,
+        pages: Vec<i32>,
+        lease: Option<ember_core::PageLease>,
+    ) -> CachedPrefix {
+        CachedPrefix {
+            key: PackageIdentity::new(PrefixIdentity {
+                tokens: vec![1, 2, 3, 4].into(),
+                render: RenderIdentity {
+                    style: 0,
+                    thinking: false,
+                },
+                images: Vec::new(),
+                page_tokens: 16,
+            }),
+            slot: 0,
+            page_base,
+            pages,
+            lease,
+            stored_pages,
+            page_count: stored_pages,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            writer: None,
+            seq: 1,
+            last_used: 1,
+            last_active_ms: 0,
+            arm: StateArm::Speculative,
+            chain: None,
+            link: None,
+        }
+    }
+
+    let pool = PagePool::new(16);
+    let lease_5_6 = {
+        let _skip = pool.lease(5).expect("skip 0..5");
+        pool.lease(2).expect("lease 5..7")
+    };
+
+    let tiers: [(&str, Vec<u32>); 3] = [
+        ("inline_bitset", vec![5, 64, 65, 4_000]),
+        ("heap_bitset", vec![10, 50_000, 100_000, 200_000]),
+        ("sorted_sparse", vec![0, 500_000, u32::MAX - 1, u32::MAX]),
+    ];
+
+    for (tier_name, pids) in tiers {
+        let active: HashSet<u32> = pids.iter().copied().collect();
+        let min_pid = *pids.iter().min().unwrap();
+        let max_pid = *pids.iter().max().unwrap();
+        let probe = Phase1ActivePageProbe::from_set(&active, min_pid, max_pid);
+        match tier_name {
+            "inline_bitset" => assert!(matches!(probe, Phase1ActivePageProbe::InlineBitset { .. })),
+            "heap_bitset" => assert!(matches!(probe, Phase1ActivePageProbe::HeapBitset { .. })),
+            "sorted_sparse" => assert!(matches!(probe, Phase1ActivePageProbe::Sorted { .. })),
+            _ => unreachable!(),
+        }
+
+        // Contiguous range cases (empty `entry.pages`).
+        let range_cases: Vec<(i64, usize)> = vec![
+            (0, 0),
+            (-10, 5),
+            (-5, 6),
+            (-5, 11),
+            (0, 1),
+            (0, 5),
+            (4, 2),
+            (5, 1),
+            (6, 58),
+            (63, 2),
+            (64, 1),
+            (66, 3_934),
+            (3_999, 2),
+            (4_000, 1),
+            (4_001, 10),
+            (9, 2),
+            (11, 49_989),
+            (49_999, 2),
+            (199_999, 2),
+            (200_001, 100),
+            (499_999, 2),
+            (500_001, 100),
+            (i64::from(u32::MAX) - 2, 1),
+            (i64::from(u32::MAX) - 1, 1),
+            (i64::from(u32::MAX), 1),
+            (i64::from(u32::MAX) + 1, 10),
+            (i64::MAX - 2, 10),
+        ];
+        for (base, stored) in range_cases {
+            let entry = make_probe_entry(base, stored, Vec::new(), None);
+            assert_eq!(
+                probe.overlaps_entry(&entry),
+                legacy_overlaps(&active, &entry),
+                "tier={tier_name} range=({base}, {stored})"
+            );
+        }
+
+        // Explicit `entry.pages` cases (including 0, boundary hits, misses, and negative i32 bit patterns).
+        let page_vec_cases: Vec<Vec<i32>> = vec![
+            vec![0],
+            vec![4, 6, 63, 66],
+            vec![5],
+            vec![65],
+            vec![4_000],
+            vec![50_000],
+            vec![200_000],
+            vec![500_000],
+            vec![-1],
+            vec![-2],
+            vec![-3, 123_456],
+            vec![i32::MAX],
+        ];
+        for pages in page_vec_cases {
+            let entry = make_probe_entry(0, pages.len(), pages.clone(), None);
+            assert_eq!(
+                probe.overlaps_entry(&entry),
+                legacy_overlaps(&active, &entry),
+                "tier={tier_name} pages={pages:?}"
+            );
+        }
+
+        // Lease-only overlap with disjoint `entry.pages`.
+        let lease_clone = pool.lease(1).expect("disjoint lease");
+        let entry_disjoint_lease = make_probe_entry(0, 1, vec![999_999], Some(lease_clone));
+        assert_eq!(
+            probe.overlaps_entry(&entry_disjoint_lease),
+            legacy_overlaps(&active, &entry_disjoint_lease),
+            "tier={tier_name} disjoint lease"
+        );
+    }
+
+    // Lease overlap (`pages=[5, 6]`) when `entry.pages` does not contain 5 or 6.
+    let active: HashSet<u32> = [5u32].into_iter().collect();
+    let probe = Phase1ActivePageProbe::from_set(&active, 5, 5);
+    let lease_only = make_probe_entry(0, 1, vec![999], Some(lease_5_6));
+    assert!(probe.overlaps_entry(&lease_only));
+    assert_eq!(
+        probe.overlaps_entry(&lease_only),
+        legacy_overlaps(&active, &lease_only)
+    );
+}
+
+#[test]
+fn arm_and_release_phase1_source_hold_inline_and_fast_hash_paths() {
+    let world = make_two_rank_world();
+    let pool = PagePool::new(512);
+    let mut serving = make_serving(0, &world, pool.clone());
+
+    // Populate 256 cached entries: 128 explicit-page entries + 128 contiguous-range entries.
+    let mut leases_pages: Vec<u32> = Vec::new();
+    for i in 0..128usize {
+        let lease = pool.lease(1).expect("entry lease");
+        let pid = lease.pages()[0] as u32;
+        leases_pages.push(pid);
+        let entry = make_cached_entry(10 + i as i64, lease, (i + 1) as u64);
+        serving.cached.push_back(entry);
+    }
+    for i in 0..128usize {
+        let base = 10_000 + (i as i64) * 4;
+        let mut entry = make_cached_entry(
+            200 + i as i64,
+            pool.lease(1).expect("range placeholder lease"),
+            (129 + i) as u64,
+        );
+        entry.lease = None;
+        entry.pages.clear();
+        entry.page_base = base;
+        entry.stored_pages = 4;
+        serving.cached.push_back(entry);
+    }
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, 16);
+
+    let empty: [BTreeSet<BlockDigest>; 2] = [BTreeSet::new(), BTreeSet::new()];
+    let geom = TransferGeometry {
+        page_tokens: 16,
+        ..TransferGeometry::default()
+    };
+
+    // Pre-pin one entry (`seq == 4`) with an active reader to also verify
+    // `shared_readers` `0 -> 1 -> 0` preservation alongside idle `in_use` pins.
+    serving
+        .cached
+        .mutate_metadata_at(3, &mut serving.resident_chain_index, |e| e.claim_reader());
+
+    // Case 1: 4 overlapping entries (<= 8 inline release path: 2 explicit + 2 contiguous range).
+    let small_pages = vec![leases_pages[3], leases_pages[77], 10_008, 10_202];
+    let snap_small = WideLaneSnapshot {
+        lane_id: dual_mode_lane_id(0, 1),
+        owner_rank: 0,
+        owner_slot: 0,
+        consumed_tokens: 64,
+        pending_token: Some(1),
+        penalties_active: false,
+        block_digests: (0..4).map(|k| test_digest(k + 1)).collect(),
+        page_ids: small_pages,
+    };
+    let plan_small = plan_wide_to_narrow(
+        std::slice::from_ref(&snap_small),
+        2,
+        &empty,
+        &[512, 512],
+        8,
+        geom,
+    )
+    .expect("small phase1 plan");
+    serving.arm_phase1_source_hold(&plan_small);
+    assert_eq!(serving.phase1_source_hold.pinned_seqs.len(), 4);
+    let expected_small = [4u64, 78, 131, 179];
+    for entry in &serving.cached {
+        let want_pinned = expected_small.contains(&entry.seq);
+        assert_eq!(
+            entry.in_use, want_pinned,
+            "small arm in_use mismatch on seq={}",
+            entry.seq
+        );
+        let want_shared = u32::from(entry.seq == 4);
+        assert_eq!(
+            entry.shared_readers, want_shared,
+            "small arm shared_readers mismatch on seq={}",
+            entry.seq
+        );
+    }
+    serving.release_phase1_source_hold();
+    for entry in &serving.cached {
+        assert_eq!(
+            entry.in_use,
+            entry.seq == 4,
+            "small release in_use mismatch on seq={}",
+            entry.seq
+        );
+        assert_eq!(entry.shared_readers, 0);
+    }
+    serving
+        .cached
+        .mutate_metadata_at(3, &mut serving.resident_chain_index, |e| e.release_reader());
+    assert!(!serving.cached[3].in_use);
+
+    // Case 2: 16 overlapping entries (> 8 FastIntBuildHasher release path: 8 explicit + 8 contiguous).
+    let mut wide_pages = Vec::with_capacity(16);
+    let mut expected_wide = Vec::with_capacity(16);
+    for k in 0..8usize {
+        wide_pages.push(leases_pages[k * 10]);
+        expected_wide.push((k * 10 + 1) as u64);
+        wide_pages.push(10_000 + (k as u32 * 10) * 4 + 2);
+        expected_wide.push((129 + k * 10) as u64);
+    }
+    let snap_wide = WideLaneSnapshot {
+        lane_id: dual_mode_lane_id(0, 2),
+        owner_rank: 0,
+        owner_slot: 1,
+        consumed_tokens: 256,
+        pending_token: Some(1),
+        penalties_active: false,
+        block_digests: (0..16).map(|k| test_digest(k + 20)).collect(),
+        page_ids: wide_pages,
+    };
+    let plan_wide = plan_wide_to_narrow(
+        std::slice::from_ref(&snap_wide),
+        2,
+        &empty,
+        &[512, 512],
+        8,
+        geom,
+    )
+    .expect("wide phase1 plan");
+    serving.arm_phase1_source_hold(&plan_wide);
+    assert_eq!(serving.phase1_source_hold.pinned_seqs.len(), 16);
+    for entry in &serving.cached {
+        let want_pinned = expected_wide.contains(&entry.seq);
+        assert_eq!(
+            entry.in_use, want_pinned,
+            "wide arm in_use mismatch on seq={}",
+            entry.seq
+        );
+        assert_eq!(entry.shared_readers, 0);
+    }
+    serving.release_phase1_source_hold();
+    assert!(serving
+        .cached
+        .iter()
+        .all(|e| !e.in_use && e.shared_readers == 0));
+    assert!(!serving.phase1_source_hold.is_active());
+}

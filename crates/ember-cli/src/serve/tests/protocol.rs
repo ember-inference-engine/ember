@@ -371,6 +371,7 @@ pub(crate) fn test_live(conn: NetConn) -> Live {
         had_images: false,
         vision_feature_lease: None,
         sharded_kv_active: false,
+        priority: RequestPriority::Normal,
         failure_bundle: None,
     }
 }

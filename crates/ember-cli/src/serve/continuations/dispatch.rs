@@ -18,7 +18,7 @@ pub(crate) enum Dispatch {
 pub(crate) struct Reads {
     authority: OnceLock<Weak<ContinuationStore>>,
     next: AtomicU64,
-    live: Mutex<HashMap<u64, Weak<Read>>>,
+    live: Mutex<HashMap<u64, Weak<Read>, crate::serve::SlotBuildHasher>>,
 }
 
 #[derive(Clone)]

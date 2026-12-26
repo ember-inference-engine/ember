@@ -160,6 +160,7 @@ pub(super) struct MetricsSnapshot {
     vmm_tier: std::sync::OnceLock<Arc<crate::session::vmm_controller::VmmTierMetrics>>,
     host_tier: std::sync::OnceLock<Arc<super::host_tier::HostTierMetrics>>,
     host_cache: std::sync::OnceLock<super::host_cache_metrics::HostCacheMetricsHandles>,
+    gpu_telemetry: std::sync::OnceLock<super::gpu_telemetry::GpuTelemetryHandle>,
     telemetry: std::sync::OnceLock<Arc<super::replies::HealthTelemetry>>,
 }
 
@@ -185,6 +186,12 @@ impl MetricsSnapshot {
         handles: super::host_cache_metrics::HostCacheMetricsHandles,
     ) {
         let _ = self.host_cache.set(handles);
+    }
+    /// Attach the live NVML GPU telemetry handle once at boot so `/metrics`
+    /// scrapes include TTL-cached `ember_gpu_*` hardware gauges without
+    /// touching the dispatch loop or any CUDA stream.
+    pub(super) fn attach_gpu_telemetry(&self, handle: super::gpu_telemetry::GpuTelemetryHandle) {
+        let _ = self.gpu_telemetry.set(handle);
     }
     /// Attach the live area-02 telemetry handles once at boot so `/health`
     /// reports the shared counters without a dispatch-thread round trip.
@@ -342,6 +349,10 @@ impl MetricsSnapshot {
             .host_cache
             .get()
             .map(super::host_cache_metrics::HostCacheMetricsHandles::snapshot);
+        let gpu_snap = self
+            .gpu_telemetry
+            .get()
+            .and_then(super::gpu_telemetry::GpuTelemetryHandle::snapshot);
         let miss = {
             let guard = match self.rendered.read() {
                 Ok(slot) => slot,
@@ -356,6 +367,7 @@ impl MetricsSnapshot {
                         vmm_snap,
                         host_tier_snap,
                         host_snap,
+                        gpu_snap.as_ref(),
                     ));
                 }
                 SnapshotEntry::Deferred {
@@ -377,6 +389,7 @@ impl MetricsSnapshot {
                                 vmm_snap,
                                 host_tier_snap,
                                 host_snap,
+                                gpu_snap.as_ref(),
                             )));
                         }
                     } else if let Some((_, _, base)) = text
@@ -389,6 +402,7 @@ impl MetricsSnapshot {
                             vmm_snap,
                             host_tier_snap,
                             host_snap,
+                            gpu_snap.as_ref(),
                         )));
                     }
                     (*generation, live_sig, Arc::clone(input))
@@ -429,6 +443,7 @@ impl MetricsSnapshot {
                 vmm_snap,
                 host_tier_snap,
                 host_snap,
+                gpu_snap.as_ref(),
             )))
         } else {
             Some(Ok(append_live_text_owned(
@@ -437,11 +452,13 @@ impl MetricsSnapshot {
                 vmm_snap,
                 host_tier_snap,
                 host_snap,
+                gpu_snap.as_ref(),
             )))
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_prerendered_scrape(
     rendered: &RenderedMetrics,
     json: bool,
@@ -449,9 +466,14 @@ fn render_prerendered_scrape(
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
     host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
     host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
+    gpu_snap: Option<&super::gpu_telemetry::GpuTelemetrySnapshot>,
 ) -> std::result::Result<String, String> {
     if json {
-        if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none()
+        if !resident.active
+            && vmm_snap.is_none()
+            && host_tier_snap.is_none()
+            && host_snap.is_none()
+            && gpu_snap.is_none()
         {
             // Validate the pre-rendered JSON without allocating a Value tree
             // when no live append rewrites it: a broken snapshot must still
@@ -474,11 +496,15 @@ fn render_prerendered_scrape(
         if let Some(host) = host_snap {
             super::host_cache_metrics::insert_host_cache_metrics_json(&mut value, host);
         }
+        if let Some(gpu) = gpu_snap {
+            super::gpu_telemetry::insert_gpu_telemetry_json(&mut value, gpu);
+        }
         Ok(value.to_string())
     } else if !resident.active
         && vmm_snap.is_none()
         && host_tier_snap.is_none()
         && host_snap.is_none()
+        && gpu_snap.is_none()
     {
         Ok(rendered.text.clone())
     } else {
@@ -488,6 +514,7 @@ fn render_prerendered_scrape(
             vmm_snap,
             host_tier_snap,
             host_snap,
+            gpu_snap,
         ))
     }
 }
@@ -498,8 +525,14 @@ fn append_live_text_str(
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
     host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
     host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
+    gpu_snap: Option<&super::gpu_telemetry::GpuTelemetrySnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
+    if !resident.active
+        && vmm_snap.is_none()
+        && host_tier_snap.is_none()
+        && host_snap.is_none()
+        && gpu_snap.is_none()
+    {
         return base.to_owned();
     }
     let mut text = String::with_capacity(base.len() + 2560);
@@ -516,6 +549,9 @@ fn append_live_text_str(
     if let Some(host) = host_snap {
         super::host_cache_metrics::append_host_cache_metrics_text(&mut text, host);
     }
+    if let Some(gpu) = gpu_snap {
+        super::gpu_telemetry::append_gpu_telemetry_text(&mut text, gpu);
+    }
     text
 }
 
@@ -525,6 +561,7 @@ fn append_live_text_owned(
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
     host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
     host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
+    gpu_snap: Option<&super::gpu_telemetry::GpuTelemetrySnapshot>,
 ) -> String {
     if resident.active {
         crate::engram_resident::append_text(&mut base, resident);
@@ -538,6 +575,9 @@ fn append_live_text_owned(
     if let Some(host) = host_snap {
         super::host_cache_metrics::append_host_cache_metrics_text(&mut base, host);
     }
+    if let Some(gpu) = gpu_snap {
+        super::gpu_telemetry::append_gpu_telemetry_text(&mut base, gpu);
+    }
     base
 }
 
@@ -547,8 +587,14 @@ fn append_live_json_str(
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
     host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
     host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
+    gpu_snap: Option<&super::gpu_telemetry::GpuTelemetrySnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
+    if !resident.active
+        && vmm_snap.is_none()
+        && host_tier_snap.is_none()
+        && host_snap.is_none()
+        && gpu_snap.is_none()
+    {
         return base.to_owned();
     }
     if let Some(prefix) = base.strip_suffix('}') {
@@ -581,6 +627,10 @@ fn append_live_json_str(
                 has_existing,
                 host,
             );
+            has_existing = true;
+        }
+        if let Some(gpu) = gpu_snap {
+            super::gpu_telemetry::append_gpu_telemetry_json_fields(&mut out, has_existing, gpu);
         }
         out.push('}');
         return out;
@@ -594,8 +644,14 @@ fn append_live_json_owned(
     vmm_snap: Option<crate::session::vmm_controller::VmmTierMetricsSnapshot>,
     host_tier_snap: Option<super::host_tier::HostTierMetricsSnapshot>,
     host_snap: Option<super::host_cache_metrics::HostCacheMetricsSnapshot>,
+    gpu_snap: Option<&super::gpu_telemetry::GpuTelemetrySnapshot>,
 ) -> String {
-    if !resident.active && vmm_snap.is_none() && host_tier_snap.is_none() && host_snap.is_none() {
+    if !resident.active
+        && vmm_snap.is_none()
+        && host_tier_snap.is_none()
+        && host_snap.is_none()
+        && gpu_snap.is_none()
+    {
         return base;
     }
     if base.ends_with('}') {
@@ -627,6 +683,10 @@ fn append_live_json_owned(
                 has_existing,
                 host,
             );
+            has_existing = true;
+        }
+        if let Some(gpu) = gpu_snap {
+            super::gpu_telemetry::append_gpu_telemetry_json_fields(&mut base, has_existing, gpu);
         }
         base.push('}');
     }

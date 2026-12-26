@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod staging_copy;
 mod structured;
 
+pub(crate) use self::structured::ForcedDraftExtension;
 use self::structured::{
     cached_structured_vocab, StructuredMaskState, StructuredVocab, ToolsOrStructuredState,
 };
@@ -362,6 +363,14 @@ impl MaskLane {
         self.sa_base_unconstrained() || self.sa_value_stops_only_headroom().is_some()
     }
 
+    /// True when this lane is an active structured-output (`response_format` or
+    /// `tools + response_format`) lane eligible for zero-cost `llguidance`
+    /// grammar-forced speculative draft extraction beyond Phase-1 proposals.
+    #[inline]
+    pub(in crate::serve) fn may_allow_forced_draft(&self) -> bool {
+        !self.retired && self.is_structured()
+    }
+
     /// Conservative pre-launch SA eligibility check before Phase-1 shadow
     /// `catch_up`: returns `true` when the lane is retired, has uncommitted
     /// tokens that may transition into an SA-eligible state during shadow
@@ -695,6 +704,95 @@ impl MaskLane {
                 svocab,
                 &self.stop_ids,
                 drafts,
+                out,
+                words,
+            ),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_draft_masks_with_forced_ext_inplace(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
+        match &mut self.mode {
+            MaskMode::Dsml(dsml) => vocab
+                .prepare_draft_masks(
+                    &dsml.parser,
+                    &dsml.undecoded,
+                    &self.stop_ids,
+                    drafts,
+                    out,
+                    words,
+                )
+                .map(|rows| (rows, ForcedDraftExtension::default()))
+                .map_err(|error| anyhow::anyhow!("{}", error.message)),
+            MaskMode::Structured(s) => s.prepare_draft_masks_with_forced_ext_inplace(
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                max_ext,
+                out,
+                words,
+            ),
+            MaskMode::ToolsOrStructured(t) => t.prepare_draft_masks_with_forced_ext_inplace(
+                vocab,
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                max_ext,
+                out,
+                words,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_draft_masks_with_forced_ext_shared(
+        &self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
+        match &self.mode {
+            MaskMode::Dsml(dsml) => vocab
+                .prepare_draft_masks(
+                    &dsml.parser,
+                    &dsml.undecoded,
+                    &self.stop_ids,
+                    drafts,
+                    out,
+                    words,
+                )
+                .map(|rows| (rows, ForcedDraftExtension::default()))
+                .map_err(|error| anyhow::anyhow!("{}", error.message)),
+            MaskMode::Structured(s) => s.prepare_draft_masks_with_forced_ext_shared(
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                max_ext,
+                out,
+                words,
+            ),
+            MaskMode::ToolsOrStructured(t) => t.prepare_draft_masks_with_forced_ext_shared(
+                vocab,
+                tokenizer,
+                svocab,
+                &self.stop_ids,
+                drafts,
+                max_ext,
                 out,
                 words,
             ),
@@ -1205,7 +1303,7 @@ struct PackedMaskState {
     /// armed `state.grammar_enabled[slot] = 1` for DSML width-1 overlap. Any
     /// slot re-admitted or re-restored at a newer generation (e.g. dual-mode
     /// widen or slot move) automatically fails closed until armed again.
-    width_one_armed_generations: std::collections::HashMap<i64, i64>,
+    width_one_armed_generations: crate::serve::SlotMap<i64>,
     /// Optional `llguidance` grammar engine attached when every active
     /// proposal graph binds `sampling_grammar_mask`, enabling speculative
     /// `response_format` (`json_object` / `json_schema`) and combined
@@ -1309,7 +1407,7 @@ impl PackedMasks {
                 mask_worker_limit: None,
                 mask_pool: None,
                 width_one_attested: false,
-                width_one_armed_generations: std::collections::HashMap::new(),
+                width_one_armed_generations: crate::serve::SlotMap::default(),
                 grammar_engine: None,
                 layout,
             },
@@ -1715,6 +1813,38 @@ impl PackedMasks {
         )
     }
 
+    /// Like [`Self::publish`], also extracting up to `max_ext` deterministic
+    /// grammar-forced speculative draft tokens beyond `limit - 1` Phase-1
+    /// drafts and staging exact `llguidance` target mask rows for all
+    /// `limit + ext.tokens.len()` positions (`<= layout.width`).
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_with_forced_extension(
+        &mut self,
+        s: &crate::Session,
+        stream: u64,
+        row: usize,
+        limit: usize,
+        max_ext: usize,
+        identity: (i64, i64),
+        text: &[u32],
+        lane: Option<&mut MaskLane>,
+    ) -> Result<ForcedDraftExtension> {
+        let staging = &mut self.staging;
+        self.state.publish_with_max_ext(
+            row,
+            limit,
+            max_ext,
+            identity,
+            text,
+            lane,
+            |src, count, drafts| read_packed_drafts(s, src, count, drafts),
+            |plane_byte_offset, va, words| {
+                staging.upload(&s.cuda, stream, plane_byte_offset, va, words)
+            },
+        )
+    }
+
     /// Publish all submitted request rows for a multi-lane split wave: copies
     /// every changed span into the pinned mirror, fences once, and submits
     /// contiguous runs without transferring the gaps between them.
@@ -1736,14 +1866,34 @@ impl PackedMasks {
         stream: u64,
         rows: &mut [PublishRow<'_>],
     ) -> Result<bool> {
+        self.publish_batch_with_forced_extensions(s, stream, rows, &[], &mut [])
+    }
+
+    /// Like [`Self::publish_batch_reporting_upload`], also extracting up to
+    /// `max_ext_by_row[entry.row]` deterministic grammar-forced draft tokens
+    /// per active structured row (indexed by compact submission row `entry.row`)
+    /// into `out_forced[entry.row]` while staging exact target mask rows for
+    /// all `limit + forced.len()` positions across both serial and
+    /// `MaskWorkerPool` parallel paths.
+    pub(in crate::serve) fn publish_batch_with_forced_extensions(
+        &mut self,
+        s: &crate::Session,
+        stream: u64,
+        rows: &mut [PublishRow<'_>],
+        max_ext_by_row: &[usize],
+        out_forced: &mut [ForcedDraftExtension],
+    ) -> Result<bool> {
+        let has_max_ext = !max_ext_by_row.is_empty();
         match rows {
             [] => Ok(false),
             [only] => {
                 let staging = &mut self.staging;
                 let mut uploaded = false;
-                self.state.publish_with(
+                let max_ext = max_ext_by_row.get(only.row).copied().unwrap_or(0);
+                let ext = self.state.publish_with_max_ext(
                     only.row,
                     only.limit,
+                    max_ext,
                     only.identity,
                     only.text,
                     only.lane.as_deref_mut(),
@@ -1753,6 +1903,9 @@ impl PackedMasks {
                         staging.upload(&s.cuda, stream, plane_byte_offset, va, words)
                     },
                 )?;
+                if let Some(dst) = out_forced.get_mut(only.row) {
+                    *dst = ext;
+                }
                 Ok(uploaded)
             }
             many => {
@@ -1763,8 +1916,14 @@ impl PackedMasks {
                     cuda: &s.cuda,
                     stream,
                 };
-                self.state.publish_batch_with_span(
+                self.state.publish_batch_with_span_and_forced_ext(
                     many,
+                    has_max_ext.then_some(max_ext_by_row),
+                    if out_forced.is_empty() {
+                        None
+                    } else {
+                        Some(out_forced)
+                    },
                     |src, count, drafts| read_packed_drafts(s, src, count, drafts),
                     |src, count, raw| read_packed_drafts_span_i32(s, src, count, raw),
                     &mut sink,
@@ -1807,10 +1966,49 @@ impl PackedMasks {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_forced_ext_for_test(
+        &mut self,
+        row: usize,
+        limit: usize,
+        max_ext: usize,
+        identity: (i64, i64),
+        text: &[u32],
+        lane: Option<&mut MaskLane>,
+        read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
+        mut upload: impl FnMut(u64, &[u32]) -> Result<()>,
+    ) -> Result<ForcedDraftExtension> {
+        self.state.publish_with_max_ext(
+            row,
+            limit,
+            max_ext,
+            identity,
+            text,
+            lane,
+            read,
+            |_, va, words| upload(va, words),
+        )
+    }
+
+    #[cfg(test)]
     fn publish_batch_with(
         &mut self,
         rows: &mut [PublishRow<'_>],
         read: impl FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
+        stage_row: impl FnMut(usize, u64, &[u32]) -> Result<()>,
+        flush: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.publish_batch_with_forced_ext_for_test(rows, &[], &mut [], read, stage_row, flush)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn publish_batch_with_forced_ext_for_test(
+        &mut self,
+        rows: &mut [PublishRow<'_>],
+        max_ext_by_row: &[usize],
+        out_forced: &mut [ForcedDraftExtension],
+        mut read: impl FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
         stage_row: impl FnMut(usize, u64, &[u32]) -> Result<()>,
         flush: impl FnMut() -> Result<()>,
     ) -> Result<()> {
@@ -1835,7 +2033,18 @@ impl PackedMasks {
             stage: stage_row,
             flush,
         };
-        self.state.publish_batch_with(rows, read, &mut sink)
+        self.state.publish_batch_with_inner(
+            rows,
+            (!max_ext_by_row.is_empty()).then_some(max_ext_by_row),
+            if out_forced.is_empty() {
+                None
+            } else {
+                Some(out_forced)
+            },
+            &mut read,
+            None,
+            &mut sink,
+        )
     }
 }
 
@@ -1942,17 +2151,34 @@ impl PackedMaskState {
         limit: usize,
         identity: (i64, i64),
         text: &[u32],
-        mut lane: Option<&mut MaskLane>,
+        lane: Option<&mut MaskLane>,
         read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
         upload: impl FnMut(usize, u64, &[u32]) -> Result<()>,
     ) -> Result<()> {
+        let _ = self.publish_with_max_ext(row, limit, 0, identity, text, lane, read, upload)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_max_ext(
+        &mut self,
+        row: usize,
+        limit: usize,
+        max_ext: usize,
+        identity: (i64, i64),
+        text: &[u32],
+        mut lane: Option<&mut MaskLane>,
+        read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
+        upload: impl FnMut(usize, u64, &[u32]) -> Result<()>,
+    ) -> Result<ForcedDraftExtension> {
         self.check_row_limit(row, limit)?;
         if let Some(lane) = lane.as_deref_mut() {
             lane.catch_up(&self.vocabulary, &self.tokenizer, identity, text)?;
         }
-        self.publish_ready_with(
+        self.publish_ready_with_max_ext(
             row,
             limit,
+            max_ext,
             lane.filter(|l| !l.retired).map(ActiveLane::Mut),
             read,
             upload,
@@ -2195,9 +2421,11 @@ impl PackedMaskState {
                         entry_idx: row,
                         row,
                         limit,
+                        max_ext: 0,
                         lane: ActiveLane::Shared(lane),
                         drafts,
                         resident,
+                        forced_ext: ForcedDraftExtension::default(),
                         outcome: None,
                     });
                 }
@@ -2364,20 +2592,34 @@ impl PackedMaskState {
         &mut self,
         row: usize,
         limit: usize,
+        lane: Option<ActiveLane<'_>>,
+        read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
+        upload: impl FnMut(usize, u64, &[u32]) -> Result<()>,
+    ) -> Result<()> {
+        let _ = self.publish_ready_with_max_ext(row, limit, 0, lane, read, upload)?;
+        Ok(())
+    }
+
+    fn publish_ready_with_max_ext(
+        &mut self,
+        row: usize,
+        limit: usize,
+        max_ext: usize,
         mut lane: Option<ActiveLane<'_>>,
         read: impl FnOnce(u64, usize, &mut Vec<u32>) -> Result<()>,
         mut upload: impl FnMut(usize, u64, &[u32]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<ForcedDraftExtension> {
         let l = &self.layout;
         let stride = self.scratch.len();
+        let eff_max_ext = max_ext.min(l.width.saturating_sub(limit));
         let mut len = limit * l.words;
         let neutral = lane.is_none();
         if neutral && self.neutral[row] {
-            return Ok(());
+            return Ok(ForcedDraftExtension::default());
         }
-        let masks = if let Some(lane_ref) = lane.as_mut() {
+        let (masks, forced_ext) = if let Some(lane_ref) = lane.as_mut() {
             if lane_ref.as_ref().is_unconditionally_unconstrained(limit) {
-                DraftMaskRows::AllOnes
+                (DraftMaskRows::AllOnes, ForcedDraftExtension::default())
             } else {
                 self.drafts.clear();
                 if limit > 1 {
@@ -2405,27 +2647,31 @@ impl PackedMaskState {
                         "proposal returned an invalid packed draft row"
                     );
                 }
-                self.scratch_tail_ones_from = self.scratch_tail_ones_from.max(len);
-                lane_ref
-                    .prepare_draft_masks(
+                let max_len = (limit + eff_max_ext) * l.words;
+                self.scratch_tail_ones_from = self.scratch_tail_ones_from.max(max_len);
+                let (rows, ext) = lane_ref
+                    .prepare_draft_masks_with_forced_ext(
                         &self.vocabulary,
                         &self.tokenizer,
                         &self.structured_vocab,
                         &self.drafts,
-                        &mut self.scratch[..len],
+                        eff_max_ext,
+                        &mut self.scratch[..max_len],
                         l.words,
                     )
-                    .with_context(|| format!("packed mask row {row}"))?
+                    .with_context(|| format!("packed mask row {row}"))?;
+                len = (limit + ext.tokens.len()) * l.words;
+                (rows, ext)
             }
         } else {
-            DraftMaskRows::AllOnes
+            (DraftMaskRows::AllOnes, ForcedDraftExtension::default())
         };
 
         if masks == DraftMaskRows::AllOnes {
             let changed = match &self.resident[row] {
                 ResidentRow::AllOnes => {
                     self.neutral[row] = neutral;
-                    return Ok(());
+                    return Ok(forced_ext);
                 }
                 ResidentRow::Unknown => Some(0..stride),
                 ResidentRow::Words {
@@ -2459,7 +2705,7 @@ impl PackedMaskState {
             }
             self.resident[row] = ResidentRow::AllOnes;
             self.neutral[row] = neutral;
-            return Ok(());
+            return Ok(forced_ext);
         }
 
         let lane = lane
@@ -2473,7 +2719,7 @@ impl PackedMaskState {
             {
                 self.neutral[row] = false;
                 if range.is_empty() {
-                    return Ok(());
+                    return Ok(forced_ext);
                 }
                 // `new` validated the byte extent of the whole plane.
                 let start = (row * stride + range.start) * 4;
@@ -2488,7 +2734,7 @@ impl PackedMaskState {
                 if result.is_err() {
                     self.resident[row] = ResidentRow::Unknown;
                 }
-                return result;
+                return result.map(|()| forced_ext);
             }
             len = len.max(eff_n * l.words);
             self.scratch_tail_ones_from = self.scratch_tail_ones_from.max(len);
@@ -2534,7 +2780,7 @@ impl PackedMaskState {
                 *previous = stops_only;
             }
             self.neutral[row] = false;
-            return Ok(());
+            return Ok(forced_ext);
         };
         let start = row
             .checked_mul(stride)
@@ -2573,7 +2819,7 @@ impl PackedMaskState {
             }
         }
         self.neutral[row] = false;
-        Ok(())
+        Ok(forced_ext)
     }
 
     #[cfg(test)]
@@ -2583,22 +2829,46 @@ impl PackedMaskState {
         mut read: impl FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
         sink: &mut impl MaskBatchSink,
     ) -> Result<()> {
-        self.publish_batch_with_inner(rows, &mut read, None, sink)
+        self.publish_batch_with_inner(rows, None, None, &mut read, None, sink)
     }
 
+    #[cfg(test)]
     fn publish_batch_with_span(
         &mut self,
         rows: &mut [PublishRow<'_>],
+        read: impl FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
+        read_span: impl FnMut(u64, usize, &mut Vec<i32>) -> Result<()>,
+        sink: &mut impl MaskBatchSink,
+    ) -> Result<()> {
+        self.publish_batch_with_span_and_forced_ext(rows, None, None, read, read_span, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_batch_with_span_and_forced_ext(
+        &mut self,
+        rows: &mut [PublishRow<'_>],
+        max_ext_by_row: Option<&[usize]>,
+        out_forced: Option<&mut [ForcedDraftExtension]>,
         mut read: impl FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
         mut read_span: impl FnMut(u64, usize, &mut Vec<i32>) -> Result<()>,
         sink: &mut impl MaskBatchSink,
     ) -> Result<()> {
-        self.publish_batch_with_inner(rows, &mut read, Some(&mut read_span), sink)
+        self.publish_batch_with_inner(
+            rows,
+            max_ext_by_row,
+            out_forced,
+            &mut read,
+            Some(&mut read_span),
+            sink,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_batch_with_inner(
         &mut self,
         rows: &mut [PublishRow<'_>],
+        max_ext_by_row: Option<&[usize]>,
+        mut out_forced: Option<&mut [ForcedDraftExtension]>,
         read: &mut dyn FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
         read_span: Option<&mut dyn FnMut(u64, usize, &mut Vec<i32>) -> Result<()>>,
         sink: &mut impl MaskBatchSink,
@@ -2683,15 +2953,27 @@ impl PackedMaskState {
         };
         self.submitted_rows.clear();
         let step: Result<()> = if parallel_workers >= 2 {
-            self.publish_batch_parallel(rows, &prefetched_drafts, read, sink, parallel_workers)
+            self.publish_batch_parallel(
+                rows,
+                max_ext_by_row,
+                out_forced.as_deref_mut(),
+                &prefetched_drafts,
+                read,
+                sink,
+                parallel_workers,
+            )
         } else {
             (|| {
                 for entry in rows.iter_mut() {
                     let row = entry.row;
+                    let max_ext = max_ext_by_row
+                        .and_then(|s| s.get(row).copied())
+                        .unwrap_or(0);
                     let mut staged = false;
-                    self.publish_with(
+                    let ext = self.publish_with_max_ext(
                         row,
                         entry.limit,
+                        max_ext,
                         entry.identity,
                         entry.text,
                         entry.lane.as_deref_mut(),
@@ -2715,6 +2997,9 @@ impl PackedMaskState {
                             sink.stage_row(plane_byte_offset, va, words)
                         },
                     )?;
+                    if let Some(dst) = out_forced.as_deref_mut().and_then(|s| s.get_mut(row)) {
+                        *dst = ext;
+                    }
                     if staged {
                         self.submitted_rows.push(row);
                     }
@@ -2745,9 +3030,12 @@ impl PackedMaskState {
     /// [`PARALLEL_MASK_MAX_WORKERS`] workers in the persistent [`MaskWorkerPool`]
     /// for heavy rows (reusing per-worker scratch buffers), then stages all
     /// changed spans and issues one `flush`.
+    #[allow(clippy::too_many_arguments)]
     fn publish_batch_parallel(
         &mut self,
         rows: &mut [PublishRow<'_>],
+        max_ext_by_row: Option<&[usize]>,
+        mut out_forced: Option<&mut [ForcedDraftExtension]>,
         prefetched_drafts: &Option<(usize, Vec<i32>)>,
         read: &mut dyn FnMut(u64, usize, &mut Vec<u32>) -> Result<()>,
         sink: &mut impl MaskBatchSink,
@@ -2823,13 +3111,18 @@ impl PackedMaskState {
                 FastRowClass::NeedsWork => {
                     let resident =
                         std::mem::replace(&mut self.resident[entry.row], ResidentRow::Unknown);
+                    let max_ext = max_ext_by_row
+                        .and_then(|s| s.get(entry.row).copied())
+                        .unwrap_or(0);
                     work.push(ActiveWork {
                         entry_idx,
                         row: entry.row,
                         limit: entry.limit,
+                        max_ext,
                         lane: ActiveLane::Mut(lane),
                         drafts,
                         resident,
+                        forced_ext: ForcedDraftExtension::default(),
                         outcome: None,
                     });
                 }
@@ -2860,13 +3153,24 @@ impl PackedMaskState {
 
         // Strip borrows of `rows` and `self.drafts` now that `scope` joined,
         // aborting before staging anything if any lane failed.
-        let mut computed: Vec<(usize, usize, ResidentRow, Option<(usize, u64, RowUpload)>)> =
-            Vec::with_capacity(work.len());
+        let mut computed: Vec<(
+            usize,
+            usize,
+            ResidentRow,
+            Option<(usize, u64, RowUpload)>,
+            ForcedDraftExtension,
+        )> = Vec::with_capacity(work.len());
         let mut first_err: Option<anyhow::Error> = None;
         for item in work {
             match item.outcome.expect("computed") {
                 Ok(upload) => {
-                    computed.push((item.entry_idx, item.row, item.resident, upload));
+                    computed.push((
+                        item.entry_idx,
+                        item.row,
+                        item.resident,
+                        upload,
+                        item.forced_ext,
+                    ));
                 }
                 Err(err) => {
                     self.neutral[item.row] = false;
@@ -2877,7 +3181,7 @@ impl PackedMaskState {
             }
         }
         if let Some(err) = first_err {
-            for (_, row, _, _) in computed {
+            for (_, row, _, _, _) in computed {
                 self.neutral[row] = false;
             }
             return Err(err);
@@ -2890,9 +3194,9 @@ impl PackedMaskState {
         for (entry_idx, entry) in rows.iter_mut().enumerate() {
             if work_iter
                 .peek()
-                .is_some_and(|(idx, _, _, _)| *idx == entry_idx)
+                .is_some_and(|(idx, _, _, _, _)| *idx == entry_idx)
             {
-                let (_, row, resident, upload) = work_iter.next().expect("peeked");
+                let (_, row, resident, upload, forced_ext) = work_iter.next().expect("peeked");
                 if let Some((start, va, source)) = upload {
                     let stage_res = match &source {
                         RowUpload::AllOnes(range) => {
@@ -2909,12 +3213,15 @@ impl PackedMaskState {
                     };
                     if let Err(err) = stage_res {
                         self.neutral[row] = false;
-                        for (_, rest_row, _, _) in work_iter {
+                        for (_, rest_row, _, _, _) in work_iter {
                             self.neutral[rest_row] = false;
                         }
                         return Err(err);
                     }
                     self.submitted_rows.push(row);
+                }
+                if let Some(dst) = out_forced.as_deref_mut().and_then(|s| s.get_mut(row)) {
+                    *dst = forced_ext;
                 }
                 self.resident[row] = resident;
                 self.neutral[row] = false;
@@ -2947,7 +3254,7 @@ impl PackedMaskState {
                         });
                     if let Err(err) = stage_res {
                         self.resident[row] = ResidentRow::Unknown;
-                        for (_, rest_row, _, _) in work_iter {
+                        for (_, rest_row, _, _, _) in work_iter {
                             self.neutral[rest_row] = false;
                         }
                         return Err(err);
@@ -2970,7 +3277,7 @@ impl PackedMaskState {
                     },
                 );
                 if let Err(err) = neutral_res {
-                    for (_, rest_row, _, _) in work_iter {
+                    for (_, rest_row, _, _, _) in work_iter {
                         self.neutral[rest_row] = false;
                     }
                     return Err(err);
@@ -3132,9 +3439,11 @@ fn execute_active_work(
                 tokenizer,
                 item.row,
                 item.limit,
+                item.max_ext,
                 &mut item.lane,
                 item.drafts,
                 &mut item.resident,
+                &mut item.forced_ext,
                 scratch,
                 scratch_tail_ones_from,
             ));
@@ -3198,15 +3507,37 @@ impl ActiveLane<'_> {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_draft_masks_with_forced_ext(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &ember_core::Tokenizer,
+        svocab: &StructuredVocab,
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
+        match self {
+            Self::Mut(lane) => lane.prepare_draft_masks_with_forced_ext_inplace(
+                vocab, tokenizer, svocab, drafts, max_ext, out, words,
+            ),
+            Self::Shared(lane) => lane.prepare_draft_masks_with_forced_ext_shared(
+                vocab, tokenizer, svocab, drafts, max_ext, out, words,
+            ),
+        }
+    }
 }
 
 struct ActiveWork<'a> {
     entry_idx: usize,
     row: usize,
     limit: usize,
+    max_ext: usize,
     lane: ActiveLane<'a>,
     drafts: &'a [u32],
     resident: ResidentRow,
+    forced_ext: ForcedDraftExtension,
     outcome: Option<Result<Option<(usize, u64, RowUpload)>>>,
 }
 
@@ -3350,9 +3681,11 @@ fn run_mask_worker_slice(
             tokenizer,
             item.row,
             item.limit,
+            item.max_ext,
             &mut item.lane,
             item.drafts,
             &mut item.resident,
+            &mut item.forced_ext,
             scratch,
             scratch_tail_ones_from,
         ));
@@ -3598,16 +3931,37 @@ fn compute_active_mask_row(
     tokenizer: &ember_core::Tokenizer,
     row: usize,
     limit: usize,
+    max_ext: usize,
     lane: &mut ActiveLane<'_>,
     drafts: &[u32],
     resident: &mut ResidentRow,
+    out_forced: &mut ForcedDraftExtension,
     scratch: &mut Box<[u32]>,
     scratch_tail_ones_from: &mut usize,
 ) -> Result<Option<(usize, u64, RowUpload)>> {
     let stride = scratch.len();
+    let eff_max_ext = max_ext.min(layout.width.saturating_sub(limit));
     let mut len = limit * layout.words;
+    *out_forced = ForcedDraftExtension::default();
     let masks = if lane.as_ref().is_unconditionally_unconstrained(limit) {
         DraftMaskRows::AllOnes
+    } else if eff_max_ext > 0 {
+        let max_len = (limit + eff_max_ext) * layout.words;
+        *scratch_tail_ones_from = (*scratch_tail_ones_from).max(max_len);
+        let (rows, ext) = lane
+            .prepare_draft_masks_with_forced_ext(
+                vocabulary,
+                tokenizer,
+                structured_vocab,
+                drafts,
+                eff_max_ext,
+                &mut scratch[..max_len],
+                layout.words,
+            )
+            .with_context(|| format!("packed mask row {row}"))?;
+        len = (limit + ext.tokens.len()) * layout.words;
+        *out_forced = ext;
+        rows
     } else {
         *scratch_tail_ones_from = (*scratch_tail_ones_from).max(len);
         lane.prepare_draft_masks(

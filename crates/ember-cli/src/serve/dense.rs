@@ -1203,6 +1203,7 @@ impl Serving {
         &mut self,
         inflight: &DenseInflight,
         live: &[Live],
+        row_map: &DenseRowMap,
     ) -> Result<Vec<Option<(Vec<u32>, i64)>>> {
         let Some(event) = inflight.event.as_ref() else {
             anyhow::bail!("an inflight dense step has no completion event");
@@ -1220,7 +1221,7 @@ impl Serving {
                 return 0;
             }
             live.iter()
-                .filter_map(|lane| inflight.row_for(lane))
+                .filter_map(|lane| row_map.row_for(lane))
                 .filter(|&row| {
                     usize::try_from(inflight.slots[row]).is_ok_and(|slot| {
                         !crate::session::step_row_is(
@@ -1245,7 +1246,7 @@ impl Serving {
         }
         let mut rows = Vec::with_capacity(live.len());
         for lane in live {
-            let Some(row) = inflight.row_for(lane) else {
+            let Some(row) = row_map.row_for(lane) else {
                 rows.push(None);
                 continue;
             };
@@ -1309,12 +1310,66 @@ impl Serving {
         live: &mut [Live],
         commit: &mut [bool],
     ) -> Result<()> {
+        let row_map = inflight.row_map();
+        self.fail_tag_mismatched_rows_with_map(inflight, &row_map, live, commit)
+    }
+
+    fn fail_tag_mismatched_rows_with_map(
+        &self,
+        inflight: &DenseInflight,
+        row_map: &DenseRowMap,
+        live: &mut [Live],
+        commit: &mut [bool],
+    ) -> Result<()> {
         let Some(pool) = self.kv_pool.as_ref() else {
             return Ok(());
         };
-        let (checks, row_to_live) = collect_page_tag_checks(self.page_tokens, inflight, live)?;
+        let page_tokens = self.page_tokens;
+        for lane in live.iter() {
+            let Some(row) = row_map.row_for(lane) else {
+                continue;
+            };
+            let restored = lane.prefix_page_count(page_tokens);
+            if restored > lane.pages.len() {
+                anyhow::bail!(
+                    "a pooled lane advertises {restored} prefix page(s) but stages only {}; \
+                     cannot tag-check the row",
+                    lane.pages.len()
+                );
+            }
+            if inflight.prefix_tags.get(row).is_none() {
+                anyhow::bail!("inflight row {row} has no prefix tag (row/slots disagree)");
+            }
+            if inflight.lease_tags.get(row).is_none() {
+                anyhow::bail!("inflight row {row} has no lease tag (row/slots disagree)");
+            }
+        }
+        let mismatches = pool.verify_i32_slices(
+            live.iter()
+                .filter_map(|lane| {
+                    let row = row_map.row_for(lane)?;
+                    let restored = lane.prefix_page_count(page_tokens);
+                    let (prefix, suffix) = lane.pages.split_at(restored);
+                    let prefix_tag = inflight.prefix_tags[row];
+                    let lease_tag = inflight.lease_tags[row];
+                    Some([
+                        (row, lane.slot, prefix, prefix_tag),
+                        (row, lane.slot, suffix, lease_tag),
+                    ])
+                })
+                .flatten(),
+        );
+        if mismatches.is_empty() {
+            return Ok(());
+        }
+        let mut row_to_live = vec![None; inflight.slots.len()];
+        for (index, lane) in live.iter().enumerate() {
+            if let Some(row) = row_map.row_for(lane) {
+                row_to_live[row] = Some(index);
+            }
+        }
         let mut reported = std::collections::BTreeSet::new();
-        for mismatch in pool.verify_all(checks) {
+        for mismatch in mismatches {
             if !reported.insert(mismatch.row) {
                 continue;
             }
@@ -1753,7 +1808,12 @@ impl Serving {
         let lane_count = live.len();
         let gated = live.iter().any(|lane| lane.eos != EosPolicy::default());
         let verify = crate::logits_gather::verify_enabled();
-        let covers = inflight.covers_slice(live);
+        let mut row_map = if live.is_empty() {
+            DenseRowMap::empty()
+        } else {
+            inflight.row_map()
+        };
+        let covers = row_map.covers_slice(live);
         let successor_planned = !fence
             && self
                 .current_plan
@@ -1887,7 +1947,7 @@ impl Serving {
         // whose slots were reused. There is then no row to commit: the event
         // wait above already proved the launch complete, so skip the
         // completion readback and keep the next request off the stale frame.
-        if !inflight.has_live_row(live) {
+        if !row_map.has_live_row(live) {
             self.retire_dense_event(&mut inflight);
             // The launch completed but no current lane has a row in it: the
             // drain still paid the wait, and the line records zero progress
@@ -1913,7 +1973,7 @@ impl Serving {
         } else {
             Vec::new()
         };
-        if order[1] == DenseDrainAction::Prefetch && !live.is_empty() && inflight.covers_slice(live)
+        if order[1] == DenseDrainAction::Prefetch && !live.is_empty() && row_map.covers_slice(live)
         {
             if let Err(error) = self.prefetch_dense_successors(live, trace_step + 1) {
                 let _ = crate::serve::mtp::executor_ledger::fail_attempt(
@@ -1931,7 +1991,7 @@ impl Serving {
             return Err(error);
         }
         let t_read = timed.then(std::time::Instant::now);
-        let rows = match self.read_inflight_rows(&inflight, live) {
+        let rows = match self.read_inflight_rows(&inflight, live, &row_map) {
             Ok(rows) => rows,
             Err(error) => {
                 let _ = crate::serve::mtp::executor_ledger::fail_attempt(
@@ -1979,7 +2039,9 @@ impl Serving {
         // after it was staged (the finished lane's prefetch is the H1 case,
         // caught at finish). Verify every row that is still live before any
         // token is published; a mismatch fails that row and clears its commit.
-        if let Err(error) = self.fail_tag_mismatched_rows(&inflight, live, commit) {
+        if let Err(error) =
+            self.fail_tag_mismatched_rows_with_map(&inflight, &row_map, live, commit)
+        {
             let _ =
                 crate::serve::mtp::executor_ledger::fail_attempt(inflight.sequence, "read_failed");
             return Err(error);
@@ -2070,13 +2132,15 @@ impl Serving {
         // stream sync would leave that ticket at the FIFO head, so the next
         // request's `finish` would report this abandoned launch instead of its
         // own.
-        if self.dense_inflight.is_some()
-            && (live.is_empty()
-                || !self
-                    .dense_inflight
-                    .as_ref()
-                    .is_some_and(|next| live.iter().any(|lane| next.row_for(lane).is_some())))
-        {
+        let should_fence = if let Some(next) = self.dense_inflight.as_ref() {
+            live.is_empty() || {
+                row_map.rebuild(next);
+                !row_map.has_live_row(live)
+            }
+        } else {
+            false
+        };
+        if should_fence {
             self.fence_all_inflight();
         }
         Ok(done)
@@ -2276,6 +2340,9 @@ impl Serving {
                 Err(_) => rich.iter_mut().for_each(|rich| *rich = true),
             }
         }
+        let rich_slots_ascending =
+            rich.iter().any(|&is_rich| is_rich) && live.windows(2).all(|w| w[0].slot < w[1].slot);
+        let mut rich_gen_cursor = 0usize;
         let (sampled, terminal) = decode_readback(
             live,
             pending_input,
@@ -2283,10 +2350,12 @@ impl Serving {
             &bulk,
             inflight.sequence,
             |row| {
-                let generation = live
-                    .iter()
-                    .find(|lane| lane.slot == row)
-                    .map_or(0, |lane| lane.resume.generation);
+                let generation = lookup_live_generation_for_slot(
+                    live,
+                    row,
+                    rich_slots_ascending,
+                    &mut rich_gen_cursor,
+                );
                 match crate::session::read_record_publication_at(
                     &self.s,
                     inflight.frame,
@@ -2731,6 +2800,122 @@ impl GrammarAdvancePool {
     }
 }
 
+const DENSE_PUB_LINEAR_LIMIT: usize = 8;
+const DENSE_PUB_INLINE_ROWS: usize = 512;
+
+/// Look up the generation of the first lane in `live` with `lane.slot == slot`,
+/// matching `live.iter().find(|l| l.slot == slot).map_or(0, |l| l.resume.generation)`.
+///
+/// When `live` is strictly ascending in `slot` (the dense-wave invariant),
+/// sequential `decode_readback` queries advance `cursor` in amortized `O(1)`
+/// with zero heap allocations; any non-monotonic query falls back to binary
+/// search (`O(log L)`), and unsorted/duplicate slices preserve linear `find`.
+#[inline]
+fn lookup_live_generation_for_slot(
+    live: &[Live],
+    slot: i64,
+    strictly_ascending: bool,
+    cursor: &mut usize,
+) -> i64 {
+    if strictly_ascending {
+        if *cursor < live.len() && live[*cursor].slot <= slot {
+            while *cursor < live.len() && live[*cursor].slot < slot {
+                *cursor += 1;
+            }
+            return live
+                .get(*cursor)
+                .filter(|lane| lane.slot == slot)
+                .map_or(0, |lane| lane.resume.generation);
+        }
+        return live
+            .binary_search_by_key(&slot, |lane| lane.slot)
+            .map_or(0, |idx| live[idx].resume.generation);
+    }
+    live.iter()
+        .find(|lane| lane.slot == slot)
+        .map_or(0, |lane| lane.resume.generation)
+}
+
+/// O(1) per-row lookup index over `Option<&[LanePublication]>` preserving exact
+/// first-match parity with `publications.and_then(|all| all.iter().find(|p| p.lane == row))`
+/// without `O(|live| * |publications|)` scans on dense logprob waves.
+enum DensePublicationIndex<'a> {
+    Empty,
+    Linear(&'a [crate::logprobs_live::LanePublication]),
+    InlineRows {
+        all: &'a [crate::logprobs_live::LanePublication],
+        rows: usize,
+        first_idx: [u16; DENSE_PUB_INLINE_ROWS],
+    },
+    HeapRows {
+        all: &'a [crate::logprobs_live::LanePublication],
+        first_idx: Vec<u32>,
+    },
+}
+
+impl<'a> DensePublicationIndex<'a> {
+    fn build(
+        publications: Option<&'a [crate::logprobs_live::LanePublication]>,
+        live_len: usize,
+    ) -> Self {
+        let Some(all) = publications else {
+            return Self::Empty;
+        };
+        if all.is_empty() || live_len == 0 {
+            return Self::Empty;
+        }
+        if all.len() <= DENSE_PUB_LINEAR_LIMIT {
+            return Self::Linear(all);
+        }
+        if live_len <= DENSE_PUB_INLINE_ROWS && all.len() < usize::from(u16::MAX) {
+            let mut first_idx = [u16::MAX; DENSE_PUB_INLINE_ROWS];
+            for (idx, pub_row) in all.iter().enumerate().rev() {
+                if pub_row.lane < live_len {
+                    first_idx[pub_row.lane] = idx as u16;
+                }
+            }
+            return Self::InlineRows {
+                all,
+                rows: live_len,
+                first_idx,
+            };
+        }
+        if all.len() < u32::MAX as usize {
+            let mut first_idx = vec![u32::MAX; live_len];
+            for (idx, pub_row) in all.iter().enumerate().rev() {
+                if pub_row.lane < live_len {
+                    first_idx[pub_row.lane] = idx as u32;
+                }
+            }
+            return Self::HeapRows { all, first_idx };
+        }
+        Self::Linear(all)
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Option<&'a crate::logprobs_live::LanePublication> {
+        match self {
+            Self::Empty => None,
+            Self::Linear(all) => all.iter().find(|p| p.lane == row),
+            Self::InlineRows {
+                all,
+                rows,
+                first_idx,
+            } => {
+                if row >= *rows {
+                    return None;
+                }
+                let idx = first_idx[row];
+                (idx != u16::MAX).then(|| &all[usize::from(idx)])
+            }
+            Self::HeapRows { all, first_idx } => {
+                let idx = *first_idx.get(row)?;
+                (idx != u32::MAX).then(|| &all[idx as usize])
+            }
+        }
+    }
+}
+
 impl Serving {
     /// Commit sampled/terminal tokens for one dense lane before grammar advance
     /// and publication finalization. Returns `Ok(true)` when the lane failed
@@ -2743,7 +2928,7 @@ impl Serving {
         width: u16,
         sampled: &[i64],
         terminal: &[bool],
-        publications: Option<&[crate::logprobs_live::LanePublication]>,
+        publication: Option<&crate::logprobs_live::LanePublication>,
     ) -> Result<bool> {
         let gen_before = l.generated;
         let out_before = l.out.len();
@@ -2751,9 +2936,7 @@ impl Serving {
         let t = sampled.get(row).copied().unwrap_or(-1);
         let is_terminal = terminal.get(row).copied().unwrap_or(false);
         l.steps += 1;
-        if let Some(publication) =
-            publications.and_then(|all| all.iter().find(|publication| publication.lane == row))
-        {
+        if let Some(publication) = publication {
             if publication.tokens.len() != publication.entries.len() {
                 return Err(LogprobHttpError::invalid_output(
                     "published token and logprob prefix lengths differ",
@@ -3023,14 +3206,15 @@ impl Serving {
             .enumerate()
             .filter(|&(row, l)| commit.get(row).copied().unwrap_or(false) && l.grammar.is_some())
             .count();
-        let has_bad_pub = publications.is_some_and(|all| {
-            live.iter().enumerate().any(|(row, _)| {
-                commit.get(row).copied().unwrap_or(false)
-                    && all
-                        .iter()
-                        .any(|p| p.lane == row && p.tokens.len() != p.entries.len())
-            })
-        });
+        let has_bad_pub = grammar_committed >= 2
+            && publications.is_some_and(|all| {
+                all.iter().any(|p| {
+                    p.tokens.len() != p.entries.len()
+                        && p.lane < live.len()
+                        && commit.get(p.lane).copied().unwrap_or(false)
+                })
+            });
+        let pub_index = DensePublicationIndex::build(publications, live.len());
 
         let step_now = std::time::Instant::now();
         if grammar_committed < 2 || has_bad_pub {
@@ -3040,7 +3224,14 @@ impl Serving {
                 }
                 let before = l.out.len();
                 let generated_before = l.generated;
-                if self.commit_dense_lane_tokens(row, l, width, sampled, terminal, publications)? {
+                if self.commit_dense_lane_tokens(
+                    row,
+                    l,
+                    width,
+                    sampled,
+                    terminal,
+                    pub_index.get(row),
+                )? {
                     continue;
                 }
                 // Advance exactly the tokens this step accepted. Prose that ends the
@@ -3068,8 +3259,14 @@ impl Serving {
                 }
                 let before = l.out.len();
                 let generated_before = l.generated;
-                let skipped =
-                    self.commit_dense_lane_tokens(row, l, width, sampled, terminal, publications)?;
+                let skipped = self.commit_dense_lane_tokens(
+                    row,
+                    l,
+                    width,
+                    sampled,
+                    terminal,
+                    pub_index.get(row),
+                )?;
                 meta.push((true, before, generated_before, skipped));
             }
 
@@ -4013,5 +4210,282 @@ mod dense_resident_tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn fail_tag_mismatched_rows_is_zero_alloc_when_healthy_and_isolates_faulted_rows() {
+        const LANES: usize = 64;
+        const PAGE_TOKENS: usize = 16;
+        let pool = PagePool::new(LANES * 8);
+        let mut serving = crate::serve::tests::replay_serving(false, &[], false);
+        serving.page_tokens = PAGE_TOKENS;
+        serving.kv_pool = Some(pool.clone());
+
+        let mut prefix_leases = Vec::with_capacity(LANES);
+        let mut live = Vec::with_capacity(LANES);
+        let mut slots = Vec::with_capacity(LANES);
+        let mut generations = Vec::with_capacity(LANES);
+        let mut prefix_tags = Vec::with_capacity(LANES);
+        let mut lease_tags = Vec::with_capacity(LANES);
+
+        for i in 0..LANES {
+            let p_lease = pool.lease(4).expect("prefix lease");
+            let s_lease = pool.lease(4).expect("suffix lease");
+            let p_tag = p_lease.tag();
+            let s_tag = s_lease.tag();
+            let mut pages: Vec<i32> = p_lease.pages().iter().map(|&p| p as i32).collect();
+            pages.extend(s_lease.pages().iter().map(|&p| p as i32));
+            prefix_leases.push(Some(p_lease));
+
+            let (conn, _client) = crate::serve::tests::deferred_pair();
+            let mut lane = crate::serve::tests::test_live(conn);
+            lane.slot = i as i64;
+            lane.resume.generation = 100 + i as i64;
+            lane.resume.prefix_len = 4 * PAGE_TOKENS;
+            lane.pages = pages;
+            lane.pool_lease = Some(s_lease);
+            live.push(lane);
+
+            slots.push(i as i64);
+            generations.push(100 + i as i64);
+            prefix_tags.push(p_tag);
+            lease_tags.push(s_tag);
+        }
+
+        let inflight = DenseInflight {
+            sequence: 1,
+            slots,
+            generations,
+            prefix_tags,
+            lease_tags,
+            frame: 0,
+            event: None,
+            timeline: None,
+            engram: None,
+            staged: None,
+            plan_us: 0,
+            stage_us: 0,
+            build_us: 0,
+            launch_us: 0,
+        };
+        let row_map = inflight.row_map();
+        let mut commit = vec![true; LANES];
+
+        let (allocs_with_map, res_with_map) = crate::serve::tests::count_allocations(|| {
+            serving.fail_tag_mismatched_rows_with_map(&inflight, &row_map, &mut live, &mut commit)
+        });
+        res_with_map.expect("healthy with_map tag check");
+        assert_eq!(
+            allocs_with_map.allocations, 0,
+            "healthy fail_tag_mismatched_rows_with_map allocated {} bytes",
+            allocs_with_map.bytes
+        );
+
+        let (allocs_wrapper, res_wrapper) = crate::serve::tests::count_allocations(|| {
+            serving.fail_tag_mismatched_rows(&inflight, &mut live, &mut commit)
+        });
+        res_wrapper.expect("healthy wrapper tag check");
+        assert_eq!(
+            allocs_wrapper.allocations, 0,
+            "healthy fail_tag_mismatched_rows allocated {} bytes",
+            allocs_wrapper.bytes
+        );
+        assert!(commit.iter().all(|&c| c));
+        assert!(live.iter().all(|l| !l.done && l.failure.is_none()));
+
+        // Fault two rows: drop lane 7's suffix lease and lane 42's prefix lease,
+        // then re-lease 4 pages (first-fit reuses lane 7's earlier suffix pages
+        // with a fresh tag, while lane 42's prefix pages stay free with tag 0).
+        live[7].pool_lease = None;
+        prefix_leases[42] = None;
+        let reused = pool.lease(4).expect("re-lease freed pages");
+
+        serving
+            .fail_tag_mismatched_rows_with_map(&inflight, &row_map, &mut live, &mut commit)
+            .expect("mismatch path isolates faulted rows");
+        for (idx, lane) in live.iter().enumerate() {
+            if idx == 7 || idx == 42 {
+                assert!(!commit[idx], "faulted lane {idx} commit must be cleared");
+                assert!(lane.done, "faulted lane {idx} must be marked done");
+                let err = lane
+                    .failure
+                    .as_ref()
+                    .expect("faulted lane must record PageTagMismatch");
+                let mismatch = err
+                    .downcast_ref::<PageTagMismatch>()
+                    .expect("typed PageTagMismatch");
+                assert_eq!(mismatch.row, idx);
+                assert_eq!(mismatch.slot, idx as i64);
+                let expected_found = if idx == 7 { reused.tag() } else { 0 };
+                assert_eq!(mismatch.found, expected_found);
+            } else {
+                assert!(commit[idx], "healthy lane {idx} commit must stay true");
+                assert!(!lane.done && lane.failure.is_none());
+            }
+        }
+
+        // Geometry validation errors fail closed before locking the pool.
+        let mut short_inflight = inflight;
+        short_inflight.prefix_tags.pop();
+        let err = serving
+            .fail_tag_mismatched_rows(&short_inflight, &mut live, &mut commit)
+            .expect_err("missing prefix tag must fail");
+        assert!(err.to_string().contains("has no prefix tag"));
+
+        live[0].resume.prefix_len = (live[0].pages.len() + 1) * PAGE_TOKENS;
+        let err = serving
+            .fail_tag_mismatched_rows(&short_inflight, &mut live, &mut commit)
+            .expect_err("over-advertised restored pages must fail");
+        assert!(err.to_string().contains("cannot tag-check the row"));
+    }
+
+    #[test]
+    fn dense_publication_index_matches_linear_find_across_all_tiers_and_duplicates() {
+        fn make_pub(lane: usize, tok: u32) -> crate::logprobs_live::LanePublication {
+            crate::logprobs_live::LanePublication {
+                lane,
+                recorded: vec![tok],
+                tokens: vec![tok],
+                stopped: false,
+                entries: Vec::new(),
+            }
+        }
+
+        // Empty tier: None, empty slice, or zero live lanes.
+        assert!(matches!(
+            DensePublicationIndex::build(None, 32),
+            DensePublicationIndex::Empty
+        ));
+        assert!(matches!(
+            DensePublicationIndex::build(Some(&[]), 32),
+            DensePublicationIndex::Empty
+        ));
+        let one = [make_pub(0, 1)];
+        assert!(matches!(
+            DensePublicationIndex::build(Some(&one), 0),
+            DensePublicationIndex::Empty
+        ));
+
+        // Linear tier (<= 8 publications) with duplicates and out-of-range lane.
+        let linear_pubs = vec![
+            make_pub(5, 10),
+            make_pub(2, 20),
+            make_pub(5, 99),
+            make_pub(100, 30),
+        ];
+        let linear_idx = DensePublicationIndex::build(Some(&linear_pubs), 16);
+        assert!(matches!(linear_idx, DensePublicationIndex::Linear(_)));
+        for row in 0..16 {
+            assert_eq!(
+                linear_idx.get(row).map(|p| &p.tokens),
+                linear_pubs
+                    .iter()
+                    .find(|p| p.lane == row)
+                    .map(|p| &p.tokens),
+                "linear mismatch at row {row}"
+            );
+        }
+
+        // InlineRows tier (live_len <= 512, > 8 publications): zero heap allocations.
+        let inline_pubs: Vec<_> = (0..64usize)
+            .rev()
+            .map(|i| make_pub(i * 3, (i as u32) + 100))
+            .chain([make_pub(6, 999), make_pub(500, 888)])
+            .collect();
+        let (allocs, inline_idx) = crate::serve::tests::count_allocations(|| {
+            DensePublicationIndex::build(Some(&inline_pubs), 256)
+        });
+        assert_eq!(
+            allocs.allocations, 0,
+            "InlineRows allocated {} bytes",
+            allocs.bytes
+        );
+        assert!(matches!(
+            inline_idx,
+            DensePublicationIndex::InlineRows { .. }
+        ));
+        for row in 0..260 {
+            assert_eq!(
+                inline_idx.get(row).map(|p| &p.tokens),
+                (row < 256)
+                    .then(|| inline_pubs
+                        .iter()
+                        .find(|p| p.lane == row)
+                        .map(|p| &p.tokens))
+                    .flatten(),
+                "inline mismatch at row {row}"
+            );
+        }
+
+        // HeapRows tier (live_len > 512, > 8 publications).
+        let heap_pubs: Vec<_> = (0..300usize)
+            .map(|i| make_pub((i * 19) % 600, (i as u32) + 1))
+            .chain([make_pub(0, 777), make_pub(700, 666)])
+            .collect();
+        let heap_idx = DensePublicationIndex::build(Some(&heap_pubs), 600);
+        assert!(matches!(heap_idx, DensePublicationIndex::HeapRows { .. }));
+        for row in 0..605 {
+            assert_eq!(
+                heap_idx.get(row).map(|p| &p.tokens),
+                (row < 600)
+                    .then(|| heap_pubs.iter().find(|p| p.lane == row).map(|p| &p.tokens))
+                    .flatten(),
+                "heap mismatch at row {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_live_generation_for_slot_matches_linear_find_across_all_shapes() {
+        fn make_live(slot: i64, generation: i64) -> Live {
+            let (conn, _client) = crate::serve::tests::deferred_pair();
+            let mut live = crate::serve::tests::test_live(conn);
+            live.slot = slot;
+            live.resume.generation = generation;
+            live
+        }
+
+        // 1. Strictly ascending slice: sequential rich queries, gaps, backtrack, and past-end.
+        let asc: Vec<Live> = (0..64i64).map(|i| make_live(i * 2, 1_000 + i)).collect();
+        assert!(asc.windows(2).all(|w| w[0].slot < w[1].slot));
+        let probes = [-1, 0, 1, 4, 10, 11, 64, 126, 127, 200, 12, 0, 126, 42, -5];
+        let (allocs, ()) = crate::serve::tests::count_allocations(|| {
+            let mut cursor = 0usize;
+            for &slot in &probes {
+                let got = lookup_live_generation_for_slot(&asc, slot, true, &mut cursor);
+                let want = asc
+                    .iter()
+                    .find(|l| l.slot == slot)
+                    .map_or(0, |l| l.resume.generation);
+                assert_eq!(got, want, "ascending mismatch for slot {slot}");
+            }
+        });
+        assert_eq!(allocs.allocations, 0);
+
+        // 2. Empty slice.
+        let empty: Vec<Live> = Vec::new();
+        let mut cursor = 0usize;
+        assert_eq!(
+            lookup_live_generation_for_slot(&empty, 0, true, &mut cursor),
+            0
+        );
+
+        // 3. Unsorted / duplicate slots fall back cleanly to first-match linear find.
+        let dup = vec![
+            make_live(10, 111),
+            make_live(5, 222),
+            make_live(10, 333),
+            make_live(20, 444),
+        ];
+        assert!(!dup.windows(2).all(|w| w[0].slot < w[1].slot));
+        let mut cursor = 0usize;
+        for slot in [-1, 5, 10, 15, 20] {
+            let got = lookup_live_generation_for_slot(&dup, slot, false, &mut cursor);
+            let want = dup
+                .iter()
+                .find(|l| l.slot == slot)
+                .map_or(0, |l| l.resume.generation);
+            assert_eq!(got, want, "unsorted/dup mismatch for slot {slot}");
+        }
     }
 }

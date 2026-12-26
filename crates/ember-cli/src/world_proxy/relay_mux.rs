@@ -30,7 +30,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,16 @@ struct ShardQueue {
     wake_armed: bool,
 }
 
+/// Maximum queued completed request/response captures buffered ahead of the
+/// `world-relay-journal` worker before applying lossless backpressure.
+///
+/// Absorbs a full 240-cell completion burst off the shared epoll relay shards
+/// without stalling sibling lanes while preventing unbounded `RssAnon` growth
+/// if disk I/O pauses behind `Journal`'s own bounded `sync_channel`
+/// under heavy concurrent completion bursts.
+#[cfg(target_os = "linux")]
+const JOURNAL_OFFLOAD_CAPACITY: usize = 256;
+
 #[cfg(target_os = "linux")]
 struct CaptureOffloadJob {
     capture: super::client_capture::IncomingCapture,
@@ -182,102 +192,123 @@ struct CaptureOffloadJob {
     captured: (Vec<u8>, bool),
 }
 
-/// Lazily-spawned single O(1) background worker (`world-relay-journal`) that
-/// runs `client_capture::finish` / `journal.submit_row` off the shared epoll
-/// relay shard threads so a full journal `sync_channel` never stalls sibling
-/// lanes sharing a shard. Joined by [`DpEpRelayMux::shutdown_and_join`].
 #[cfg(target_os = "linux")]
-struct JournalOffload {
-    state: Mutex<Option<JournalOffloadInner>>,
+fn finish_capture_offload_job(mut item: CaptureOffloadJob) {
+    let end = item.capture.end.unwrap_or("incomplete");
+    super::client_capture::finish(
+        &item.capture.journal,
+        &item.capture.capture_id,
+        &mut item.request,
+        item.capture.rewritten,
+        item.capture.request_id.as_deref(),
+        item.capture.lane_id.as_deref(),
+        item.capture.stamp.as_deref(),
+        item.capture.authenticated,
+        end,
+        item.capture.complete,
+        item.captured,
+    );
+}
+
+/// Lazily-spawned single O(1) background worker (`world-relay-journal`) with a
+/// bounded lossless `sync_channel` that runs `client_capture::finish` /
+/// `journal.submit_row` off the shared epoll relay shard threads.
+///
+/// Absorbs normal bursts without stalling sibling lanes sharing a shard, and
+/// applies lossless backpressure (never dropping records) if the bounded queue
+/// fills during sustained disk stalls. Joined by [`DpEpRelayMux::shutdown_and_join`]
+/// strictly after all relay shard threads have exited.
+#[cfg(target_os = "linux")]
+struct BoundedOffload<T: Send + 'static> {
+    capacity: usize,
+    runner: Arc<dyn Fn(T) + Send + Sync>,
+    full_events: AtomicU64,
+    state: Mutex<Option<BoundedOffloadInner<T>>>,
 }
 
 #[cfg(target_os = "linux")]
-struct JournalOffloadInner {
-    tx: std::sync::mpsc::Sender<CaptureOffloadJob>,
+struct BoundedOffloadInner<T> {
+    tx: std::sync::mpsc::SyncSender<T>,
     handle: std::thread::JoinHandle<()>,
 }
 
 #[cfg(target_os = "linux")]
+type JournalOffload = BoundedOffload<CaptureOffloadJob>;
+
+#[cfg(target_os = "linux")]
 impl JournalOffload {
     fn new() -> Arc<Self> {
+        Self::with_capacity_and_runner(
+            JOURNAL_OFFLOAD_CAPACITY,
+            Arc::new(finish_capture_offload_job),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<T: Send + 'static> BoundedOffload<T> {
+    fn with_capacity_and_runner(
+        capacity: usize,
+        runner: Arc<dyn Fn(T) + Send + Sync>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            capacity: capacity.max(1),
+            runner,
+            full_events: AtomicU64::new(0),
             state: Mutex::new(None),
         })
     }
 
-    fn submit(&self, job: CaptureOffloadJob) {
+    fn submit(&self, job: T) {
         let tx = {
             let mut slot = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.is_none() {
-                let (tx, rx) = std::sync::mpsc::channel::<CaptureOffloadJob>();
+                let (tx, rx) = std::sync::mpsc::sync_channel::<T>(self.capacity);
+                let worker_runner = Arc::clone(&self.runner);
                 match std::thread::Builder::new()
                     .name("world-relay-journal".to_string())
                     .spawn(move || {
-                        while let Ok(mut item) = rx.recv() {
-                            let end = item.capture.end.unwrap_or("incomplete");
-                            super::client_capture::finish(
-                                &item.capture.journal,
-                                &item.capture.capture_id,
-                                &mut item.request,
-                                item.capture.rewritten,
-                                item.capture.request_id.as_deref(),
-                                item.capture.lane_id.as_deref(),
-                                item.capture.stamp.as_deref(),
-                                item.capture.authenticated,
-                                end,
-                                item.capture.complete,
-                                item.captured,
-                            );
+                        while let Ok(item) = rx.recv() {
+                            worker_runner(item);
                         }
                     }) {
                     Ok(handle) => {
-                        *slot = Some(JournalOffloadInner { tx, handle });
+                        *slot = Some(BoundedOffloadInner { tx, handle });
                     }
                     Err(err) => {
                         serve_err!(
                             "[  warn  ] DP-EP relay mux: failed to spawn world-relay-journal: {err}"
                         );
                         drop(slot);
-                        let mut item = job;
-                        let end = item.capture.end.unwrap_or("incomplete");
-                        super::client_capture::finish(
-                            &item.capture.journal,
-                            &item.capture.capture_id,
-                            &mut item.request,
-                            item.capture.rewritten,
-                            item.capture.request_id.as_deref(),
-                            item.capture.lane_id.as_deref(),
-                            item.capture.stamp.as_deref(),
-                            item.capture.authenticated,
-                            end,
-                            item.capture.complete,
-                            item.captured,
-                        );
+                        (self.runner)(job);
                         return;
                     }
                 }
             }
             slot.as_ref().expect("journal offload present").tx.clone()
         };
-        if let Err(std::sync::mpsc::SendError(mut item)) = tx.send(job) {
-            let end = item.capture.end.unwrap_or("incomplete");
-            super::client_capture::finish(
-                &item.capture.journal,
-                &item.capture.capture_id,
-                &mut item.request,
-                item.capture.rewritten,
-                item.capture.request_id.as_deref(),
-                item.capture.lane_id.as_deref(),
-                item.capture.stamp.as_deref(),
-                item.capture.authenticated,
-                end,
-                item.capture.complete,
-                item.captured,
-            );
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                // Full: apply lossless backpressure rather than unbounded RAM
+                // growth or silent sampling (matching `serve::journal`).
+                self.full_events.fetch_add(1, Ordering::Relaxed);
+                if let Err(std::sync::mpsc::SendError(item)) = tx.send(item) {
+                    (self.runner)(item);
+                }
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(item)) => {
+                (self.runner)(item);
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn full_events(&self) -> u64 {
+        self.full_events.load(Ordering::Relaxed)
     }
 
     fn finish(&self) {
@@ -3324,5 +3355,114 @@ mod tests {
              accept_4chunk={accept_us_per_req:.2}us/req (ck={accept_checksum})",
             1e9 / relay_ns_per_frame
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_offload_bounds_queue_with_lossless_backpressure_and_drains_on_finish() {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let delivered = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let gate_worker = Arc::clone(&gate);
+        let delivered_worker = Arc::clone(&delivered);
+        let offload = BoundedOffload::<usize>::with_capacity_and_runner(
+            2,
+            Arc::new(move |item| {
+                if item == 0 {
+                    let (mu, cv) = &*gate_worker;
+                    let mut st = mu.lock().unwrap();
+                    st.0 = true; // worker entered item 0
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                delivered_worker.lock().unwrap().push(item);
+            }),
+        );
+
+        // Item 0 enters the worker and pauses on `gate`.
+        offload.submit(0);
+        {
+            let (mu, cv) = &*gate;
+            let mut st = mu.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !st.0 {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "worker never started item 0");
+                let (next, _) = cv.wait_timeout(st, rem).unwrap();
+                st = next;
+            }
+        }
+
+        // Items 1 and 2 fill the bounded `sync_channel(2)` without blocking.
+        offload.submit(1);
+        offload.submit(2);
+        assert_eq!(offload.full_events(), 0);
+
+        // Item 3 hits the bound and blocks in lossless backpressure until the
+        // worker drains item 0 (never dropping item 3 and never growing unbounded).
+        let offload_p = Arc::clone(&offload);
+        let blocked_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocked_sent_p = Arc::clone(&blocked_sent);
+        let producer = std::thread::spawn(move || {
+            offload_p.submit(3);
+            blocked_sent_p.store(true, Ordering::Release);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while offload.full_events() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "4th submit never observed bounded queue backpressure"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Still gated -> item 3 must still be waiting on lossless backpressure.
+        assert!(
+            !blocked_sent.load(Ordering::Acquire),
+            "item 3 must block while bounded queue is full"
+        );
+
+        // Release worker gate -> producer unblocks and `finish()` drains all 4 items FIFO.
+        {
+            let (mu, cv) = &*gate;
+            mu.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        producer
+            .join()
+            .expect("producer thread must unblock cleanly");
+        assert!(blocked_sent.load(Ordering::Acquire));
+        offload.finish();
+
+        assert_eq!(offload.full_events(), 1);
+        assert_eq!(*delivered.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn journal_offload_runs_inline_if_worker_disconnects() {
+        let delivered = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let delivered_w = Arc::clone(&delivered);
+        let offload = BoundedOffload::<usize>::with_capacity_and_runner(
+            1,
+            Arc::new(move |item| {
+                delivered_w.lock().unwrap().push(item);
+            }),
+        );
+        // Install a disconnected SyncSender directly into `state` to simulate a
+        // worker that exited unexpectedly, proving zero silent drops on submit.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
+        drop(rx);
+        let noop_handle = std::thread::spawn(|| {});
+        *offload.state.lock().unwrap() = Some(BoundedOffloadInner {
+            tx,
+            handle: noop_handle,
+        });
+
+        offload.submit(42);
+        offload.finish();
+        assert_eq!(*delivered.lock().unwrap(), vec![42]);
     }
 }

@@ -23,8 +23,8 @@ use crate::serve::snapshot_overflow::{RowCopyProbe, SnapshotOverflow};
 
 const DEV_OVF_BASE_RANK0: u64 = 0x5000_0000_0000;
 const HOST_OVF_BASE_RANK0: u64 = 0x6000_0000_0000;
-const DEV_OVF_BASE_RANK1: u64 = 0x5100_0000_0000;
-const HOST_OVF_BASE_RANK1: u64 = 0x6100_0000_0000;
+pub(super) const DEV_OVF_BASE_RANK1: u64 = 0x5100_0000_0000;
+pub(super) const HOST_OVF_BASE_RANK1: u64 = 0x6100_0000_0000;
 
 /// [`RowCopyProbe`] wired directly to [`MockVramPeerBackend`] so CPU tests
 /// execute real byte copies between `state_pool`, device overflow, and pinned
@@ -62,7 +62,7 @@ impl RowCopyProbe for MockOverflowRowProbe {
 /// Attach a backed [`SnapshotOverflow`] tier (with `device_rows` device rows,
 /// `host_rows` pinned host rows, and an optional carved transfer row) to
 /// `serving` and register its memory regions in `backend`.
-fn attach_backed_overflow(
+pub(super) fn attach_backed_overflow(
     serving: &mut Serving,
     table: &PeerMemoryTable,
     backend: &Arc<MockVramPeerBackend>,

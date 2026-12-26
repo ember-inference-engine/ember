@@ -29,6 +29,7 @@ pub(super) fn bid(prefix_hash: Option<u64>, estimated_pages: usize) -> DpLaneBid
         prefix_hash,
         content_prefixes: ContentPrefixes::EMPTY,
         estimated_pages,
+        interactive: false,
         owner: None,
     }
 }
@@ -1489,6 +1490,7 @@ fn content_prefix_routing_coalesces_4x225_aider_runs_and_stays_balanced() {
                 prefix_hash: Some(10_000 + (ex as u64) * 4 + run as u64),
                 content_prefixes: cp,
                 estimated_pages: 24,
+                interactive: false,
                 owner: None,
             })
             .collect();
@@ -1800,6 +1802,7 @@ fn narrow_content_prefixes_keep_multi_turn_owner_and_spread_concurrent_primers()
             prefix_hash: None,
             content_prefixes: primer,
             estimated_pages: 16,
+            interactive: false,
             owner: None,
         })
         .collect();
@@ -1851,12 +1854,14 @@ fn narrow_content_prefixes_keep_multi_turn_owner_and_spread_concurrent_primers()
             prefix_hash: None,
             content_prefixes: cold_cp,
             estimated_pages: 16,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: None,
             content_prefixes: next_turn,
             estimated_pages: 16,
+            interactive: false,
             owner: None,
         },
     ];
@@ -1944,12 +1949,14 @@ fn wide_headerless_content_prefixes_use_affinity_slack_and_pin_lookahead() {
             prefix_hash: None,
             content_prefixes: cp_cold,
             estimated_pages: 16,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: None,
             content_prefixes: cp_a2,
             estimated_pages: 16,
+            interactive: false,
             owner: None,
         },
     ];
@@ -1979,12 +1986,14 @@ fn cp2_pair_spread_covers_narrow_heavy_cold_fresh_balance_and_concurrent_dup() {
             prefix_hash: Some(2001),
             content_prefixes: ContentPrefixes::EMPTY,
             estimated_pages: 256,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: Some(2002),
             content_prefixes: ContentPrefixes::EMPTY,
             estimated_pages: 256,
+            interactive: false,
             owner: None,
         },
     ];
@@ -2053,7 +2062,7 @@ fn heavy_cold_window_never_exceeds_content_skew_on_c256_aider_load() {
     // min_active = 180, whereas deep headerless content_skew is capped at 6.
     // Heavy-cold avoidance must cap post-assignment skew <= content_skew so
     // unkeyed cold arrivals on one rank can never push peer ranks > min_active + 6
-    // and spill returning warm multi-turn sessions cold (#2479 c139340).
+    // and spill returning warm multi-turn sessions cold.
     let mut router = DpRankAssigner::new(4, 256, 100_000, 32, 65_536);
     router.set_wide_batch_buckets([1, 2, 4, 6, 8, 16, 32, 64, 128, 256]);
     router.active_lanes = vec![180, 180, 180, 180];

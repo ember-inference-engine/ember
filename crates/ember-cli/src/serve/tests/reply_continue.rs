@@ -1169,6 +1169,154 @@ fn a_reply_never_displaces_an_exact_checkpoint() {
     assert!(!serving.cached.iter().any(|entry| entry.is_reply()));
 }
 
+/// Base-red: sharing the single read-only `InsertPrecheck` between
+/// `store_reply_row`'s capacity guard and checkpoint insertion removes the
+/// redundant full-ring `entry.pages()` sum without changing spare-leaf
+/// acceptance or `page_capacity` vs `budget` refusal precedence.
+#[test]
+fn stored_reply_scans_ring_once_and_accepted_spare_is_preserved() {
+    // 1. Accepted-spare behavior: resident = head 2 + exact parent 1 +
+    //    other conversation head 2 + its reply leaf 1 = 6 pages, capacity 6.
+    //    The new reply owns 1 page -> 7 > 6, but the spare leaf frees 1 page,
+    //    so the store is accepted and evicts only that reply leaf.
+    let mut serving = reply_cache_serving(Some(6));
+    serving.exact_resume = true;
+    serving.exact_continue = true;
+    serving.reply_continue = true;
+    let head_tokens = prompt(256);
+    let (head, _) = store_chain_entry(&mut serving, &head_tokens, None, 16);
+    let parent_tokens: Vec<u32> = head_tokens
+        .iter()
+        .copied()
+        .chain(5_000_000..5_000_128)
+        .collect();
+    let (parent_slot, _) = store_chain_entry(&mut serving, &parent_tokens, Some(head), 16);
+    let other_tokens: Vec<u32> = (2_000_000..2_000_000 + 256).collect();
+    let (other_head, _) = store_chain_entry(&mut serving, &other_tokens, None, 16);
+    let other_reply: Vec<u32> = (3_000_000..3_000_000 + PAGE as u32).collect();
+    let mut other_lease = lease(&serving, 1);
+    let mut other_lane_pages = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == other_head)
+        .unwrap()
+        .pages
+        .clone();
+    other_lane_pages.push(other_lease.pages()[0] as i32);
+    let other_leaf = publish_reply(
+        &mut serving,
+        &other_tokens,
+        &other_reply,
+        &other_lane_pages,
+        &mut other_lease,
+    );
+    assert_eq!(
+        serving
+            .cached
+            .iter()
+            .map(|entry| entry.pages(PAGE))
+            .sum::<u64>(),
+        6
+    );
+    let reply: Vec<u32> = (4_000_000..4_000_000 + PAGE as u32).collect();
+    let mut leaf_lease = lease(&serving, 1);
+    let mut lane_pages = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == parent_slot)
+        .unwrap()
+        .pages
+        .clone();
+    lane_pages.push(leaf_lease.pages()[0] as i32);
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &parent_tokens,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    let plan = serving.reply_plan(&turn, parent_tokens.len()).unwrap();
+    let row = serving.reply_row(Some(plan.parent)).unwrap();
+    assert_eq!(
+        serving.store_reply_row(row, &turn, plan, Some(&mut leaf_lease)),
+        Ok(())
+    );
+    assert!(serving.cached.iter().any(|entry| entry.slot == parent_slot));
+    assert!(serving
+        .cached
+        .iter()
+        .any(|entry| entry.slot == row && entry.is_reply()));
+    assert!(!serving.cached.iter().any(|entry| entry.slot == other_leaf));
+    assert_eq!(
+        serving
+            .cached
+            .iter()
+            .map(|entry| entry.pages(PAGE))
+            .sum::<u64>(),
+        6
+    );
+
+    // 2. Visit-count bound on a large ring with headroom (no capacity/spare
+    //    branch): fixed visits each entry once in the shared precheck; base
+    //    visits N in the inline sum plus N in insertion precheck.
+    let mut serving = reply_continue_serving();
+    serving
+        .prefix_boot
+        .as_mut()
+        .expect("prefix boot")
+        .capacity_pages = Some(1_000_000);
+    let head_tokens = prompt(256);
+    let (head, _) = store_chain_entry(&mut serving, &head_tokens, None, 16);
+    let fillers: Vec<_> = {
+        let boot = serving.prefix_boot.as_ref().expect("prefix boot");
+        (0..64i64)
+            .map(|i| crate::serve::tests::cached_for(boot, &[], 10_000 + i, 0, 0))
+            .collect()
+    };
+    for entry in fillers {
+        serving.cached.push_front(entry);
+    }
+    let reply: Vec<u32> = (9_000_000..9_000_000 + PAGE as u32).collect();
+    let mut leaf_lease = lease(&serving, 1);
+    let mut lane_pages = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == head)
+        .unwrap()
+        .pages
+        .clone();
+    lane_pages.push(leaf_lease.pages()[0] as i32);
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &head_tokens,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    let plan = serving.reply_plan(&turn, head_tokens.len()).unwrap();
+    let row = serving.reply_row(Some(plan.parent)).unwrap();
+    let n = serving.cached.len();
+    assert!(n >= 65);
+    crate::serve::cache::reset_prefix_pages_visits();
+    assert_eq!(
+        serving.store_reply_row(row, &turn, plan, Some(&mut leaf_lease)),
+        Ok(())
+    );
+    let visits = crate::serve::cache::prefix_pages_visits();
+    assert!(
+        visits >= n,
+        "the single precheck must count every entry once: {visits} < {n}"
+    );
+    assert!(
+        visits < 2 * n,
+        "base visits each entry twice (inline sum + precheck = at least {}), \
+         fixed visits once ({visits}, n={n})",
+        2 * n
+    );
+}
+
 /// `stale_reply_leaves` names this conversation's earlier, non-continued reply
 /// leaf (the one a new decode-end row under a deeper parent supersedes) and
 /// never another conversation's leaf hanging off the shared head.
@@ -1929,6 +2077,122 @@ fn pinned_unfolded_continued_reply_re_enforces_budget_so_decode_end_reply_stores
     );
 }
 
+#[test]
+fn continued_reply_fold_uses_front_child_adjacency_without_ring_scans() {
+    // On the free ring with overflow unset, `take_over_continued_reply` returns
+    // false and the extension store evicts nothing, so the only fold is the
+    // adjacent `[child, leaf, ...]` fold at finish time.
+    let (mut serving, _root, leaf, continuing) = continued_reply();
+    let admission = admit(&mut serving, &continuing);
+    assert_eq!(admission.resume.prefix_slot, leaf);
+    crate::serve::reply_continue::reset_fold_scan_entries();
+    finish_hit(&mut serving, &admission, &continuing);
+    assert_eq!(serving.metrics.reply_rows_folded, 1);
+    assert_eq!(
+        crate::serve::reply_continue::fold_scan_entries(),
+        0,
+        "adjacent continued-reply fold must be O(1): base scans the whole ring"
+    );
+    assert!(!serving.cached.iter().any(|entry| entry.slot == leaf));
+    assert_eq!(spans(&serving), [PAGE, 2 * PAGE, 400, continuing.len()]);
+}
+
+#[test]
+fn non_adjacent_continued_reply_fold_falls_back_to_one_guarded_scan() {
+    let (mut serving, _root, leaf, continuing) = continued_reply();
+    let admission = admit(&mut serving, &continuing);
+    assert_eq!(admission.resume.prefix_slot, leaf);
+    // Insert a valid PAGE=128 in-domain unrelated entry via production
+    // `store_chain_entry` so the extension's `push_front` leaves
+    // `[child, unrelated, leaf, ...]` and forces the single-pass fallback.
+    let (_unrelated, _) = store_chain_entry(&mut serving, &[777_777; PAGE], None, 16);
+    let entries_before = serving.cached.len();
+    crate::serve::reply_continue::reset_fold_scan_entries();
+    finish_hit(&mut serving, &admission, &continuing);
+    assert_eq!(serving.metrics.reply_rows_folded, 1);
+    assert_eq!(
+        crate::serve::reply_continue::fold_scan_entries(),
+        entries_before + 1,
+        "extension adds one entry; fused fallback visits each entry once (base: pre-check + full merge scan)"
+    );
+    assert_eq!(
+        serving.cached.len(),
+        entries_before,
+        "capacity 256 holds chain + one 1-page unrelated entry: no eviction, child added, leaf folded"
+    );
+    assert!(!serving.cached.iter().any(|entry| entry.slot == leaf));
+    let merged = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == admission.resume.snapshot_slot)
+        .expect("the extended child replaced the reply leaf");
+    let parent_span = merged
+        .parent_slot()
+        .and_then(|parent| serving.cached.iter().find(|entry| entry.slot == parent))
+        .map(|entry| entry.key.span());
+    assert_eq!(
+        parent_span,
+        Some(400),
+        "child hangs from the exact-P checkpoint that parented the reply leaf"
+    );
+}
+
+#[test]
+fn two_child_continued_reply_fold_refuses_when_parent_flags_were_reset() {
+    let (mut serving, _root, leaf, continuing) = continued_reply();
+    // Add a hidden child R under the reply leaf via production `store_chain_entry`,
+    // then restore the parent's `(had_child, shared_or_forked)` flags the way
+    // `store_reply_row` does after storing a reply child. R's span exceeds
+    // `continuing` so admission still hits `leaf`.
+    let leaf_tokens = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == leaf)
+        .expect("leaf resident")
+        .key
+        .prefix
+        .tokens
+        .as_slice()
+        .to_vec();
+    let mut hidden_tokens = leaf_tokens;
+    hidden_tokens.resize(hidden_tokens.len() + 2 * PAGE, 0u32);
+    let (hidden, _) = store_chain_entry(&mut serving, &hidden_tokens, Some(leaf), 16);
+    for entry in serving.cached.iter_mut() {
+        if entry.slot == leaf {
+            let link = entry.link.as_mut().expect("leaf link");
+            link.had_child = false;
+            link.shared_or_forked = false;
+            link.reply = true;
+        }
+        if entry.slot == hidden {
+            entry.link.as_mut().expect("hidden link").reply = true;
+        }
+    }
+    let admission = admit(&mut serving, &continuing);
+    assert_eq!(admission.resume.prefix_slot, leaf);
+    finish_hit(&mut serving, &admission, &continuing);
+    assert_eq!(
+        serving.metrics.reply_rows_folded, 0,
+        "two children: fold refuses"
+    );
+    for slot in [leaf, hidden, admission.resume.snapshot_slot] {
+        assert!(
+            serving.cached.iter().any(|entry| entry.slot == slot),
+            "slot {slot} must survive; fast path must not orphan the hidden child"
+        );
+    }
+    let leaf_link = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == leaf)
+        .and_then(|entry| entry.link)
+        .expect("leaf link survives");
+    assert!(
+        !leaf_link.shared_or_forked,
+        "non-policy fold probe must leave base ChainLink::shared_or_forked eviction policy unchanged"
+    );
+}
+
 /// Regression for `#2186 rev=8471` Note 1: `store_reply_row` inserts a *reply*
 /// row (`is_reply() == true`), which does not add an exact child under
 /// `plan.parent`. In an over-budget exact branch (`17 > 16`, with no reply
@@ -2253,6 +2517,456 @@ fn cache_salt_isolates_reply_continue_leaves() {
             miss.resume.snapshot_slot,
         );
     }
+}
+
+#[test]
+fn reply_plan_equal_span_uses_endpoint_index_and_preserves_stale_fallback() {
+    let mut serving = reply_continue_serving();
+    let page = serving.page_tokens.max(1);
+    let prompt: Vec<u32> = (0..page as u32).collect();
+    let reply: Vec<u32> = (page as u32..2 * page as u32).collect();
+    let full: Vec<u32> = prompt.iter().chain(reply.iter()).copied().collect();
+    let render = prefix_render(false, &serving.render);
+    let base_key = serving
+        .prefix_boot
+        .as_ref()
+        .expect("prefix boot")
+        .key(prompt.clone(), render);
+    let domain = base_key.domain_digest();
+    let parent_slot = 1i64;
+    let parent_lease = lease(&serving, 1);
+    let mk = |slot: i64, tokens: Vec<u32>, lease: Option<ember_core::PageLease>| {
+        let pages = tokens.len() / page;
+        let page_ids: Vec<i32> = lease
+            .as_ref()
+            .map(|lease| lease.pages().iter().map(|&p| p as i32).collect())
+            .unwrap_or_default();
+        let chain = crate::session_cache::BlockChain::new(page, domain, &tokens);
+        let mut key = base_key.clone();
+        key.prefix.tokens = tokens.into();
+        CachedPrefix {
+            key,
+            slot,
+            page_base: 0,
+            pages: page_ids,
+            lease,
+            stored_pages: pages,
+            page_count: pages,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            writer: None,
+            seq: slot as u64 + 1,
+            last_used: slot as u64 + 1,
+            last_active_ms: 0,
+            arm: StateArm::Speculative,
+            chain: Some(std::sync::Arc::new(chain)),
+            link: Some(ChainLink {
+                parent: None,
+                reply: false,
+                stored_alloc: 0,
+                stored_turns: 0,
+                had_child: false,
+                shared_or_forked: false,
+                reused: false,
+            }),
+        }
+    };
+    let mut entries = Vec::with_capacity(4097);
+    entries.push(mk(parent_slot, prompt.clone(), Some(parent_lease)));
+    for i in 0..4096i64 {
+        let toks: Vec<u32> = (0..page as i64)
+            .map(|j| 10_000u32 + (i * page as i64 + j) as u32)
+            .collect();
+        entries.push(mk(1000 + i, toks, None));
+    }
+    serving.cached = entries
+        .into_iter()
+        .collect::<crate::serve::cache::CachedRing>();
+    serving.resident_chain_index = crate::serve::cache::ResidentChainIndex::new();
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+
+    let mut lane_pages = serving.cached[0].pages.clone();
+    let reply_lease = lease(&serving, 1);
+    lane_pages.extend(reply_lease.pages().iter().map(|&p| p as i32));
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &prompt,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+
+    // (1) Synced unique index: indexed probe, no full equal-span scan.
+    crate::serve::reply_continue::reset_reply_plan_visits();
+    let plan = serving
+        .reply_plan(&turn, prompt.len())
+        .expect("parent plan");
+    assert_eq!(plan.parent, parent_slot);
+    assert!(
+        crate::serve::reply_continue::reply_plan_visits() <= 2,
+        "synced equal-span probe must inspect O(bucket), not the 4,096-entry ring"
+    );
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_chain_extensions(),
+        1,
+        "synced path extends the verified parent chain once"
+    );
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_indexed_probes(),
+        1,
+        "synced path enters the endpoint probe once"
+    );
+
+    // (2) Stale tail equal-span: push_back via DerefMut bumps the ring epoch.
+    // Fixed code must skip chain extension/hashing and run base's exact `.any`.
+    serving.cached.push_back(mk(99999, full, None));
+    assert!(!serving
+        .resident_chain_index
+        .is_synced_to_ring(&serving.cached));
+    crate::serve::reply_continue::reset_reply_plan_visits();
+    assert_eq!(
+        serving.reply_plan(&turn, prompt.len()).err(),
+        Some("equal_span")
+    );
+    assert!(
+        crate::serve::reply_continue::reply_plan_visits() > 4_096,
+        "stale equal-span check must fall back to the base full-ring scan"
+    );
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_chain_extensions(),
+        0,
+        "stale index must skip parent_chain.extend/fed_slice hashing entirely"
+    );
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_indexed_probes(),
+        0,
+        "stale index must not enter the indexed probe"
+    );
+
+    // (3) Synced equal-span: indexed probe returns the tail duplicate.
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+    crate::serve::reply_continue::reset_reply_plan_visits();
+    assert_eq!(
+        serving.reply_plan(&turn, prompt.len()).err(),
+        Some("equal_span")
+    );
+    assert!(crate::serve::reply_continue::reply_plan_visits() <= 2);
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_chain_extensions(),
+        1
+    );
+    assert_eq!(crate::serve::reply_continue::reply_plan_indexed_probes(), 1);
+}
+
+#[test]
+fn reply_plan_after_store_reply_row_stale_fallback_pays_no_chain_extension() {
+    let mut serving = reply_continue_serving();
+    let page = serving.page_tokens.max(1);
+    let prompt = prompt(page);
+    let (parent_slot, _) = store_chain_entry(&mut serving, &prompt, None, 16);
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+    let reply: Vec<u32> = (1_000_000..1_000_000 + page as u32).collect();
+    let mut reply_lease = lease(&serving, 1);
+    let mut lane_pages = serving
+        .cached
+        .iter()
+        .find(|entry| entry.slot == parent_slot)
+        .expect("parent is resident")
+        .pages
+        .clone();
+    lane_pages.extend(reply_lease.pages().iter().map(|&p| p as i32));
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &prompt,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    crate::serve::reply_continue::reset_reply_plan_visits();
+    let plan = serving
+        .reply_plan(&turn, prompt.len())
+        .expect("parent plan");
+    assert_eq!(plan.parent, parent_slot);
+    assert_eq!(crate::serve::reply_continue::reply_plan_visits(), 1);
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_chain_extensions(),
+        1
+    );
+    assert_eq!(crate::serve::reply_continue::reply_plan_indexed_probes(), 1);
+
+    let row = serving.reply_row(Some(plan.parent)).expect("free ring row");
+    assert_eq!(
+        serving.store_reply_row(row, &turn, plan, Some(&mut reply_lease)),
+        Ok(()),
+        "real reply store under the speculative parent"
+    );
+    assert_eq!(serving.cached[0].slot, row, "reply leaf pushed to front");
+    let stale_after_store = !serving
+        .resident_chain_index
+        .is_synced_to_ring(&serving.cached);
+
+    crate::serve::reply_continue::reset_reply_plan_visits();
+    assert_eq!(
+        serving.reply_plan(&turn, prompt.len()).err(),
+        Some("equal_span"),
+        "the stored reply leaf is the equal-span duplicate"
+    );
+    assert_eq!(
+        crate::serve::reply_continue::reply_plan_visits(),
+        3,
+        "parent scan (front reply leaf skipped, parent found) + equal-span match at front leaf"
+    );
+    if stale_after_store {
+        assert_eq!(
+            crate::serve::reply_continue::reply_plan_chain_extensions(),
+            0,
+            "base stale store->plan must pay zero extend/hash"
+        );
+        assert_eq!(
+            crate::serve::reply_continue::reply_plan_indexed_probes(),
+            0,
+            "base stale store->plan must skip the indexed probe"
+        );
+    } else {
+        // store_reply_row preserves sync, so the
+        // next plan takes the indexed probe at the same 3-visit result.
+        assert_eq!(
+            crate::serve::reply_continue::reply_plan_chain_extensions(),
+            1
+        );
+        assert_eq!(crate::serve::reply_continue::reply_plan_indexed_probes(), 1);
+    }
+}
+
+#[test]
+fn reply_plan_parent_lookup_uses_endpoint_index_and_falls_back_exactly() {
+    let mut serving = reply_continue_serving();
+    let page = serving.page_tokens.max(1);
+    let base_prompt = prompt(page);
+    let reply: Vec<u32> = (1_000_000..1_000_000 + page as u32).collect();
+    let render = prefix_render(false, &serving.render);
+    let base_key = serving
+        .prefix_boot
+        .as_ref()
+        .expect("prefix boot")
+        .key(base_prompt.clone(), render);
+    let domain = base_key.domain_digest();
+    let parent_slot = 54242i64;
+    let parent_lease = lease(&serving, 1);
+    let mk = |slot: i64, tokens: Vec<u32>, lease: Option<ember_core::PageLease>| -> CachedPrefix {
+        let pages = tokens.len() / page;
+        let page_ids: Vec<i32> = lease
+            .as_ref()
+            .map(|l| l.pages().iter().map(|&p| p as i32).collect())
+            .unwrap_or_default();
+        let chain = crate::session_cache::BlockChain::new(page, domain, &tokens);
+        let mut key = base_key.clone();
+        key.prefix.tokens = tokens.into();
+        CachedPrefix {
+            key,
+            slot,
+            page_base: 0,
+            pages: page_ids,
+            lease,
+            stored_pages: pages,
+            page_count: pages,
+            snapshot_pages: 0..0,
+            in_use: false,
+            shared_readers: 0,
+            row_reuse_inflight: false,
+            poisoned: false,
+            host_origin: None,
+            writer: None,
+            seq: slot as u64 + 1,
+            last_used: slot as u64 + 1,
+            last_active_ms: 0,
+            arm: StateArm::Speculative,
+            chain: Some(std::sync::Arc::new(chain)),
+            link: Some(ChainLink {
+                parent: None,
+                reply: false,
+                stored_alloc: 0,
+                stored_turns: 0,
+                had_child: false,
+                shared_or_forked: false,
+                reused: false,
+            }),
+        }
+    };
+
+    // 4,096 unrelated indexed entries in front, matching parent at the tail.
+    let mut entries = Vec::with_capacity(4097);
+    for i in 0..4096i64 {
+        let toks: Vec<u32> = (0..page as i64)
+            .map(|j| 10_000u32 + (i * page as i64 + j) as u32)
+            .collect();
+        entries.push(mk(1000 + i, toks, None));
+    }
+    entries.push(mk(parent_slot, base_prompt.clone(), Some(parent_lease)));
+    serving.cached = entries
+        .into_iter()
+        .collect::<crate::serve::cache::CachedRing>();
+    serving.resident_chain_index = crate::serve::cache::ResidentChainIndex::new();
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+    let lane_pages: Vec<i32> = serving
+        .cached
+        .iter()
+        .find(|e| e.slot == parent_slot)
+        .unwrap()
+        .pages
+        .clone();
+    let turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &base_prompt,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+
+    // (1) Synced unique index: O(bucket), not 4,097 probes.
+    crate::serve::reply_continue::reset_reply_parent_scan_visits();
+    let plan = serving
+        .reply_plan(&turn, base_prompt.len())
+        .expect("parent plan");
+    assert_eq!(plan.parent, parent_slot);
+    assert!(
+        crate::serve::reply_continue::reply_parent_scan_visits() <= 2,
+        "synced parent lookup must inspect O(bucket), got {} visits",
+        crate::serve::reply_continue::reply_parent_scan_visits()
+    );
+
+    // (2) Synced `no_exact_parent` miss also finishes in O(bucket), not O(N).
+    let missing_prompt: Vec<u32> = (9_000_000..9_000_000 + page as u32).collect();
+    let missing_turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &missing_prompt,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    crate::serve::reply_continue::reset_reply_parent_scan_visits();
+    assert_eq!(
+        serving
+            .reply_plan(&missing_turn, missing_prompt.len())
+            .err(),
+        Some("no_exact_parent")
+    );
+    assert!(
+        crate::serve::reply_continue::reply_parent_scan_visits() <= 2,
+        "synced missing-parent lookup must not fall back to O(N) scan, got {}",
+        crate::serve::reply_continue::reply_parent_scan_visits()
+    );
+
+    // (3) Stale epoch (DerefMut push_back): must fall back to the exact ring scan.
+    serving.cached.push_back(mk(
+        99999,
+        (2_000_000..2_000_000 + page as u32).collect(),
+        None,
+    ));
+    assert!(!serving
+        .resident_chain_index
+        .is_synced_to_ring(&serving.cached));
+    crate::serve::reply_continue::reset_reply_parent_scan_visits();
+    let plan = serving
+        .reply_plan(&turn, base_prompt.len())
+        .expect("stale parent plan");
+    assert_eq!(plan.parent, parent_slot);
+    assert!(crate::serve::reply_continue::reply_parent_scan_visits() > 4_096);
+
+    // (4) Multiple matching parents in the same endpoint bucket: must return
+    //     the minimum deque index, preserving `.find` first-match semantics.
+    let earlier_slot = 6161i64;
+    let earlier_lease = lease(&serving, 1);
+    serving.cached[2048] = mk(earlier_slot, base_prompt.clone(), Some(earlier_lease));
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+    crate::serve::reply_continue::reset_reply_parent_scan_visits();
+    let plan = serving
+        .reply_plan(&turn, base_prompt.len())
+        .expect("multi-parent bucket plan");
+    assert_eq!(plan.parent, earlier_slot);
+    assert!(crate::serve::reply_continue::reply_parent_scan_visits() <= 3);
+
+    // (5) Cold shared-head fallback (`parent_span < prompt.len()`): exact head match.
+    let long_prompt = prompt(2 * page);
+    let head_tokens = long_prompt[..page].to_vec();
+    let head_key = serving
+        .prefix_boot
+        .as_ref()
+        .expect("prefix boot")
+        .key(long_prompt.clone(), render);
+    let head_domain = head_key.domain_digest();
+    let head_lease = lease(&serving, 1);
+    let head_chain = crate::session_cache::BlockChain::new(page, head_domain, &head_tokens);
+    let mut head_key_mut = head_key;
+    head_key_mut.prefix.tokens = head_tokens.into();
+    let page_ids: Vec<i32> = head_lease.pages().iter().map(|&p| p as i32).collect();
+    let head_entry = CachedPrefix {
+        key: head_key_mut,
+        slot: 5555,
+        page_base: 0,
+        pages: page_ids,
+        lease: Some(head_lease),
+        stored_pages: 1,
+        page_count: 1,
+        snapshot_pages: 0..0,
+        in_use: false,
+        shared_readers: 0,
+        row_reuse_inflight: false,
+        poisoned: false,
+        host_origin: None,
+        writer: None,
+        seq: 6000,
+        last_used: 6000,
+        last_active_ms: 0,
+        arm: StateArm::Speculative,
+        chain: Some(std::sync::Arc::new(head_chain)),
+        link: Some(ChainLink {
+            parent: None,
+            reply: false,
+            stored_alloc: 0,
+            stored_turns: 0,
+            had_child: false,
+            shared_or_forked: false,
+            reused: false,
+        }),
+    };
+    serving.cached = std::iter::once(head_entry).collect::<crate::serve::cache::CachedRing>();
+    serving.resident_chain_index = crate::serve::cache::ResidentChainIndex::new();
+    serving
+        .resident_chain_index
+        .ensure_synced(&serving.cached, page);
+    let head_turn = crate::serve::reply_continue::ReplyTurn {
+        prompt: &long_prompt,
+        reply: &reply,
+        reasoning_expected: false,
+        cache_salt: None,
+        page_base: 0,
+        pages: &lane_pages,
+    };
+    crate::serve::reply_continue::reset_reply_parent_scan_visits();
+    let plan = serving
+        .reply_plan(&head_turn, page)
+        .expect("head parent plan");
+    assert_eq!(plan.parent, 5555);
+    assert!(crate::serve::reply_continue::reply_parent_scan_visits() <= 2);
 }
 
 #[test]

@@ -1584,7 +1584,7 @@ enum PrefetchBacking {
     /// Lazily allocated pageable overflow buffer (`staging_bytes` bytes).
     Pageable(#[allow(dead_code)] Box<[u8]>),
     /// External buffer owned by `WorkerSetup::prefetch` or a test fixture.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "cuda")))]
     External,
 }
 
@@ -1722,8 +1722,8 @@ trait FrameTransfer {
 }
 
 /// The production transfer stream: one `cuStreamWaitValue32`, one
-/// `cuStreamWaitEvent`, two HtoD copies (or one fused SM copy kernel on the
-/// captured mailbox path) and `cuEventRecord`.
+/// `cuStreamWaitEvent`, one batched (or two scalar) HtoD copies (or one fused
+/// SM copy kernel on the captured mailbox path) and `cuEventRecord`.
 struct CudaFrameTransfer<'a> {
     cuda: &'a ember_cuda::Cuda,
     stream: u64,
@@ -1804,13 +1804,26 @@ impl FrameTransfer for CudaFrameTransfer<'_> {
         }
         #[cfg(not(feature = "cuda"))]
         let _ = scale_offset;
-        if weight_bytes > 0 {
-            self.upload(weight_dst, weight_src, weight_bytes, "weight")?;
-        }
-        if scale_bytes > 0 {
-            self.upload(scale_dst, scale_src, scale_bytes, "scale")?;
-        }
-        Ok(())
+        raw_batch::dispatch_non_sm_pair_upload(
+            self.stream,
+            self.sm_copy.is_none() && self.cuda.htod_batch_available(),
+            weight_dst,
+            weight_src,
+            weight_bytes,
+            scale_dst,
+            scale_src,
+            scale_bytes,
+            |copies| {
+                // SAFETY: `weight_src` and `scale_src` name disjoint readable spans
+                // inside the live DEVICEMAP-pinned staging frame owned by the caller
+                // (`scale_offset + scale_bytes <= staging_bytes`), and both device
+                // destinations are this table's signed compact planes ordered after
+                // the consumer and staging waits already enqueued on `self.stream`.
+                unsafe { self.cuda.copy_htod_batch_async_raw(self.stream, copies) }
+                    .with_context(|| format!("Engram layer {} weight+scale upload", self.layer))
+            },
+            |dst, src, bytes, what| self.upload(dst, src, bytes, what),
+        )
     }
 
     fn record_ready(&self) -> Result<()> {
@@ -3049,7 +3062,7 @@ impl MailboxDelivery {
     /// The per-table HtoD enqueue is injected so the CPU test can run the
     /// real success path (pending release, slot waits, frame arithmetic and
     /// ticket push) without a CUDA context.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "cuda")))]
     fn complete_prefetch_with(
         &mut self,
         graph: &str,
@@ -3157,7 +3170,7 @@ impl MailboxDelivery {
                 PrefetchBacking::Pageable(_) => {
                     copy_prefetch_to_staging(table, slot, frame, *rows);
                 }
-                #[cfg(test)]
+                #[cfg(all(test, not(feature = "cuda")))]
                 PrefetchBacking::External => {
                     copy_prefetch_to_staging(table, slot, frame, *rows);
                 }
@@ -4897,6 +4910,7 @@ pub(crate) fn zero_compact_planes(
 mod cp_shard;
 mod mode_policy;
 mod packed;
+mod raw_batch;
 mod shared_gather;
 mod stall_report;
 mod subslice;

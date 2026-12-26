@@ -307,7 +307,7 @@ mod tests {
     fn window_hook_guard_abort_flags_are_independent() {
         for (abort_join, abort_solo) in [(false, false), (true, false), (false, true), (true, true)]
         {
-            let table = TableCoalescer::new(1);
+            let table = TableCoalescer::new(1, Arc::default());
             let join = Arc::new(BoundedBarrier::new(2));
             let ready = Arc::new(BoundedSignal::new());
             let solo_join = Arc::new(BoundedBarrier::new(2));

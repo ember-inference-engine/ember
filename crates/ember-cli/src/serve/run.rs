@@ -852,7 +852,6 @@ pub(crate) fn serve(
     capture_dir: Option<&Path>,
     capture_max_bytes: u64,
     cors_origins: &[String],
-    prefix_cache: bool,
     allow_ignore_eos: bool,
     allow_test_requests: bool,
     greedy: bool,
@@ -979,13 +978,10 @@ pub(crate) fn serve(
     // falls back to the dense ladder when the package has no signed
     // speculative graph. `--deterministic` is the only retained dense control.
     let mtp = !deterministic;
-    // `--prefix-cache` is the operator's legacy single-entry control. Keep
-    // that raw choice for the per-rank recursion below; the effective resident
-    // reuse used by this boot is the legacy entry OR the default block-chain
-    // session cache. `--deterministic` keeps its uncached diagnostic boot.
-    let legacy_prefix_cache = prefix_cache && !deterministic;
-    let mut session_cache_enabled = !deterministic && !legacy_prefix_cache;
-    let mut prefix_cache = legacy_prefix_cache || session_cache_enabled;
+    // Every non-deterministic boot enables the block-chain session cache;
+    // `--deterministic` keeps its uncached diagnostic boot.
+    let mut session_cache_enabled = !deterministic;
+    let mut prefix_cache = session_cache_enabled;
     let prefill_batch = if deterministic {
         PrefillBatch::Off
     } else {
@@ -1011,9 +1007,6 @@ pub(crate) fn serve(
     // whatever is queued.
     let wave_quiet_gap_us = if deterministic { 0 } else { wave_quiet_gap_us };
     let wave_gather_cap_us = if deterministic { 0 } else { wave_gather_cap_us };
-    // The effective reuse above turns the existing prefix page/state machinery
-    // on for the block-chain session cache; the legacy --prefix-cache spelling
-    // keeps its single-entry control.
     // The warm restart is a store over the resident session cache. It is
     // deliberately single-rank in this slice: the record layout names a rank,
     // and the SIGINT park has no step-0 admission plan to agree its shards
@@ -1029,10 +1022,7 @@ pub(crate) fn serve(
         warm_restart
     };
     if warm_restart.is_some() && !session_cache_enabled {
-        config_bail!(
-            "--warm-restart-dir requires the resident session cache; --prefix-cache selects \
-             the legacy single-entry path, which keeps no record to park"
-        );
+        config_bail!("--warm-restart-dir requires the resident session cache");
     }
     warm_restart = if warm_restart.is_some()
         && (gpus.is_some()
@@ -1160,7 +1150,6 @@ pub(crate) fn serve(
                             capture_dir,
                             capture_max_bytes,
                             cors_origins,
-                            legacy_prefix_cache,
                             allow_ignore_eos,
                             allow_test_requests,
                             greedy,
@@ -1834,7 +1823,7 @@ pub(crate) fn serve(
     // previous no-reuse default served: a declared shared ring with fewer than
     // two rows above the live block cannot hold resident checkpoint entries.
     // Fall back to the no-reuse path for the automatic arm only; an explicit
-    // --prefix-cache or --snapshot-rows keeps its typed geometry refusal, and a
+    // --snapshot-rows keeps its typed geometry refusal, and a
     // page-size disagreement between the signed contracts still refuses below.
     if session_cache_enabled
         && snapshot_rows_cap == 0
@@ -3255,7 +3244,7 @@ pub(crate) fn serve(
             crate::dogfood::RequestCollectors::open(request_log, capture_dir, capture_max_bytes)?
         }
     };
-    // Owner: speculative decoding (#998). Remove when planner changes no longer
+    // Owner: agent-ember-mtp (#998). Remove when planner changes no longer
     // require exact main-boot replay or an equivalent permanent recorder lands.
     let full_ledger = std::env::var_os("EMBER_MTP_PLANNER_LEDGER");
     let fleet_ledger = std::env::var_os("EMBER_MTP_PLANNER_FLEET");
@@ -3584,6 +3573,7 @@ pub(crate) fn serve(
         spec_next_pool: std::collections::BTreeSet::new(),
         spec_boundary_prepares: 0,
         spec_post_sync_tail: PostSyncTail::default(),
+        narrow_header_ahead: Default::default(),
         spec_prepared_step_used: false,
         spec_post_sync_start: None,
         spec_frames_built_during_flight: 0,
@@ -3760,6 +3750,11 @@ pub(crate) fn serve(
     }
     serving.round_journal = RoundJournal::new(serving.metrics.journal.clone(), serving.rank);
     serving.metrics.peer_block_cache = Some(serving.peer_block_cache.metrics_handle());
+    if serving.s.session.is_some() && serving.kv_pool.is_none() {
+        if let Some(dm) = serving.rank_world_ref().and_then(|w| w.dual_mode()) {
+            dm.lock_wide_only();
+        }
+    }
     serving.metrics.dual_mode = serving
         .rank_world_ref()
         .and_then(|w| w.dual_mode_arc())
@@ -3770,6 +3765,12 @@ pub(crate) fn serve(
         .map(|w| {
             super::phase_metrics::WideRebalanceMetricsHandle::new(Arc::clone(w.wide_rebalance()))
         });
+    if serving.deterministic {
+        serving
+            .mtp_split_depth
+            .sa_tail
+            .set_fleet_corpus_enabled(false);
+    }
     if super::phase_metrics::sa_tail_boot_supported(
         serving.s.staging.sa_extension.is_some(),
         serving
@@ -4094,6 +4095,18 @@ pub(crate) fn serve(
             std::sync::Arc::clone(&serving.raw_body_cache),
         ),
     );
+    let gpu_targets: Vec<(usize, i32)> = match crate::rank_group::installed_ref() {
+        Some(local_world) if rank.unwrap_or(0) == 0 => {
+            local_world.gpus().iter().copied().enumerate().collect()
+        }
+        Some(_) => Vec::new(),
+        None => vec![(rank.unwrap_or(0), gpu)],
+    };
+    if let Some(gpu_telemetry) =
+        super::gpu_telemetry::GpuTelemetryHandle::try_open_for_devices(&gpu_targets)
+    {
+        metrics_snapshot.attach_gpu_telemetry(gpu_telemetry);
+    }
     metrics_snapshot.attach_telemetry(std::sync::Arc::new(super::replies::HealthTelemetry {
         prefix_guard_rejects: std::sync::Arc::clone(&serving.metrics.prefix_guard_rejects),
         quarantined_unmapped_graphs: std::sync::Arc::clone(

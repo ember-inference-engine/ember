@@ -38,15 +38,8 @@ pub(crate) type SessionKey = (Option<CacheSalt>, Arc<str>);
 /// launch tag therefore leave `cell/<cell>:conv-*` checkpoints warm for
 /// resumed conversations, while permanent cleanup on `DELETE /v1/sessions/cell/<cell>`
 /// (or generic `DELETE /v1/sessions/<base>`) reclaims all `:conv-*` children.
-pub(crate) fn session_key_matches_delete_target(
-    candidate: &SessionKey,
-    target: &SessionKey,
-) -> bool {
-    if candidate.0 != target.0 {
-        return false;
-    }
-    let cand = candidate.1.as_ref();
-    let tgt = target.1.as_ref();
+#[inline]
+fn session_name_matches_delete_target(cand: &str, tgt: &str) -> bool {
     if cand == tgt {
         return true;
     }
@@ -54,12 +47,26 @@ pub(crate) fn session_key_matches_delete_target(
         .is_some_and(|suffix| suffix.starts_with(":conv-") && suffix.len() > ":conv-".len())
 }
 
+pub(crate) fn session_key_matches_delete_target(
+    candidate: &SessionKey,
+    target: &SessionKey,
+) -> bool {
+    candidate.0 == target.0 && session_name_matches_delete_target(&candidate.1, &target.1)
+}
+
+type FastSeqMap<V> = HashMap<u64, V, crate::serve::SlotBuildHasher>;
+type FastSeqSet = HashSet<u64, crate::serve::SlotBuildHasher>;
+
 /// Per-rank index mapping explicit session keys to the resident
 /// [`CachedPrefix::seq`] checkpoints they stored or extended.
+///
+/// Partitioned by `Option<CacheSalt>` so `DELETE /v1/sessions/{id}` inspects
+/// only the matching tenant namespace and returning turns reuse the interned
+/// `Arc<str>` key in one lookup without reallocating.
 #[derive(Debug, Default)]
 pub(crate) struct SessionOwnershipIndex {
-    by_session: HashMap<SessionKey, Vec<u64>>,
-    by_seq: HashMap<u64, SessionKey>,
+    by_salt: HashMap<Option<CacheSalt>, HashMap<Arc<str>, (Arc<str>, Vec<u64>)>>,
+    by_seq: FastSeqMap<SessionKey>,
 }
 
 impl SessionOwnershipIndex {
@@ -84,9 +91,16 @@ impl SessionOwnershipIndex {
             let prev_key = prev_key.clone();
             self.remove_seq_from_session(&prev_key, seq);
         }
-        let key: SessionKey = (salt, Arc::from(trimmed));
-        self.by_session.entry(key.clone()).or_default().push(seq);
-        self.by_seq.insert(seq, key);
+        let sessions = self.by_salt.entry(salt).or_default();
+        let owned_name = if let Some((name, seqs)) = sessions.get_mut(trimmed) {
+            seqs.push(seq);
+            Arc::clone(name)
+        } else {
+            let name: Arc<str> = Arc::from(trimmed);
+            sessions.insert(Arc::clone(&name), (Arc::clone(&name), vec![seq]));
+            name
+        };
+        self.by_seq.insert(seq, (salt, owned_name));
     }
 
     /// Forget every `seq` belonging to evicted, invalidated, or released
@@ -115,10 +129,10 @@ impl SessionOwnershipIndex {
         if trimmed.is_empty() {
             return None;
         }
-        let target: SessionKey = (salt, Arc::from(trimmed));
+        let sessions = self.by_salt.get(&salt)?;
         let mut out = HashSet::new();
-        for (candidate, seqs) in &self.by_session {
-            if session_key_matches_delete_target(candidate, &target) {
+        for (candidate, (_, seqs)) in sessions {
+            if session_name_matches_delete_target(candidate.as_ref(), trimmed) {
                 out.extend(seqs.iter().copied());
             }
         }
@@ -143,17 +157,46 @@ impl SessionOwnershipIndex {
         if trimmed.is_empty() {
             return;
         }
-        let target: SessionKey = (salt, Arc::from(trimmed));
-        let matched_seqs: Vec<u64> = self
-            .by_session
+        let Some(sessions) = self.by_salt.get(&salt) else {
+            return;
+        };
+        let matched_seqs: Vec<u64> = sessions
             .iter()
-            .filter(|(candidate, _)| session_key_matches_delete_target(candidate, &target))
-            .flat_map(|(_, seqs)| seqs.iter().copied())
+            .filter(|(candidate, _)| {
+                session_name_matches_delete_target(candidate.as_ref(), trimmed)
+            })
+            .flat_map(|(_, (_, seqs))| seqs.iter().copied())
             .collect();
         if matched_seqs.is_empty() {
             return;
         }
-        let resident: HashSet<u64> = cached.iter().map(|entry| entry.seq).collect();
+        const INLINE_RESIDENT_CHECK_CAP: usize = 16;
+        if matched_seqs.len() <= INLINE_RESIDENT_CHECK_CAP {
+            let mut present = [false; INLINE_RESIDENT_CHECK_CAP];
+            let mut remaining = matched_seqs.len();
+            for entry in cached {
+                for (slot, &seq) in matched_seqs.iter().enumerate() {
+                    if !present[slot] && entry.seq == seq {
+                        present[slot] = true;
+                        remaining -= 1;
+                    }
+                }
+                if remaining == 0 {
+                    return;
+                }
+            }
+            for (slot, &seq) in matched_seqs.iter().enumerate() {
+                if !present[slot] {
+                    self.forget_seq(seq);
+                }
+            }
+            return;
+        }
+        let mut resident = FastSeqSet::with_capacity_and_hasher(
+            cached.len(),
+            crate::serve::SlotBuildHasher::default(),
+        );
+        resident.extend(cached.iter().map(|entry| entry.seq));
         for seq in matched_seqs {
             if !resident.contains(&seq) {
                 self.forget_seq(seq);
@@ -162,16 +205,24 @@ impl SessionOwnershipIndex {
     }
 
     fn remove_seq_from_session(&mut self, key: &SessionKey, seq: u64) {
-        let remove_entry = if let Some(seqs) = self.by_session.get_mut(key) {
-            if let Some(pos) = seqs.iter().position(|&s| s == seq) {
-                seqs.swap_remove(pos);
+        let remove_salt = if let Some(sessions) = self.by_salt.get_mut(&key.0) {
+            let remove_session = if let Some((_, seqs)) = sessions.get_mut(key.1.as_ref()) {
+                if let Some(pos) = seqs.iter().position(|&s| s == seq) {
+                    seqs.swap_remove(pos);
+                }
+                seqs.is_empty()
+            } else {
+                false
+            };
+            if remove_session {
+                sessions.remove(key.1.as_ref());
             }
-            seqs.is_empty()
+            sessions.is_empty()
         } else {
             false
         };
-        if remove_entry {
-            self.by_session.remove(key);
+        if remove_salt {
+            self.by_salt.remove(&key.0);
         }
     }
 
@@ -182,7 +233,12 @@ impl SessionOwnershipIndex {
 
     #[cfg(test)]
     pub(crate) fn tracked_sessions(&self) -> usize {
-        self.by_session.len()
+        self.by_salt.values().map(HashMap::len).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_salt_buckets(&self) -> usize {
+        self.by_salt.len()
     }
 }
 
@@ -391,13 +447,7 @@ impl Serving {
         if slot < 0 {
             return;
         }
-        let seq = self
-            .resident_chain_index
-            .slot_deque_index(slot)
-            .and_then(|idx| self.cached.get(idx).filter(|e| e.slot == slot))
-            .or_else(|| self.cached.iter().find(|entry| entry.slot == slot))
-            .map(|entry| entry.seq);
-        if let Some(seq) = seq {
+        if let Some(seq) = self.cached_entry_by_slot(slot).map(|entry| entry.seq) {
             self.session_owners.record(session, salt, seq);
         }
     }
@@ -413,6 +463,17 @@ impl Serving {
         let trimmed = session_id.trim();
         if trimmed.is_empty() {
             return SessionDeleteOutcome::default();
+        }
+        // Purge any cross-session FleetCorpusSa windows tagged with this
+        // tenant salt immediately so deleted sessions' outputs cannot linger
+        // in speculative drafting.
+        if self
+            .mtp_split_depth
+            .sa_tail
+            .purge_fleet_corpus_for_salt(salt)
+            > 0
+        {
+            self.sync_sa_tail_memory_metrics();
         }
         let key: SessionKey = (salt, Arc::from(trimmed));
         // One pinned-anchor snapshot vetoes both delete surfaces: resident
@@ -1908,5 +1969,154 @@ mod tests {
         );
         assert!(read_response(delete_session).starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(read_response(list_cont).starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[test]
+    fn note_session_slot_handles_synced_hit_miss_and_stale_index_fallback() {
+        let mut serving = crate::serve::tests::pooled_hit_serving(4, 16);
+        let pool = serving.kv_pool.as_ref().expect("kv pool").clone();
+        serving.cached.push_back(make_entry(
+            &pool, 1, None, 10, 4, 2, false, false, false, None,
+        ));
+        serving.cached.push_back(make_entry(
+            &pool,
+            2,
+            Some(1),
+            20,
+            8,
+            2,
+            false,
+            false,
+            false,
+            None,
+        ));
+
+        // 1. Synced index: hit resolves in O(1), miss does not record.
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, serving.page_tokens);
+        serving.note_session_slot(Some("sess-sync"), None, 2);
+        serving.note_session_slot(Some("sess-sync"), None, 99);
+        assert_eq!(
+            serving.session_owners.seqs_for("sess-sync", None),
+            Some(HashSet::from([20]))
+        );
+
+        // 2. Unsynced ring mutation (pushing slot 3 without syncing index):
+        // falls back accurately to linear scan and records seq 30.
+        serving.cached.push_back(make_entry(
+            &pool,
+            3,
+            Some(2),
+            30,
+            12,
+            2,
+            false,
+            false,
+            false,
+            None,
+        ));
+        assert!(
+            !serving
+                .resident_chain_index
+                .is_synced_to_ring(&serving.cached),
+            "ring epoch advance must mark index stale"
+        );
+        serving.note_session_slot(Some("sess-stale"), None, 3);
+        serving.note_session_slot(Some("sess-stale"), None, 100);
+        assert_eq!(
+            serving.session_owners.seqs_for("sess-stale", None),
+            Some(HashSet::from([30]))
+        );
+    }
+
+    #[test]
+    fn session_ownership_reuses_interned_arc_cleans_salt_buckets_and_prunes_inline_and_large() {
+        let pool = ember_core::PagePool::new(128);
+        let salt_a = CacheSalt::from_raw("tenant-a");
+        let salt_b = CacheSalt::from_raw("tenant-b");
+        let mut idx = SessionOwnershipIndex::new();
+
+        // 1. Returning turns reuse the exact same `Arc<str>` allocation.
+        idx.record("cell/reuse", salt_a, 101);
+        idx.record("cell/reuse", salt_a, 102);
+        let k1 = idx.key_for_seq(101).expect("seq 101");
+        let k2 = idx.key_for_seq(102).expect("seq 102");
+        assert!(
+            Arc::ptr_eq(&k1.1, &k2.1),
+            "subsequent turns must reuse the interned Arc<str> session key"
+        );
+        assert_eq!(idx.tracked_salt_buckets(), 1);
+
+        // 2. Ownership transfer across salts removes empty source salt bucket.
+        idx.record("cell/reuse", salt_b, 101);
+        idx.record("cell/reuse", salt_b, 102);
+        assert_eq!(idx.tracked_salt_buckets(), 1);
+        assert_eq!(idx.seqs_for("cell/reuse", salt_a), None);
+        assert_eq!(
+            idx.seqs_for("cell/reuse", salt_b),
+            Some(HashSet::from([101, 102]))
+        );
+
+        // 3. Inline `<= 16` stack-mask `prune_missing_for`: keeps resident seqs
+        //    (early-exit when all present) and prunes missing seqs cleanly.
+        idx.record("cell/reuse:conv-1", salt_b, 103);
+        let mut cached = VecDeque::new();
+        cached.push_back(make_entry(
+            &pool, 1, None, 101, 4, 1, false, false, false, salt_b,
+        ));
+        cached.push_back(make_entry(
+            &pool, 2, None, 103, 4, 1, false, false, false, salt_b,
+        ));
+        idx.prune_missing_for("cell/reuse", salt_b, &cached);
+        assert_eq!(
+            idx.seqs_for("cell/reuse", salt_b),
+            Some(HashSet::from([101, 103]))
+        );
+        // All remaining matched seqs are resident -> early-exit preserves both.
+        idx.prune_missing_for("cell/reuse", salt_b, &cached);
+        assert_eq!(
+            idx.seqs_for("cell/reuse", salt_b),
+            Some(HashSet::from([101, 103]))
+        );
+
+        // 4. `> 16` FastSeqSet fallback path in `prune_missing_for`: record 24
+        //    seqs under `salt_a`, keep only even seqs in `cached`, verify exact
+        //    pruning and complete bucket cleanup once all are gone.
+        let mut big_cached = VecDeque::new();
+        for seq in 1..=24u64 {
+            idx.record("cell/many", salt_a, 1_000 + seq);
+            if seq % 2 == 0 {
+                big_cached.push_back(make_entry(
+                    &pool,
+                    10 + seq as i64,
+                    None,
+                    1_000 + seq,
+                    4,
+                    1,
+                    false,
+                    false,
+                    false,
+                    salt_a,
+                ));
+            }
+        }
+        assert_eq!(idx.tracked_salt_buckets(), 2);
+        idx.prune_missing_for("cell/many", salt_a, &big_cached);
+        let expected_even: HashSet<u64> = (1..=24u64)
+            .filter(|s| s % 2 == 0)
+            .map(|s| 1_000 + s)
+            .collect();
+        assert_eq!(idx.seqs_for("cell/many", salt_a), Some(expected_even));
+
+        // Emptying cached prunes every remaining seq and drops the salt bucket.
+        let empty = VecDeque::new();
+        idx.prune_missing_for("cell/many", salt_a, &empty);
+        assert_eq!(idx.seqs_for("cell/many", salt_a), None);
+        assert_eq!(idx.tracked_salt_buckets(), 1);
+        idx.prune_missing_for("cell/reuse", salt_b, &empty);
+        assert_eq!(idx.tracked_seqs(), 0);
+        assert_eq!(idx.tracked_sessions(), 0);
+        assert_eq!(idx.tracked_salt_buckets(), 0);
     }
 }

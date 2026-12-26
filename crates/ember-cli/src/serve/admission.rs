@@ -173,9 +173,9 @@ impl WaveTag {
     /// `None`: a line cut off mid-value must not name a truncated wave id, lane
     /// or lane count.
     pub(crate) fn parse_bytes(bytes: &[u8]) -> Option<Self> {
-        let end = match bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+        let end = match memchr::memmem::find(bytes, b"\r\n\r\n") {
             Some(offset) => offset + 2,
-            None => bytes.windows(2).rposition(|window| window == b"\r\n")? + 2,
+            None => memchr::memmem::rfind(bytes, b"\r\n")? + 2,
         };
         Self::parse(&String::from_utf8_lossy(&bytes[..end]))
     }
@@ -207,7 +207,9 @@ impl WaveTag {
 /// write.
 #[derive(Default)]
 pub(crate) struct WaveDelivery {
-    pub(crate) waves: std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<WaveArrival>>>,
+    pub(crate) waves: std::sync::Mutex<
+        std::collections::HashMap<u64, std::sync::Arc<WaveArrival>, crate::serve::SlotBuildHasher>,
+    >,
 }
 
 /// One wave's delivery and byte-progress counters.
@@ -1558,5 +1560,48 @@ pub(crate) fn wait_for_idle_job_wake(
                 return IdleWake::Disconnected;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wave_tag_parse_tests {
+    use super::*;
+
+    fn legacy_parse_bytes(bytes: &[u8]) -> Option<WaveTag> {
+        let end = match bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            Some(offset) => offset + 2,
+            None => bytes.windows(2).rposition(|window| window == b"\r\n")? + 2,
+        };
+        WaveTag::parse(&String::from_utf8_lossy(&bytes[..end]))
+    }
+
+    #[test]
+    fn wave_tag_parse_bytes_matches_legacy_window_scan_across_boundaries() {
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"POST /v1/chat/completions HTTP/1.1",
+            b"POST /v1/chat HTTP/1.1\r\nx-ember-wave-id: 7\r\nx-ember-wave-lane: 1\r\nx-ember-wave-lanes: 4\r\n\r\n{\"x\":1}",
+            b"POST /v1/chat HTTP/1.1\r\nx-ember-wave-id: 7\r\nx-ember-wave-lane: 1\r\nx-ember-wave-lanes: 4\r\n",
+            b"POST /v1/chat HTTP/1.1\r\nx-ember-wave-id: 7\r\nx-ember-wave-lane: 1\r\nx-ember-wave-lanes: 4",
+            b"POST /v1/chat HTTP/1.1\r\nx-ember-wave-id: 7\r\n\r\nx-ember-wave-lane: 1\r\nx-ember-wave-lanes: 4\r\n",
+            b"\r\n\r\n",
+        ];
+        for raw in cases {
+            assert_eq!(
+                WaveTag::parse_bytes(raw),
+                legacy_parse_bytes(raw),
+                "mismatch for raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        assert_eq!(
+            WaveTag::parse_bytes(cases[2]),
+            Some(WaveTag {
+                id: 7,
+                lane: 1,
+                lanes: 4
+            })
+        );
+        assert_eq!(WaveTag::parse_bytes(cases[4]), None);
     }
 }

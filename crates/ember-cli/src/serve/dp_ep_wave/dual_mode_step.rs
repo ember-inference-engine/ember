@@ -935,6 +935,7 @@ impl Serving {
         if let Some(mask) = lane.packed_mask_mut() {
             mask.move_slot_with_generation(old_slot, old_gen, ns, narrow_generation)?;
         }
+        self.release_sa_tail_slot_id(old_slot, old_gen);
         lane.slot = ns;
         lane.state_slot = self.live_state_slot(ns);
         lane.sink.set_slot(ns);
@@ -1053,7 +1054,7 @@ impl Serving {
         if let Some(demoted_row) = self.demote_for_room_in(ring_lo, ring_hi, &mut is_usable) {
             cached_mutated = true;
             if !self.reserved_snapshots.contains(&demoted_row)
-                && !self.cached.iter().any(|e| e.slot == demoted_row)
+                && self.cached_entry_by_slot(demoted_row).is_none()
                 && is_alias_safe(demoted_row)
             {
                 chosen = Some(demoted_row);
@@ -1403,7 +1404,7 @@ impl Serving {
             let _ticket = self.launch_with_engram(exec, &init_name, seq, 0, 0)?;
             self.wave_resident
                 .invalidate_sampling_grammar_mask_slot(&self.s.staging, slot);
-            self.s.cuda.stream_sync(self.stream)?;
+            self.sync_serving_stream()?;
             Ok(())
         })();
         self.launch_fingerprint = saved_fp;
@@ -1505,7 +1506,7 @@ impl Serving {
             let _ = self
                 .wave_ahead
                 .enqueue_transfer_header(&self.s, self.stream, frame_idx, slot);
-            let sync_res = self.s.cuda.stream_sync(self.stream);
+            let sync_res = self.sync_serving_stream();
             self.wave_ahead.transfer_header_passed(sync_res.is_ok());
             sync_res?;
             self.wave_resident.commit_admission_synced();
@@ -2156,7 +2157,7 @@ impl Serving {
         // bytes. Fence all successful row copies together before sampling phase
         // readiness or making the physical rows visible to peers via agree_step.
         if needs_overflow_sync && self.s.session.is_some() {
-            self.s.cuda.stream_sync(self.stream)?;
+            self.sync_serving_stream()?;
         }
         let phase1_ready = match epoch.phase1.as_ref() {
             Some(p1) if p1.event_recorded => match (self.s.session.is_some(), epoch.phase1_event) {
@@ -2500,7 +2501,9 @@ impl Serving {
                 }
             }
 
-            let mut my_copies = Vec::new();
+            let my_copy_count =
+                self.pre_reclaim_phase1_dst_copies(&plan.phase1_page_copies, my_rank);
+            let mut my_copies = Vec::with_capacity(my_copy_count);
             for (idx, copy) in plan.phase1_page_copies.iter().enumerate() {
                 if copy.dst_rank != my_rank {
                     continue;
@@ -2800,6 +2803,7 @@ impl Serving {
                         if let Some(mask) = lane.packed_mask_mut() {
                             mask.move_slot(old_slot, to_i64, old_gen)?;
                         }
+                        self.release_sa_tail_slot_id(old_slot, old_gen);
                         lane.slot = to_i64;
                         lane.state_slot = self.live_state_slot(to_i64);
                         lane.sink.set_slot(to_i64);
@@ -2838,6 +2842,7 @@ impl Serving {
                         if let Some(mask) = lane.packed_mask_mut() {
                             mask.move_slot(old_slot, to_i64, old_gen)?;
                         }
+                        self.release_sa_tail_slot_id(old_slot, old_gen);
                         lane.slot = to_i64;
                         lane.state_slot = self.live_state_slot(to_i64);
                         lane.sink.set_slot(to_i64);
@@ -2846,7 +2851,7 @@ impl Serving {
             }
 
             if self.s.session.is_some() {
-                self.s.cuda.stream_sync(self.stream)?;
+                self.sync_serving_stream()?;
             }
             pending_stream = None;
             retired_phase1_leases.clear();
@@ -3107,7 +3112,7 @@ impl Serving {
                 }
             }
             if self.s.session.is_some() {
-                self.s.cuda.stream_sync(self.stream)?;
+                self.sync_serving_stream()?;
             }
             dm.record_p2p_bytes(p1_bytes.saturating_add(phase2b_bytes));
 
@@ -3322,6 +3327,7 @@ impl Serving {
                                     remaining_budget,
                                     eos_count,
                                     restored_gen,
+                                    (old_slot, old_gen),
                                     (mask, arm_w1),
                                     pending_tok,
                                 ))
@@ -3333,10 +3339,12 @@ impl Serving {
                             remaining_budget,
                             eos_count,
                             generation,
+                            (old_slot, old_gen),
                             (mask, arm_w1),
                             pending_tok,
                         )) = restore_args
                         {
+                            self.release_sa_tail_slot_id(old_slot, old_gen);
                             self.record_slot_epoch(narrow_slot as i64, generation);
                             phase2c_restores.push(RankLocalStateOp::Restore {
                                 slot: narrow_slot as i64,
@@ -4272,7 +4280,7 @@ impl Serving {
             )
         })();
         if stream_needs_drain && self.s.session.is_some() && !super::shutdown::requested() {
-            let _ = self.s.cuda.stream_sync(self.stream);
+            let _ = self.sync_serving_stream();
         }
         if joins_res.is_err() {
             wave_dedup.rollback_on_error(self, epoch);
@@ -4466,23 +4474,30 @@ impl Serving {
                 }
             }
         }
+        let my_ids: BTreeSet<u64> = cohort
+            .iter()
+            .filter(|c| c.owner_rank == self.rank)
+            .map(|c| c.lane_id)
+            .collect();
+        let owner_header_slots: Vec<i64> = lives
+            .iter()
+            .filter(|lane| {
+                !lane.done && my_ids.contains(&dual_mode_lane_id(self.rank, lane.lane_uid))
+            })
+            .map(|lane| lane.slot)
+            .collect();
         let decode_seq = self.launch_narrow_cohort_graph(
             graph,
             &stage_lanes,
             &sampling_ref,
             max_budget,
             &extra_writes,
-            true,
+            &owner_header_slots,
         )?;
         for item in cohort {
             epoch.pending_seed_by_lane.remove(&item.lane_id);
         }
         let decode_frame = ember_core::stage_contract::completion_frame(&self.s.plan, decode_seq);
-        let my_ids: BTreeSet<u64> = cohort
-            .iter()
-            .filter(|c| c.owner_rank == self.rank)
-            .map(|c| c.lane_id)
-            .collect();
         let page_tokens = self.page_tokens.max(1);
         let mut ready = Vec::new();
         let mut waiting = Vec::new();
@@ -4494,6 +4509,11 @@ impl Serving {
                 waiting.push(lane);
             }
         }
+        debug_assert_eq!(
+            ready.iter().map(|l| l.slot).collect::<Vec<_>>(),
+            owner_header_slots,
+            "owner header ahead slots must match ready lane order and slots"
+        );
         let mut finished_lanes = Vec::new();
         if !ready.is_empty() {
             let before_blocks: Vec<(u64, usize)> = ready
@@ -4509,6 +4529,7 @@ impl Serving {
             let mut terminal = Vec::with_capacity(ready.len());
             for lane in &ready {
                 let allow_recovery = std::cell::Cell::new(self.stream != 0);
+                let ahead = self.narrow_header_ahead.take_for_slot(lane.slot);
                 let hdr = crate::session::readback::read_record_header_on_stream_or_ahead(
                     &self.s,
                     decode_frame,
@@ -4516,7 +4537,7 @@ impl Serving {
                     self.rank,
                     self.stream,
                     &allow_recovery,
-                    None,
+                    ahead,
                 )?;
                 sampled.push(hdr.sampled);
                 terminal.push(hdr.status == 2);
@@ -4637,6 +4658,10 @@ impl Serving {
                     .as_ref()
                     .and_then(|s| s.lane.pending.map(i64::from))
                     .unwrap_or(lane.pending);
+                debug_assert_eq!(
+                    lane.slot, item.narrow_slot as i64,
+                    "narrow header ahead slot must equal the staged narrow_slot"
+                );
                 rows.push(NarrowStageRow {
                     narrow_slot: item.narrow_slot,
                     state_slot: lane.state_slot,
@@ -4684,7 +4709,7 @@ impl Serving {
         sampling: &ember_core::stage::Sampling,
         max_budget: u32,
         extra_writes: &[ember_core::frame::FrameWrite],
-        sync_after: bool,
+        owner_header_slots: &[i64],
     ) -> Result<i64> {
         self.submission = self.submission.saturating_add(1);
         let seq = self.submission;
@@ -4771,31 +4796,38 @@ impl Serving {
         let launch_events = self.arm_spec_launch_events();
         let res = (|| -> Result<()> {
             let ticket = self.launch_with_engram(exec, graph, seq, engram_tokens, engram_live)?;
-            if sync_after {
-                let sync_res = self.s.cuda.stream_sync(self.stream);
-                let final_res = if ticket.is_some() {
-                    self.finish_engram_after(sync_res)
-                } else {
-                    sync_res
-                };
-                drop(ticket);
-                final_res
+            let decode_frame = ember_core::stage_contract::completion_frame(&self.s.plan, seq);
+            let spans: Vec<(i64, Option<(u64, usize)>)> = owner_header_slots
+                .iter()
+                .map(|&slot| {
+                    let span = match crate::session::record_header_span_and_mapped(
+                        &self.s,
+                        decode_frame,
+                        slot,
+                    ) {
+                        Ok((src, len, false)) if len > 0 => Some((src, len)),
+                        _ => None,
+                    };
+                    (slot, span)
+                })
+                .collect();
+            let mut ops = self.s.cuda.as_ref();
+            self.narrow_header_ahead
+                .enqueue_with(&mut ops, self.stream, &spans);
+            let sync_res = self.sync_serving_stream();
+            self.narrow_header_ahead.passed(sync_res.is_ok());
+            let final_res = if ticket.is_some() {
+                self.finish_engram_after(sync_res)
             } else {
-                drop(ticket);
-                Ok(())
-            }
+                sync_res
+            };
+            drop(ticket);
+            final_res
         })();
         match res {
             Ok(()) => {
-                if sync_after {
-                    staged.mark_drained();
-                    self.prefill_upload.synced();
-                } else {
-                    // Keep upload drained cleanly before returning so host buffers stay valid.
-                    let _ = self.s.cuda.stream_sync(self.stream);
-                    staged.mark_drained();
-                    self.prefill_upload.synced();
-                }
+                staged.mark_drained();
+                self.prefill_upload.synced();
                 self.finish_narrow_dense_timeline(launch_events, lanes.len(), wall_began, true);
                 Ok(seq)
             }
@@ -4913,60 +4945,10 @@ struct NarrowStageRow<'a> {
     eos_count: usize,
 }
 
-/// Conservative, world-identical lower bound on fleet-wide live decode/spec
-/// lanes from the just-agreed [`DpEpStepDecision`].
-pub(in crate::serve) fn wide_decision_fleet_lane_lower_bound(
-    decision: &crate::rank_group::DpEpStepDecision,
-    max_spec_width: usize,
-) -> usize {
-    match decision.kind {
-        DpEpStepKind::Speculative if decision.fleet_live_lanes > 0 => decision.fleet_live_lanes,
-        DpEpStepKind::Speculative => {
-            let width = max_spec_width.max(1);
-            decision
-                .local_live_tokens
-                .iter()
-                .map(|&toks| toks / width)
-                .sum()
-        }
-        DpEpStepKind::Decode if decision.fleet_live_lanes > 0 => decision.fleet_live_lanes,
-        DpEpStepKind::Decode => decision.local_live_tokens.iter().sum(),
-        DpEpStepKind::Prefill
-        | DpEpStepKind::PackedPrefill
-        | DpEpStepKind::HeteroMain
-        | DpEpStepKind::HeteroSplit => decision.fleet_live_lanes,
-        _ => 0,
-    }
-}
-
-/// Shared steady-wide dual-mode turn skip predicate used by both live
-/// [`can_skip_steady_wide_dual_mode_turn`] and `serve::trace_sim`.
-#[inline]
-pub(in crate::serve) fn can_skip_steady_wide_dual_mode(
-    active_mode: ExecutionMode,
-    mirror_in_flight: bool,
-    enter_max_lanes: usize,
-    prev_wide_fleet_lanes: usize,
-) -> bool {
-    active_mode == ExecutionMode::Wide
-        && !mirror_in_flight
-        && prev_wide_fleet_lanes > enter_max_lanes.saturating_add(enter_max_lanes / 2)
-}
-
-/// Whether all `W` ranks in a steady Wide DP-EP epoch may skip the dual-mode
-/// `agree_step` barrier and per-round parked-checkpoint sync on this step.
-#[inline]
-pub(in crate::serve) fn can_skip_steady_wide_dual_mode_turn(
-    epoch: &DualModeEpochState,
-    prev_wide_fleet_lanes: usize,
-) -> bool {
-    can_skip_steady_wide_dual_mode(
-        epoch.dual_mode.active_mode(),
-        epoch.dual_mode.mirror_in_flight(),
-        epoch.dual_mode.enter_max_lanes(),
-        prev_wide_fleet_lanes,
-    )
-}
+pub(in crate::serve) use dispatch::{
+    can_skip_steady_wide_dual_mode, can_skip_steady_wide_dual_mode_turn,
+    wide_decision_fleet_lane_lower_bound,
+};
 
 pub(in crate::serve) use narrow_split::narrow_split_helpers::{
     narrow_lookahead_tokens, narrow_split_proposal_matches_verify,

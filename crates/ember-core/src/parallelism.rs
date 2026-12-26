@@ -183,7 +183,7 @@ impl EpShadowSelection {
 
 /// Signed per-layer CSF exception-record capacities (`C_l >= 16, C_l % 16 == 0`
 /// on `K_l > 0` layers; `0` on `K_l == 0` layers) authorizing online 6-plane
-/// P2P CSF shadow swaps with `page_bases` rebasing (`david/ember#2641 c146354`).
+/// P2P CSF shadow swaps with `page_bases` rebasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpShadowCsfCapacities {
     pub w13: [u32; 40],

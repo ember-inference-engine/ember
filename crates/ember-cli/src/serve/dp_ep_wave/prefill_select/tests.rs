@@ -93,7 +93,7 @@ fn dp_ep_prefill_offers_tracks_max_waits_across_trigger_and_piggybacks() {
         mk_lane(104, 3, "prefill2048", 1800, false),
     ];
     let refused = BTreeSet::new();
-    let mut first_seen = HashMap::new();
+    let mut first_seen = FastU64Map::default();
     // Seed lane 104 (second in `lives`) as arriving at step 10, and lane
     // 103 (first in `lives`) as arriving much later at step 40.
     first_seen.insert(101, 10);
@@ -129,7 +129,7 @@ fn dp_ep_prefill_offers_tracks_max_waits_across_trigger_and_piggybacks() {
     // candidate only) must still report its lane's age in
     // `packed_prefill_max_wait`.
     let piggy_only = vec![mk_lane(201, 0, "prefill128", 64, true)];
-    let mut piggy_seen = HashMap::new();
+    let mut piggy_seen = FastU64Map::default();
     piggy_seen.insert(201, 5);
     let mut r_piggy = DpEpRankStepReport::default();
     let p_piggy = serving.dp_ep_prefill_offers(
@@ -184,7 +184,7 @@ fn continuous_native_prefill_selection_prefers_in_progress_then_starved_then_srp
         1,
     );
     let lanes = vec![long_cold, short_cold];
-    let mut first_seen = HashMap::from([(1, 10), (2, 12)]);
+    let mut first_seen: FastU64Map<u64> = [(1, 10), (2, 12)].into_iter().collect();
     let ctx = PrefillSelectContext::continuous_with(&first_seen, 15);
     assert_eq!(
         select_best_native_prefill_lane(&lanes, "prefill2048", ctx),
@@ -323,7 +323,7 @@ fn production_prefill_epoch_step_and_wait_tracking_rescues_at_starve_threshold_a
         s.begin_wave(1);
     }
     let (_peer, conn) = pair();
-    let mut first_seen: Vec<HashMap<u64, u64>> = vec![HashMap::new(); 4];
+    let mut first_seen: Vec<FastU64Map<u64>> = vec![FastU64Map::default(); 4];
     let mut epoch_steps = [0u64; 4];
     let refused = BTreeSet::new();
 
@@ -493,7 +493,7 @@ fn continuous_prefill_selection_prioritizes_active_pioneer_and_keeps_upcast_offe
         1,
     );
     let lanes = vec![pioneer, short_unshared];
-    let mut first_seen = HashMap::from([(10, 40), (11, 40)]);
+    let mut first_seen: FastU64Map<u64> = [(10, 40), (11, 40)].into_iter().collect();
     let ctx_fresh = PrefillSelectContext::continuous_with(&first_seen, 45);
     assert_eq!(
         select_best_native_prefill_lane(&lanes, "prefill2048", ctx_fresh),
@@ -521,7 +521,7 @@ fn continuous_prefill_selection_prioritizes_active_pioneer_and_keeps_upcast_offe
         mk_multi_chunk_lane(&conn, 20, 0, &[("terminal_prefill1024", 0, 1000, true)], 0);
     let short_srpt = mk_multi_chunk_lane(&conn, 21, 1, &[("terminal_prefill256", 0, 220, true)], 0);
     let upcast_lanes = vec![big_fresh, short_srpt];
-    let mut upcast_seen = HashMap::from([(20, 10), (21, 10)]);
+    let mut upcast_seen: FastU64Map<u64> = [(20, 10), (21, 10)].into_iter().collect();
     let upcast_ctx = PrefillSelectContext::continuous_with(&upcast_seen, 15);
     let selected_cont =
         serving.select_best_upcast_prefill_lane(&upcast_lanes, "terminal_prefill2048", upcast_ctx);
@@ -573,7 +573,7 @@ fn packed_owner_native_skips_leading_non_collective_lane() {
         mk_multi_chunk_lane(&conn, 303, 2, &[("prefill128", 0, 80, true)], 0),
     ];
     let refused = BTreeSet::new();
-    let mut first_seen = HashMap::new();
+    let mut first_seen = FastU64Map::default();
     let mut report = DpEpRankStepReport::default();
     let offers = serving.dp_ep_prefill_offers(
         &lanes,
@@ -613,7 +613,7 @@ fn prearm_hetero_phase2_engram_follows_upcast_selection_and_honors_refused_graph
         mk_multi_chunk_lane(&conn, 20, 0, &[("terminal_prefill1024", 0, 1000, true)], 0),
         mk_multi_chunk_lane(&conn, 21, 1, &[("terminal_prefill256", 0, 220, true)], 0),
     ];
-    let first_seen = HashMap::from([(20, 10), (21, 10)]);
+    let first_seen: FastU64Map<u64> = [(20, 10), (21, 10)].into_iter().collect();
     let ctx_cont = PrefillSelectContext::continuous_with(&first_seen, 15);
     let offers = PackedPrefillOffers::default();
     let mut refused = BTreeSet::new();
@@ -668,7 +668,7 @@ fn prearm_hetero_phase2_engram_follows_upcast_selection_and_honors_refused_graph
         mk_multi_chunk_lane(&conn, 30, 0, &[("prefill128", 0, 80, true)], 0),
         mk_multi_chunk_lane(&conn, 31, 1, &[("prefill128", 0, 64, true)], 0),
     ];
-    let mut packed_seen = HashMap::from([(30, 10), (31, 10)]);
+    let mut packed_seen: FastU64Map<u64> = [(30, 10), (31, 10)].into_iter().collect();
     let mut packed_report = DpEpRankStepReport::default();
     let packed_offers = packed_serving.dp_ep_prefill_offers(
         &packed_lanes,
@@ -849,7 +849,8 @@ fn end_to_end_continuous_upcast_offer_election_and_rung_launch_stay_in_parity() 
                 };
                 crate::serve::sim4::with_hooks(hooks, || {
                     let mut refused = BTreeSet::new();
-                    let mut first_seen = HashMap::from([(40, 10), (41, 10)]);
+                    let mut first_seen: FastU64Map<u64> =
+                        [(40, 10), (41, 10)].into_iter().collect();
                     let mut report = DpEpRankStepReport::default();
                     let _offers = serving.dp_ep_prefill_offers(
                         &lanes,
@@ -1020,7 +1021,7 @@ fn prefill_select_o_n_prune_cache_and_early_out_match_legacy_reference_oracle() 
         lives: &[Live],
         refused_upcast: &BTreeSet<String>,
         continuous: bool,
-        mut wait_tracker: Option<(&mut HashMap<u64, u64>, u64)>,
+        mut wait_tracker: Option<(&mut FastU64Map<u64>, u64)>,
     ) -> (Vec<DpEpPrefillCandidate>, Vec<u32>) {
         let mut out: Vec<DpEpPrefillCandidate> = Vec::new();
         let mut waits: Vec<u32> = Vec::new();
@@ -1249,7 +1250,7 @@ fn prefill_select_o_n_prune_cache_and_early_out_match_legacy_reference_oracle() 
     for trial in 0..12usize {
         let n = 24 + (trial % 4) * 16; // 24..72 lanes, well under FD limit
         let mut lanes = Vec::with_capacity(n);
-        let mut first_seen_base = HashMap::new();
+        let mut first_seen_base = FastU64Map::default();
         let epoch_step = 100u64;
         for i in 0..n {
             let uid = 1_000 + (trial as u64) * 500 + (i as u64);
@@ -1386,7 +1387,10 @@ fn bench_prefill_select_high_concurrency_scaling() {
         ("C2048_R512", 512usize, 1_024usize, 300usize),
     ] {
         let mut lanes = Vec::with_capacity(n_lanes);
-        let mut seed_seen = HashMap::with_capacity(n_lanes + stale_uids);
+        let mut seed_seen = FastU64Map::with_capacity_and_hasher(
+            n_lanes + stale_uids,
+            BuildHasherDefault::default(),
+        );
         let graphs = ["prefill1024", "terminal_prefill2048", "terminal_prefill256"];
         let multi_chunks: Vec<(&str, usize, usize, bool)> = (0..12)
             .map(|c| {
@@ -1444,7 +1448,7 @@ fn bench_prefill_select_high_concurrency_scaling() {
         let offers_prune_us = t_prune.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         // 2. Steady-state offer collection (no stale UIDs) + native/upcast selection.
-        let mut steady_seen: HashMap<u64, u64> = (0..n_lanes)
+        let mut steady_seen: FastU64Map<u64> = (0..n_lanes)
             .map(|i| (10_000 + i as u64, 100 - (i as u64 % 5)))
             .collect();
         let mut collect_chk = 0u64;
@@ -1490,7 +1494,7 @@ fn prune_prefill_first_seen_bounds_tls_scratch_after_spike() {
     let (_peer, conn) = crate::serve::tests::pair();
     let lane = mk_multi_chunk_lane(&conn, 42, 0, &[("prefill1024", 0, 128, false)], 0);
     let lives = [lane];
-    let mut first_seen: HashMap<u64, u64> = (0..100u64).map(|uid| (uid, 1)).collect();
+    let mut first_seen: FastU64Map<u64> = (0..100u64).map(|uid| (uid, 1)).collect();
     prune_prefill_first_seen(&lives, &mut first_seen);
     assert_eq!(first_seen.len(), 1);
     assert!(first_seen.contains_key(&42));
@@ -1639,7 +1643,7 @@ fn dp_ep_coexec_prefill_offer_and_execution_keep_exact_bucket_and_rank_parity() 
     ];
 
     let mut refused = BTreeSet::new();
-    let mut first_seen = HashMap::from([(201, 10), (202, 10), (203, 10)]);
+    let mut first_seen: FastU64Map<u64> = [(201, 10), (202, 10), (203, 10)].into_iter().collect();
     let mut rep = DpEpRankStepReport::default();
     rep.ep_coexec_prefill_max_tokens = 2048;
     let _ = serving.dp_ep_prefill_offers(
@@ -1741,7 +1745,7 @@ fn dp_ep_coexec_prefill_offer_and_execution_keep_exact_bucket_and_rank_parity() 
     )];
     let mut rep_4k = DpEpRankStepReport::default();
     rep_4k.ep_coexec_prefill_max_tokens = 2048;
-    let mut seen_4k = HashMap::from([(299, 10)]);
+    let mut seen_4k: FastU64Map<u64> = [(299, 10)].into_iter().collect();
     let _ = serving.dp_ep_prefill_offers(
         &cold_4k,
         &BTreeSet::new(),
@@ -1938,7 +1942,7 @@ fn dp_ep_cp_prefill_offer_and_execution_keep_exact_bucket_and_rank_parity() {
     ];
 
     let mut refused = BTreeSet::new();
-    let mut first_seen = HashMap::from([(301, 10), (302, 10), (303, 10)]);
+    let mut first_seen: FastU64Map<u64> = [(301, 10), (302, 10), (303, 10)].into_iter().collect();
     let mut rep = DpEpRankStepReport::default();
     rep.cp_prefill_max_tokens = 16_384;
     rep.cp_group_sizes_mask = ember_core::CP_GROUP_BIT_2 | ember_core::CP_GROUP_BIT_4;
@@ -2108,7 +2112,7 @@ fn legacy_four_pass_offers_oracle(
     refused_upcasts: &BTreeSet<String>,
     continuous: bool,
     hetero_cap: usize,
-    prefill_first_seen: &mut HashMap<u64, u64>,
+    prefill_first_seen: &mut FastU64Map<u64>,
     prefill_epoch_step: u64,
     report: &mut DpEpRankStepReport,
 ) {
@@ -2360,7 +2364,7 @@ fn legacy_four_pass_offers_oracle(
         };
         (max_toks, mask)
     };
-    let collect_cp_legacy = |cp_group: usize, seen_map: &mut HashMap<u64, u64>| {
+    let collect_cp_legacy = |cp_group: usize, seen_map: &mut FastU64Map<u64>| {
         let has_cp = match cp_group {
             4 => graph_index.has_wide_cp4_prefills(),
             2 => graph_index.has_wide_cp2_prefills(),
@@ -2663,7 +2667,7 @@ fn fused_wave_prefill_offers_and_coexec_cp_selection_match_four_pass_oracle() {
         let n = 16 + (trial % 4) * 12;
         let epoch_step = 200u64 + trial as u64;
         let mut lanes = Vec::with_capacity(n);
-        let mut first_seen_base = HashMap::new();
+        let mut first_seen_base = FastU64Map::default();
         for i in 0..n {
             let uid = 50_000 + (trial as u64) * 1000 + i as u64;
             let no_mtp = next_u64().is_multiple_of(3);
@@ -2916,7 +2920,8 @@ fn bench_fused_dp_ep_prefill_offers_coexec_cp_vs_four_pass() {
         ("C2048_R512", 512usize, 800usize),
     ] {
         let mut lanes = Vec::with_capacity(n_lanes);
-        let mut steady_seen = HashMap::with_capacity(n_lanes);
+        let mut steady_seen =
+            FastU64Map::with_capacity_and_hasher(n_lanes, BuildHasherDefault::default());
         for i in 0..n_lanes {
             let uid = 20_000 + i as u64;
             // Lane 0 is in-progress at rung 12/16; remaining lanes are queued multi-chunk prompts.
@@ -3059,4 +3064,373 @@ fn bench_fused_dp_ep_prefill_offers_coexec_cp_vs_four_pass() {
             old_us / new_us
         );
     }
+}
+
+#[test]
+fn interactive_priority_outranks_normal_and_background_with_anti_starvation() {
+    let bg_fresh = native_prefill_lane_rank_with_priority(
+        RequestPriority::Background,
+        false,
+        0,
+        false,
+        512,
+        1,
+        0,
+        true,
+    );
+    let normal_long = native_prefill_lane_rank_with_priority(
+        RequestPriority::Normal,
+        false,
+        0,
+        false,
+        32_768,
+        2,
+        1,
+        true,
+    );
+    let normal_pioneer = native_prefill_lane_rank_with_priority(
+        RequestPriority::Normal,
+        false,
+        10,
+        true,
+        512,
+        3,
+        2,
+        true,
+    );
+    let bg_starved = native_prefill_lane_rank_with_priority(
+        RequestPriority::Background,
+        false,
+        DP_EP_PREFILL_STARVE_STEPS,
+        false,
+        32_768,
+        4,
+        3,
+        true,
+    );
+    let normal_finishing = native_prefill_lane_rank_with_priority(
+        RequestPriority::Normal,
+        true,
+        10,
+        true,
+        4_096,
+        5,
+        4,
+        true,
+    );
+    let interactive_finishing = native_prefill_lane_rank_with_priority(
+        RequestPriority::Interactive,
+        true,
+        0,
+        false,
+        4_096,
+        6,
+        5,
+        true,
+    );
+    let interactive_cold = native_prefill_lane_rank_with_priority(
+        RequestPriority::Interactive,
+        false,
+        0,
+        false,
+        65_536,
+        7,
+        6,
+        true,
+    );
+
+    assert!(
+        normal_long > bg_fresh,
+        "unstarved Normal must outrank Background even when Background is shorter"
+    );
+    assert!(
+        interactive_cold > normal_pioneer && interactive_cold > normal_long,
+        "unstarved Interactive must preempt unstarved Normal pioneers and SRPT for immediate TTFT"
+    );
+    assert!(
+        bg_starved > interactive_cold && bg_starved > normal_long,
+        "starved Normal/Background (>= DP_EP_PREFILL_STARVE_STEPS) must still be rescued under sustained Interactive arrivals"
+    );
+    assert!(
+        interactive_finishing > normal_finishing,
+        "finishing Interactive must outrank finishing Normal"
+    );
+}
+
+#[test]
+fn interactive_cold_storm_jump_ahead_vs_rescue_slot_across_native_packed_and_offers() {
+    // 1. Comparator ordering: jump-ahead slot (`allow_interactive_jump = true`)
+    //    lets fresh `Interactive` preempt BOTH starved `Background` and
+    //    finishing-in-progress `Background`, while the 1-in-9 rescue slot
+    //    (`allow_interactive_jump = false`) guarantees rescue.
+    let bg_starved_jump = native_prefill_lane_rank_with_qos(
+        RequestPriority::Background,
+        false,
+        DP_EP_PREFILL_STARVE_STEPS + 20,
+        false,
+        4_096,
+        1,
+        0,
+        true,
+        true,
+    );
+    let bg_finishing_jump = native_prefill_lane_rank_with_qos(
+        RequestPriority::Background,
+        true,
+        10,
+        false,
+        512,
+        2,
+        1,
+        true,
+        true,
+    );
+    let interactive_fresh_jump = native_prefill_lane_rank_with_qos(
+        RequestPriority::Interactive,
+        false,
+        0,
+        false,
+        4_096,
+        3,
+        2,
+        true,
+        true,
+    );
+    assert!(
+        interactive_fresh_jump > bg_starved_jump && interactive_fresh_jump > bg_finishing_jump,
+        "on jump-ahead waves, fresh Interactive must preempt starved and finishing Background lanes"
+    );
+
+    let bg_starved_rescue = native_prefill_lane_rank_with_qos(
+        RequestPriority::Background,
+        false,
+        DP_EP_PREFILL_STARVE_STEPS + 20,
+        false,
+        4_096,
+        1,
+        0,
+        true,
+        false,
+    );
+    let interactive_fresh_rescue = native_prefill_lane_rank_with_qos(
+        RequestPriority::Interactive,
+        false,
+        0,
+        false,
+        4_096,
+        3,
+        2,
+        true,
+        false,
+    );
+    assert!(
+        bg_starved_rescue > interactive_fresh_rescue,
+        "on 1-in-9 rescue waves, starved Background must preempt fresh Interactive"
+    );
+
+    // 2. End-to-end rank offer collection (`dp_ep_prefill_offers`) + fleet
+    //    election (`elect_dp_ep_prefill`) + local native selection
+    //    (`select_best_native_prefill_lane`) on a cold storm with starved
+    //    Background lanes and one fresh Interactive lane.
+    let world = dp4_world();
+    let cfg = SimConfig {
+        official_contract: true,
+        ..Default::default()
+    };
+    let mut serving = sim_serving(&cfg, 0, &world);
+    serving.begin_wave(1);
+    serving.prefill_batch = PrefillBatch::Auto;
+    serving.prefill_batches = c64_packed_graphs();
+    let (_peer, conn) = pair();
+
+    let mut bg_enc_0 = mk_multi_chunk_lane(&conn, 1001, 0, &[("prefill2048", 0, 2048, false)], 0);
+    bg_enc_0.priority = RequestPriority::Background;
+    let mut bg_enc_1 = mk_multi_chunk_lane(&conn, 1002, 1, &[("prefill2048", 0, 2048, false)], 0);
+    bg_enc_1.priority = RequestPriority::Background;
+    let mut bg_same_graph = mk_multi_chunk_lane(&conn, 1003, 2, &[("prefill128", 0, 100, true)], 0);
+    bg_same_graph.priority = RequestPriority::Background;
+    let mut interactive_lane =
+        mk_multi_chunk_lane(&conn, 1004, 3, &[("prefill128", 0, 96, true)], 0);
+    interactive_lane.priority = RequestPriority::Interactive;
+    let lanes = vec![bg_enc_0, bg_enc_1, bg_same_graph, interactive_lane];
+
+    let refused = BTreeSet::new();
+    let mut first_seen = FastU64Map::default();
+    // All Background lanes have been waiting 45 steps (starved >= 32), while
+    // the Interactive lane just arrived at step 45 (`wait = 0`).
+    first_seen.insert(1001, 0);
+    first_seen.insert(1002, 0);
+    first_seen.insert(1003, 0);
+    first_seen.insert(1004, 45);
+
+    // Step 45 (`45 % 9 == 0 != 7`, jump-ahead slot):
+    let mut rep_jump = DpEpRankStepReport::default();
+    rep_jump.continuous = true;
+    rep_jump.prefill_epoch_step = 45;
+    let offers_jump = serving.dp_ep_prefill_offers(
+        &lanes,
+        &refused,
+        &refused,
+        true,
+        8_192,
+        &mut first_seen,
+        45,
+        &mut rep_jump,
+    );
+    let native_128_idx = rep_jump
+        .prefill_candidates
+        .iter()
+        .position(|c| c.native && c.graph == "prefill128")
+        .expect("native prefill128 candidate");
+    let native_2048_idx = rep_jump
+        .prefill_candidates
+        .iter()
+        .position(|c| c.native && c.graph == "prefill2048")
+        .expect("native prefill2048 candidate");
+    assert!(
+        crate::dp_ep_schedule::candidate_is_interactive(&rep_jump, native_128_idx),
+        "native Interactive candidate bit must be set"
+    );
+    assert!(
+        !crate::dp_ep_schedule::candidate_is_interactive(&rep_jump, native_2048_idx),
+        "Background-only candidate bit must remain clear"
+    );
+    // Priced token count on `prefill128` must match Interactive lane 3 (96 tok),
+    // and `select_best_native_prefill_lane` must choose lane 3 over starved lane 2.
+    assert_eq!(rep_jump.prefill_candidates[native_128_idx].tokens, 96);
+    assert_eq!(
+        select_best_native_prefill_lane(
+            &lanes,
+            "prefill128",
+            PrefillSelectContext::continuous_with(&first_seen, 45),
+        ),
+        Some(3),
+        "jump-ahead slot must execute Interactive lane 3 ahead of starved Background lane 2"
+    );
+    // Packed trigger must pack Interactive lane 3 and stamp bit 0 of
+    // `packed_prefill_interactive_mask`.
+    let trigger_jump = offers_jump.trigger.as_ref().expect("packed trigger");
+    assert!(
+        trigger_jump.lane_indices.contains(&3),
+        "packed trigger on jump-ahead slot must include Interactive lane 3"
+    );
+    assert!(
+        crate::dp_ep_schedule::packed_trigger_is_interactive(&rep_jump),
+        "packed_prefill_interactive_mask bit 0 must reflect Interactive trigger membership"
+    );
+    // End-to-end fleet election on `rep_jump` paired with a starved Background
+    // sibling rank must elect Rank 0's Interactive-bearing offer on step 45.
+    let mut bg_sibling = DpEpRankStepReport::default();
+    bg_sibling.continuous = true;
+    bg_sibling.prefill_epoch_step = 45;
+    bg_sibling.prefill_candidates.push(DpEpPrefillCandidate {
+        graph: "prefill2048".to_owned(),
+        tokens: 2_048,
+        capacity: 2_048,
+        native: true,
+        complete: false,
+    });
+    bg_sibling
+        .prefill_candidate_waits
+        .push(DP_EP_PREFILL_STARVE_STEPS + 30);
+    let elected_jump =
+        crate::dp_ep_schedule::elect_dp_ep_prefill(&[rep_jump.clone(), bg_sibling], 8_192)
+            .expect("elected interactive jump offer");
+    match elected_jump {
+        crate::dp_ep_schedule::ElectedDpEpPrefill::Packed { graph, .. } => assert_eq!(
+            graph.as_str(),
+            trigger_jump.shape.graph.as_str(),
+            "fleet election must elect Rank 0's Interactive-bearing packed cohort over starved Background sibling"
+        ),
+        other => panic!("expected Packed interactive cohort, got {other:?}"),
+    }
+
+    // Step 43 (`43 % 9 == 7`, 1-in-9 rescue slot):
+    let mut rescue_seen = FastU64Map::default();
+    rescue_seen.insert(1001, 0);
+    rescue_seen.insert(1002, 0);
+    rescue_seen.insert(1003, 0);
+    rescue_seen.insert(1004, 43);
+    assert_eq!(
+        select_best_native_prefill_lane(
+            &lanes,
+            "prefill128",
+            PrefillSelectContext::continuous_with(&rescue_seen, 43),
+        ),
+        Some(2),
+        "1-in-9 rescue slot must rescue starved Background lane 2 ahead of fresh Interactive lane 3"
+    );
+
+    // 3. Per-candidate `coexec_prefill_candidate_interactive_mask` sets ONLY
+    //    the bit(s) of coexec graphs backed by an Interactive lane (never
+    //    leaking onto Background-only coexec graphs on the same rank).
+    let mut coexec_serving = sim_serving(&cfg, 0, &world);
+    coexec_serving.begin_wave(1);
+    coexec_serving.prefill_batch = PrefillBatch::Off;
+    coexec_serving.contracts.model.graphs.extend([
+        ember_core::GraphContract {
+            name: "coexec_prefill256".to_string(),
+            kind: crate::contract_stage::kind::PREFILL,
+            inputs: Vec::new(),
+            draft_cursor_lag: None,
+            pending_token: None,
+            state_rows_per_request: 1,
+        },
+        ember_core::GraphContract {
+            name: "coexec_prefill512".to_string(),
+            kind: crate::contract_stage::kind::PREFILL,
+            inputs: Vec::new(),
+            draft_cursor_lag: None,
+            pending_token: None,
+            state_rows_per_request: 1,
+        },
+        ember_core::GraphContract {
+            name: "coexec_terminal_prefill512".to_string(),
+            kind: crate::contract_stage::kind::TERMINAL_PREFILL,
+            inputs: Vec::new(),
+            draft_cursor_lag: None,
+            pending_token: None,
+            state_rows_per_request: 1,
+        },
+    ]);
+    let mut bg_long = mk_multi_chunk_lane(&conn, 2001, 0, &[("prefill2048", 0, 2048, false)], 0);
+    bg_long.priority = RequestPriority::Background;
+    let mut inter_term =
+        mk_multi_chunk_lane(&conn, 2002, 1, &[("terminal_prefill512", 0, 350, true)], 0);
+    inter_term.priority = RequestPriority::Interactive;
+    let coexec_lanes = vec![bg_long, inter_term];
+    let mut coexec_seen = FastU64Map::default();
+    coexec_seen.insert(2001, 0);
+    coexec_seen.insert(2002, 45);
+    let mut rep_coexec = DpEpRankStepReport::default();
+    rep_coexec.continuous = true;
+    rep_coexec.ep_coexec_prefill_max_tokens = 512;
+    let _ = coexec_serving.dp_ep_prefill_offers(
+        &coexec_lanes,
+        &refused,
+        &refused,
+        true,
+        8_192,
+        &mut coexec_seen,
+        45,
+        &mut rep_coexec,
+    );
+    let bg_coexec_idx = rep_coexec
+        .coexec_prefill_candidates
+        .iter()
+        .position(|c| c.graph == "coexec_prefill256")
+        .expect("Background coexec_prefill256 offer");
+    let inter_coexec_idx = rep_coexec
+        .coexec_prefill_candidates
+        .iter()
+        .position(|c| c.graph == "coexec_terminal_prefill512")
+        .expect("Interactive coexec_terminal_prefill512 offer");
+    assert!(
+        !crate::dp_ep_schedule::coexec_candidate_is_interactive(&rep_coexec, bg_coexec_idx),
+        "Background-only coexec_prefill256 must NOT have its interactive bit set"
+    );
+    assert!(
+        crate::dp_ep_schedule::coexec_candidate_is_interactive(&rep_coexec, inter_coexec_idx),
+        "Interactive coexec_terminal_prefill512 must have its interactive bit set"
+    );
 }

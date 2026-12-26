@@ -57,6 +57,10 @@ impl Serving {
         if ring_size < 2 {
             return self.reserve_opportunistic_virtual_snapshot_slot(exclude_slot);
         }
+        if !self.cached.is_empty() {
+            self.resident_chain_index
+                .ensure_synced(&self.cached, self.page_tokens);
+        }
         let mut free_count = 0usize;
         let mut chosen: Option<i64> = None;
         let start = self.next_slot.clamp(slot_lo, slot_hi);
@@ -64,7 +68,7 @@ impl Serving {
         for _ in 0..ring_size {
             let occupied = slot == exclude_slot
                 || self.reserved_snapshots.contains(&slot)
-                || self.cached.iter().any(|entry| entry.slot == slot)
+                || self.cached_entry_by_slot(slot).is_some()
                 || self.snapshot_alias(slot).is_some();
             if !occupied {
                 free_count += 1;
@@ -420,9 +424,11 @@ impl Serving {
             || !self.snapshot_row_storable(spec.primary_slot)
             || !self.snapshot_row_storable(spec.secondary_slot)
             || (lane.resume.prefix_len > 0
-                && !self.cached.iter().any(|entry| {
-                    entry.slot == lane.resume.prefix_slot && !entry.poisoned && entry.in_chain()
-                }))
+                && self
+                    .cached_entry_by_slot_matching(lane.resume.prefix_slot, |entry| {
+                        !entry.poisoned && entry.in_chain()
+                    })
+                    .is_none())
         {
             return Some(false);
         }
@@ -2003,6 +2009,55 @@ mod tests {
         assert!(
             serving.cached.iter().all(|e| e.slot != p_slot),
             "poisoned prefix_slot retires cleanly once lane abandons"
+        );
+    }
+
+    #[test]
+    fn reserve_opportunistic_secondary_slot_syncs_index_and_skips_occupied_rows() {
+        let mut serving = crate::serve::tests::pooled_hit_serving(4, 5);
+        let pool = serving.kv_pool.as_ref().expect("kv pool").clone();
+        // Occupy slots 1 and 2 via cached entries, then dirty the ring via DerefMut
+        // so `resident_chain_index` starts unsynced before reservation.
+        for (slot, start_tok) in [(1_i64, 10_u32), (2_i64, 50_u32)] {
+            let ids = Arc::new((start_tok..start_tok + 9).collect::<Vec<u32>>());
+            let mut lease = pool.lease(3).expect("lease 3");
+            let pages: Vec<i32> = lease.pages().iter().map(|&p| p as i32).collect();
+            assert!(serving.prefix_store_with_dense_and_salt_shared(
+                &ids,
+                8,
+                8,
+                false,
+                slot,
+                0,
+                &pages,
+                Some(&mut lease),
+                pages.len(),
+                StateArm::Dense,
+                &[],
+                false,
+                false,
+                None,
+            ));
+        }
+        // Force an untracked ring epoch bump so ensure_synced must rebuild.
+        let _ = serving.cached.len();
+        serving.cached.iter_mut().for_each(|_| {});
+        assert!(!serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+
+        // Slot 1 & 2 are cached, slot 3 is excluded -> must skip 1, 2, 3 and pick 4
+        // (with slot 5 remaining free so `free_count >= 2`).
+        serving.next_slot = 1;
+        let picked = serving.reserve_opportunistic_secondary_snapshot_slot(3);
+        assert_eq!(picked, Some(4));
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+        // Now only slot 5 is free (< 2 free slots) -> must decline.
+        assert_eq!(
+            serving.reserve_opportunistic_secondary_snapshot_slot(3),
+            None
         );
     }
 }

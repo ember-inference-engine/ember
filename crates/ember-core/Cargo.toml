@@ -3,7 +3,7 @@ name = "ember-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Flare package format: container, manifest, catalog, graphs, crypto"
+description = "Ember package format: container, manifest, catalog, graphs, crypto"
 
 [dependencies]
 anyhow.workspace = true

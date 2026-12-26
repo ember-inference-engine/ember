@@ -1719,14 +1719,37 @@ impl Serving {
     /// whole pages at boundaries, so a lane asks for
     /// `lane_pages_needed(lane) - pages.len()` pages here. The appended ids
     /// extend the lane's `page_table` row, which `launch_dense_step` stages from
-    /// `pages` at the next launch. A lane the pool cannot fund (after
-    /// idle-prefix eviction) ends at length and is returned to the caller; its
-    /// siblings keep decoding.
+    /// `pages` at the next launch. A lane the pool cannot fund (after VRAM
+    /// headroom reclamation and idle-prefix eviction) ends at length and is
+    /// returned to the caller; its siblings keep decoding.
     pub(crate) fn grow_decode_pages(&mut self, live: &mut Vec<Live>) -> Vec<Live> {
         let mut ended = Vec::new();
         if self.kv_pool.is_none() {
             return ended;
         }
+        let mut wanted = 0usize;
+        for lane in live.iter() {
+            if lane.pool_lease.is_none()
+                || lane.done
+                || lane.stopped
+                || lane.host_return_pending()
+                || lane.sharded_kv_active
+            {
+                continue;
+            }
+            let target = self.lane_pages_needed(lane);
+            let missing = target.saturating_sub(lane.pages.len());
+            wanted = wanted.saturating_add(missing);
+        }
+        if wanted == 0 {
+            return ended;
+        }
+        // Reclaim unpinned VRAM `peer_block_cache` and demote cold idle
+        // `SessionCache` VRAM prefixes to `HostVmm` ahead of `HostVmm` spill on
+        // Two-Tier VMM pools, then fall back to idle-prefix eviction only if
+        // total free pages still cannot fund `wanted` (matching
+        // `grow_planned_decode_pages`).
+        self.ensure_live_kv_headroom(wanted);
         let mut index = 0;
         while index < live.len() {
             let lane = &live[index];
@@ -1746,38 +1769,9 @@ impl Serving {
                 index += 1;
                 continue;
             }
-            self.evict_idle_prefixes_until(missing);
-            let last_page = live[index]
-                .pages
-                .last()
-                .and_then(|&id| u64::try_from(id).ok());
-            let grown = self
-                .kv_pool
-                .as_ref()
-                .expect("pooled decode has a pool")
-                .lease_after(last_page, missing);
-            if let Ok(mut lease) = grown {
-                self.clear_lease_pages(&mut lease);
-                let ids: Vec<i32> = lease.pages().iter().map(|page| *page as i32).collect();
-                let slot = live[index].slot;
-                let appended = live[index]
-                    .pool_lease
-                    .as_mut()
-                    .map(|pool_lease| pool_lease.append(&mut lease));
-                match appended {
-                    Some(Ok(())) => {
-                        live[index].pages.extend_from_slice(&ids);
-                        index += 1;
-                        continue;
-                    }
-                    Some(Err(error)) => {
-                        serve_err!(
-                            "[  warn  ] KV pool. lane slot {slot} could not grow its \
-                             lease: {error}"
-                        );
-                    }
-                    None => {}
-                }
+            if self.grow_pooled_lane_lease(&mut live[index], missing) {
+                index += 1;
+                continue;
             }
             // A refused lease and a refused append both end this lane; the
             // freshly leased tail (if any) drops and returns its pages.

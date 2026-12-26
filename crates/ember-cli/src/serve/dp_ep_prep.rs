@@ -892,12 +892,8 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                 super::raw_body_cache::RawMessagesAdmit::Admitted {
                     req, input, plan, ..
                 } => {
-                    let shared_req = compact_shared_req(
-                        req,
-                        env.keep_batch_payload
-                            || input.grammar.is_some()
-                            || input.packed_grammar.is_some(),
-                    );
+                    let shared_req =
+                        compact_shared_req(req, env.keep_batch_payload || input.has_grammar());
                     Some((shared_req, input, SharedLaneReply::Messages(plan)))
                 }
                 super::raw_body_cache::RawMessagesAdmit::Rejected(_) => return,
@@ -924,6 +920,13 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                                     input,
                                     hint,
                                 )) => {
+                                    if ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                                        &canonical, &decoded,
+                                    )
+                                    .is_err()
+                                    {
+                                        return None;
+                                    }
                                     if let Some(hint) = hint.as_ref() {
                                         super::raw_body_cache::record_messages_raw_body_from_full(
                                             env.raw_body_cache(),
@@ -938,9 +941,7 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                                     }
                                     let shared_req = compact_shared_req(
                                         canonical,
-                                        env.keep_batch_payload
-                                            || input.grammar.is_some()
-                                            || input.packed_grammar.is_some(),
+                                        env.keep_batch_payload || input.has_grammar(),
                                     );
                                     Some((shared_req, input, SharedLaneReply::Messages(plan)))
                                 }
@@ -962,12 +963,8 @@ fn pre_prepare_dp_ep_batch_lane_inner(
             super::raw_body_cache::RawResponsesAdmit::Admitted {
                 req, input, plan, ..
             } => {
-                let shared_req = compact_shared_req(
-                    req,
-                    env.keep_batch_payload
-                        || input.grammar.is_some()
-                        || input.packed_grammar.is_some(),
-                );
+                let shared_req =
+                    compact_shared_req(req, env.keep_batch_payload || input.has_grammar());
                 Some((shared_req, input, SharedLaneReply::Responses(plan)))
             }
             super::raw_body_cache::RawResponsesAdmit::Rejected(_) => return,
@@ -980,7 +977,12 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                 }
                 responses_input_with_raw(env, &env.tokenizer, &req, &stamp, !env.keep_batch_payload)
                     .ok()
-                    .map(|parsed| {
+                    .and_then(|parsed| {
+                        ember_core::grammar_schema::validate_raw_request_schema_bounds(
+                            &parsed.chat,
+                            &decoded,
+                        )
+                        .ok()?;
                         if let Some(hint) = parsed.hint.as_ref() {
                             super::raw_body_cache::record_responses_raw_body_from_full(
                                 env.raw_body_cache(),
@@ -996,24 +998,23 @@ fn pre_prepare_dp_ep_batch_lane_inner(
                         }
                         let shared_req = compact_shared_req(
                             parsed.chat,
-                            env.keep_batch_payload
-                                || parsed.input.grammar.is_some()
-                                || parsed.input.packed_grammar.is_some(),
+                            env.keep_batch_payload || parsed.input.has_grammar(),
                         );
-                        (
+                        Some((
                             shared_req,
                             parsed.input,
                             SharedLaneReply::Responses(parsed.plan),
-                        )
+                        ))
                     })
             }
         },
     };
-    let Some((shared_req, mut input, reply)) = prepared else {
+    let Some((mut shared_req, mut input, reply)) = prepared else {
         return;
     };
     apply_header_cache_salt(&mut input, headers);
     apply_header_timings(&mut input, headers);
+    apply_header_priority_to_shared_req(&mut shared_req, headers);
     if apply_header_prefix_requirement(&mut input, headers).is_err() {
         return;
     }

@@ -51,6 +51,9 @@ use crate::session::vmm_migrate::{
     VmmCopyBackend,
 };
 
+#[path = "vmm_tier_live/dsa_prefetch.rs"]
+pub(crate) mod dsa_prefetch;
+
 /// Dense generation-stamped slot table limit for live VMM maintenance
 /// (`32,768` slots covers production KV rings without hashing or heap traffic).
 const LIVE_DENSE_SLOT_LIMIT: usize = 32_768;
@@ -2561,9 +2564,9 @@ impl Serving {
                                         // L2 eviction compacted `self.cached`; re-resolve
                                         // the protected target entry and rebuild the
                                         // chain + slot graph before selecting actions.
-                                        let Some(new_target_idx) =
-                                            self.cached.iter().position(|e| {
-                                                e.slot == target_slot && e.seq == target_seq
+                                        let Some(new_target_idx) = self
+                                            .cached_slot_deque_index_matching(target_slot, |e| {
+                                                e.seq == target_seq
                                             })
                                         else {
                                             scratch.trim_after_wave(self.cached.len(), used_dense);
@@ -2790,6 +2793,28 @@ impl Serving {
     /// idle VRAM exists and Host-VMM is saturated), so active prefill/decode
     /// pages never spill onto PCIe `HostVmm` while cold idle checkpoints sit in
     /// GDDR7.
+    /// Pre-reclaim disjoint cold VRAM pages before Phase-1 P2P page copies on
+    /// `my_rank` and return the rank's destination copy count.
+    pub(in crate::serve) fn pre_reclaim_phase1_dst_copies(
+        &mut self,
+        copies: &[crate::dual_mode::PeerPageCopy],
+        my_rank: usize,
+    ) -> usize {
+        let count = copies
+            .iter()
+            .filter(|copy| copy.dst_rank == my_rank)
+            .count();
+        if count > 0
+            && self
+                .kv_pool
+                .as_ref()
+                .is_some_and(|pool| pool.has_host_vmm_tier() && pool.tier_stats().vram_free < count)
+        {
+            self.reclaim_vram_to_host_vmm(count);
+        }
+        count
+    }
+
     pub(in crate::serve) fn reclaim_vram_to_host_vmm(&mut self, want_vram_free: usize) {
         let _ = self.reclaim_vram_to_host_vmm_inner(None, want_vram_free, false);
     }
@@ -2933,10 +2958,7 @@ impl Serving {
             updated_target_idx: protect_deque_idx,
             ..Default::default()
         };
-        if !pool.has_host_vmm_tier()
-            || want_vram_free == 0
-            || !self.phase1_source_hold.active_pages.is_empty()
-        {
+        if !pool.has_host_vmm_tier() || want_vram_free == 0 {
             return report;
         }
         let resync_before = runtime.parked_resync_epoch();
@@ -2948,6 +2970,10 @@ impl Serving {
             }
         }
         let mut stats = pool.tier_stats();
+        // `DualModePeerBlockCache` holds only follower-rank immutable blocks,
+        // and any block bound by Phase-1 is explicitly pinned (`readers > 0`)
+        // before the copy loop; keeping `evict_unpinned_vram` active preserves
+        // peer-cache-before-SessionCache priority during `phase1_source_hold`.
         if stats.vram_free < want_vram_free && !self.peer_block_cache.is_empty() {
             let need = want_vram_free.saturating_sub(stats.vram_free);
             if self
@@ -3010,6 +3036,19 @@ impl Serving {
             Some(idx) if idx < self.cached.len() => self.resolve_cached_chain(idx).1,
             _ => Vec::new(),
         };
+        if !self.phase1_source_hold.active_pages.is_empty() {
+            for entry in &self.cached {
+                if entry.slot >= 0
+                    && entry
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| self.phase1_source_hold_overlaps_lease(lease))
+                    && !chain_slots.contains(&entry.slot)
+                {
+                    chain_slots.push(entry.slot);
+                }
+            }
+        }
 
         let vram_boundary = stats.vram_capacity as u64;
         let total_capacity = stats.vram_capacity.saturating_add(stats.host_vmm_capacity) as u64;
@@ -3223,10 +3262,66 @@ impl Serving {
         // (`require_full_vram`) let the running GPU wave overlap async D2H
         // demotion. One FIFO drain phase after selection still synchronizes
         // each outstanding event before releasing its displaced leases.
-        if !require_full_vram && (report.pages_demoted > 0 || in_flight_vram > 0) {
+        //
+        // When selection still came up short while unsettled promotions exist
+        // with `in_flight_vram == 0`, drain lazily once here (never eagerly
+        // before selection) and retry once only if at least one unsettled
+        // promotion settled.
+        let unsettled_promoted_before = if !require_full_vram
+            && runtime.has_unsettled_promotions()
+            && pool
+                .tier_stats()
+                .vram_free
+                .saturating_add(report.pages_demoted)
+                < want_vram_free
+        {
+            runtime.unsettled_promoted_slot_count()
+        } else {
+            0
+        };
+        let had_unsettled_shortfall = unsettled_promoted_before > 0;
+        if !require_full_vram
+            && (report.pages_demoted > 0 || in_flight_vram > 0 || had_unsettled_shortfall)
+        {
             match runtime.drain_all(backend) {
                 Ok(retired) => {
                     report.retired_leases = report.retired_leases.saturating_add(retired);
+                    if had_unsettled_shortfall
+                        && runtime.unsettled_promoted_slot_count() < unsettled_promoted_before
+                        && pool.tier_stats().vram_free < want_vram_free
+                    {
+                        let retry = self.reclaim_vram_to_host_vmm_excluding_with(
+                            runtime,
+                            pool,
+                            backend,
+                            want_vram_free,
+                            report.updated_target_idx,
+                            require_full_vram,
+                        );
+                        report.retired_leases =
+                            report.retired_leases.saturating_add(retry.retired_leases);
+                        report.entries_migrated = report
+                            .entries_migrated
+                            .saturating_add(retry.entries_migrated);
+                        report.pages_demoted =
+                            report.pages_demoted.saturating_add(retry.pages_demoted);
+                        report.pages_promoted =
+                            report.pages_promoted.saturating_add(retry.pages_promoted);
+                        report.descendants_updated = report
+                            .descendants_updated
+                            .saturating_add(retry.descendants_updated);
+                        report.skipped_p2p_pinned = report
+                            .skipped_p2p_pinned
+                            .saturating_add(retry.skipped_p2p_pinned);
+                        report.evicted_host_vmm_entries = report
+                            .evicted_host_vmm_entries
+                            .saturating_add(retry.evicted_host_vmm_entries);
+                        report.updated_target_idx = retry.updated_target_idx;
+                        report.compute_stream_fenced |= retry.compute_stream_fenced;
+                        report.pcie_bytes = report.pcie_bytes.saturating_add(retry.pcie_bytes);
+                        report.gddr7_d2d_bytes =
+                            report.gddr7_d2d_bytes.saturating_add(retry.gddr7_d2d_bytes);
+                    }
                 }
                 Err(err) => {
                     serve_err!(
@@ -3823,6 +3918,9 @@ impl Serving {
             let Some(lease) = entry.lease.as_ref() else {
                 continue;
             };
+            if self.phase1_source_hold_overlaps_lease(lease) {
+                continue;
+            }
             let eligible_pages = lease.pages_below(vram_boundary);
             if eligible_pages == 0 {
                 continue;
@@ -4469,6 +4567,39 @@ pub(in crate::serve) fn append_vmm_metrics_text(out: &mut String, snap: VmmTierM
         snap.host_capacity_pages,
         snap.host_used_pages,
     );
+    if snap.has_dsa_activity() {
+        let _ = write!(
+            out,
+            "# HELP ember_vmm_tier_dsa_vram_hits_total DSA sparse prefetch selections already resident in GDDR7 VRAM.\n\
+             # TYPE ember_vmm_tier_dsa_vram_hits_total counter\n\
+             ember_vmm_tier_dsa_vram_hits_total {}\n\
+             # HELP ember_vmm_tier_dsa_staging_ring_hits_total DSA sparse Host-VMM selections served directly from the GDDR7 staging ring.\n\
+             # TYPE ember_vmm_tier_dsa_staging_ring_hits_total counter\n\
+             ember_vmm_tier_dsa_staging_ring_hits_total {}\n\
+             # HELP ember_vmm_tier_dsa_staged_pages_total Host-VMM KV pages staged into the GDDR7 DSA staging ring over PCIe.\n\
+             # TYPE ember_vmm_tier_dsa_staged_pages_total counter\n\
+             ember_vmm_tier_dsa_staged_pages_total {}\n\
+             # HELP ember_vmm_tier_dsa_over_budget_skips_total DSA sparse Host-VMM misses skipped due to per-step PCIe budget cap.\n\
+             # TYPE ember_vmm_tier_dsa_over_budget_skips_total counter\n\
+             ember_vmm_tier_dsa_over_budget_skips_total {}\n\
+             # HELP ember_vmm_tier_dsa_prefetch_pcie_bytes_total Latent KV bytes staged over PCIe by DSA sparse prefetch.\n\
+             # TYPE ember_vmm_tier_dsa_prefetch_pcie_bytes_total counter\n\
+             ember_vmm_tier_dsa_prefetch_pcie_bytes_total {}\n\
+             # HELP ember_vmm_tier_dsa_dense_reload_bytes_avoided_total Full-sequence dense Host-VMM PCIe bytes avoided by DSA sparse staging.\n\
+             # TYPE ember_vmm_tier_dsa_dense_reload_bytes_avoided_total counter\n\
+             ember_vmm_tier_dsa_dense_reload_bytes_avoided_total {}\n\
+             # HELP ember_vmm_tier_dsa_prefetch_failures_total Failed DSA sparse prefetch DMA rounds rolled back cleanly.\n\
+             # TYPE ember_vmm_tier_dsa_prefetch_failures_total counter\n\
+             ember_vmm_tier_dsa_prefetch_failures_total {}\n",
+            snap.dsa_vram_hits,
+            snap.dsa_staging_ring_hits,
+            snap.dsa_staged_pages,
+            snap.dsa_over_budget_skips,
+            snap.dsa_prefetch_pcie_bytes,
+            snap.dsa_dense_reload_bytes_avoided,
+            snap.dsa_prefetch_failures,
+        );
+    }
 }
 
 /// Append live `ember_vmm_tier_*` fields onto a JSON object buffer (before the
@@ -4506,6 +4637,25 @@ pub(in crate::serve) fn append_vmm_metrics_json_fields(
         snap.host_capacity_pages,
         snap.host_used_pages,
     );
+    if snap.has_dsa_activity() {
+        let _ = write!(
+            out,
+            ",\"ember_vmm_tier_dsa_vram_hits_total\":{},\
+             \"ember_vmm_tier_dsa_staging_ring_hits_total\":{},\
+             \"ember_vmm_tier_dsa_staged_pages_total\":{},\
+             \"ember_vmm_tier_dsa_over_budget_skips_total\":{},\
+             \"ember_vmm_tier_dsa_prefetch_pcie_bytes_total\":{},\
+             \"ember_vmm_tier_dsa_dense_reload_bytes_avoided_total\":{},\
+             \"ember_vmm_tier_dsa_prefetch_failures_total\":{}",
+            snap.dsa_vram_hits,
+            snap.dsa_staging_ring_hits,
+            snap.dsa_staged_pages,
+            snap.dsa_over_budget_skips,
+            snap.dsa_prefetch_pcie_bytes,
+            snap.dsa_dense_reload_bytes_avoided,
+            snap.dsa_prefetch_failures,
+        );
+    }
 }
 
 /// Insert live `ember_vmm_tier_*` fields into a parsed JSON metrics object.
@@ -4564,6 +4714,36 @@ pub(in crate::serve) fn insert_vmm_metrics_json(
         "ember_vmm_tier_host_used_pages".to_owned(),
         snap.host_used_pages.into(),
     );
+    if snap.has_dsa_activity() {
+        map.insert(
+            "ember_vmm_tier_dsa_vram_hits_total".to_owned(),
+            snap.dsa_vram_hits.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_staging_ring_hits_total".to_owned(),
+            snap.dsa_staging_ring_hits.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_staged_pages_total".to_owned(),
+            snap.dsa_staged_pages.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_over_budget_skips_total".to_owned(),
+            snap.dsa_over_budget_skips.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_prefetch_pcie_bytes_total".to_owned(),
+            snap.dsa_prefetch_pcie_bytes.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_dense_reload_bytes_avoided_total".to_owned(),
+            snap.dsa_dense_reload_bytes_avoided.into(),
+        );
+        map.insert(
+            "ember_vmm_tier_dsa_prefetch_failures_total".to_owned(),
+            snap.dsa_prefetch_failures.into(),
+        );
+    }
 }
 
 #[cfg(test)]

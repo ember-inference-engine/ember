@@ -873,6 +873,10 @@ pub(crate) struct Live {
     /// publication, and Wide live migration until BAR1 P2P reassembly restores
     /// canonical `[0..P)` pages.
     pub(crate) sharded_kv_active: bool,
+    /// Resolved scheduling priority tier (`Interactive` / `Normal` / `Background`)
+    /// cached once at admission so hot-path prefill selection and `qos_flags`
+    /// scans read 1 byte instead of re-parsing `self.req` JSON on every wave.
+    pub(crate) priority: RequestPriority,
 }
 
 /// `Send`-verified transfer envelope carrying a live decoding [`Live`] lane
@@ -957,6 +961,7 @@ pub(crate) struct MigratedLive {
     session: Option<String>,
     media: crate::modality::MediaSpans,
     had_images: bool,
+    priority: RequestPriority,
 }
 
 const _: fn() = || {
@@ -1057,6 +1062,7 @@ impl MigratedLive {
             had_images,
             vision_feature_lease,
             sharded_kv_active,
+            priority,
         } = live;
         anyhow::ensure!(
             completion.is_none()
@@ -1145,6 +1151,7 @@ impl MigratedLive {
             session,
             media,
             had_images,
+            priority,
         })
     }
 
@@ -1239,11 +1246,20 @@ impl MigratedLive {
             had_images: self.had_images,
             vision_feature_lease: None,
             sharded_kv_active: false,
+            priority: self.priority,
         }
     }
 }
 
 impl Live {
+    /// Effective scheduling priority tier (`Interactive` / `Normal` / `Background`)
+    /// cached at admission from this lane's validated request body +
+    /// `X-Ember-Priority` header.
+    #[inline]
+    pub(crate) const fn request_priority(&self) -> RequestPriority {
+        self.priority
+    }
+
     /// Receipts use the outer envelope ID. The inner chat ID also seeds tool
     /// call IDs, so changing that ID would change the wire response.
     pub(super) fn public_id(&self) -> &str {
@@ -2102,10 +2118,203 @@ pub(crate) struct DenseInflight {
     pub(crate) launch_us: u64,
 }
 
+/// Inline row-map capacity matching dense's `INLINE_DRAIN` (`512`) cap so normal
+/// dense cohorts build and rebuild [`DenseRowMap`] with zero heap allocation.
+const INLINE_DENSE_ROWS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DenseRowEntry {
+    slot: i64,
+    generation: i64,
+    row: usize,
+}
+
+impl DenseRowEntry {
+    const EMPTY: Self = Self {
+        slot: 0,
+        generation: 0,
+        row: 0,
+    };
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DenseRowStorage {
+    /// Zero-work empty map used when `live.is_empty()` at drain entry.
+    Empty,
+    Inline {
+        entries: [DenseRowEntry; INLINE_DENSE_ROWS],
+        len: usize,
+    },
+    Heap(Vec<DenseRowEntry>),
+}
+
+/// Sorted `(slot, generation, row)` index over a [`DenseInflight`] launch,
+/// replacing repeated `O(L²)` linear [`DenseInflight::row_for`] scans across
+/// `drain_dense_inflight`, `read_inflight_rows`, `collect_page_tag_checks`, and
+/// the end-of-drain successor fence with `O(L log L)` binary search and zero
+/// heap allocation for cohorts up to `INLINE_DENSE_ROWS` (`512`).
+pub(crate) struct DenseRowMap {
+    storage: DenseRowStorage,
+}
+
+impl DenseRowMap {
+    /// Construct an empty map without initializing inline storage or allocating.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self {
+            storage: DenseRowStorage::Empty,
+        }
+    }
+
+    /// Build a sorted row index from `min(inflight.slots.len(), inflight.generations.len())`,
+    /// preserving exact `.zip` truncation and first-wins duplicate-key parity.
+    pub(crate) fn new(inflight: &DenseInflight) -> Self {
+        let mut map = Self::empty();
+        map.rebuild(inflight);
+        map
+    }
+
+    /// Refill and re-sort this map in place for `inflight`, reusing existing
+    /// inline storage or `Vec` capacity with zero additional heap allocation.
+    pub(crate) fn rebuild(&mut self, inflight: &DenseInflight) {
+        let n = inflight.slots.len().min(inflight.generations.len());
+        if n == 0 {
+            match &mut self.storage {
+                DenseRowStorage::Empty => {}
+                DenseRowStorage::Inline { len, .. } => *len = 0,
+                DenseRowStorage::Heap(vec) => vec.clear(),
+            }
+            return;
+        }
+        if n <= INLINE_DENSE_ROWS {
+            match &mut self.storage {
+                DenseRowStorage::Empty => {
+                    let mut entries = [DenseRowEntry::EMPTY; INLINE_DENSE_ROWS];
+                    fill_and_sort_dense_entries(&mut entries[..n], inflight, n);
+                    self.storage = DenseRowStorage::Inline { entries, len: n };
+                }
+                DenseRowStorage::Inline { entries, len } => {
+                    fill_and_sort_dense_entries(&mut entries[..n], inflight, n);
+                    *len = n;
+                }
+                DenseRowStorage::Heap(vec) => {
+                    refill_and_sort_dense_vec(vec, inflight, n);
+                }
+            }
+        } else {
+            match &mut self.storage {
+                DenseRowStorage::Heap(vec) => {
+                    refill_and_sort_dense_vec(vec, inflight, n);
+                }
+                DenseRowStorage::Empty | DenseRowStorage::Inline { .. } => {
+                    let mut vec = Vec::with_capacity(n);
+                    refill_and_sort_dense_vec(&mut vec, inflight, n);
+                    self.storage = DenseRowStorage::Heap(vec);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[DenseRowEntry] {
+        match &self.storage {
+            DenseRowStorage::Empty => &[],
+            DenseRowStorage::Inline { entries, len } => &entries[..*len],
+            DenseRowStorage::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    /// Exact first-wins `O(log N)` counterpart to [`DenseInflight::row_for`]:
+    /// entries are sorted ascending by `(slot, generation, row)`, so strict `<`
+    /// `partition_point` on `(slot, generation)` lands on the lowest `row` for
+    /// any duplicate key.
+    #[inline]
+    pub(crate) fn row_for(&self, lane: &Live) -> Option<usize> {
+        let rows = self.as_slice();
+        if rows.is_empty() {
+            return None;
+        }
+        let key = (lane.slot, lane.resume.generation);
+        let index = rows.partition_point(|e| (e.slot, e.generation) < key);
+        match rows.get(index) {
+            Some(e) if (e.slot, e.generation) == key => Some(e.row),
+            _ => None,
+        }
+    }
+
+    /// Whether every lane in `lanes` has a row in this launch (`true` for empty `lanes`).
+    #[inline]
+    pub(crate) fn covers_slice(&self, lanes: &[Live]) -> bool {
+        lanes.is_empty() || lanes.iter().all(|lane| self.row_for(lane).is_some())
+    }
+
+    /// Whether any lane in `live` still reads this launch (`false` for empty `live`).
+    #[inline]
+    pub(crate) fn has_live_row(&self, live: &[Live]) -> bool {
+        !live.is_empty() && live.iter().any(|lane| self.row_for(lane).is_some())
+    }
+}
+
+#[inline]
+fn fill_and_sort_dense_entries(dst: &mut [DenseRowEntry], inflight: &DenseInflight, n: usize) {
+    for (row, (dst_entry, (&slot, &generation))) in dst
+        .iter_mut()
+        .zip(inflight.slots[..n].iter().zip(&inflight.generations[..n]))
+        .enumerate()
+    {
+        *dst_entry = DenseRowEntry {
+            slot,
+            generation,
+            row,
+        };
+    }
+    dst.sort_unstable_by_key(|e| (e.slot, e.generation, e.row));
+}
+
+#[inline]
+fn refill_and_sort_dense_vec(vec: &mut Vec<DenseRowEntry>, inflight: &DenseInflight, n: usize) {
+    vec.clear();
+    vec.reserve(n);
+    for (row, (&slot, &generation)) in inflight.slots[..n]
+        .iter()
+        .zip(&inflight.generations[..n])
+        .enumerate()
+    {
+        vec.push(DenseRowEntry {
+            slot,
+            generation,
+            row,
+        });
+    }
+    vec.sort_unstable_by_key(|e| (e.slot, e.generation, e.row));
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROW_FOR_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_row_for_lookups() {
+    ROW_FOR_LOOKUPS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn row_for_lookup_count() -> usize {
+    ROW_FOR_LOOKUPS.with(std::cell::Cell::get)
+}
+
 impl DenseInflight {
+    /// Build a sorted [`DenseRowMap`] index for bulk lookups across this launch.
+    pub(crate) fn row_map(&self) -> DenseRowMap {
+        DenseRowMap::new(self)
+    }
+
     /// The launch row for `lane`, or `None` when this launch did not stage it
     /// (it finished at the previous commit, or its slot was reused).
     pub(crate) fn row_for(&self, lane: &Live) -> Option<usize> {
+        #[cfg(test)]
+        ROW_FOR_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         self.slots
             .iter()
             .zip(&self.generations)
@@ -2119,19 +2328,31 @@ impl DenseInflight {
     /// step across that boundary.
     #[cfg(test)]
     pub(crate) fn covers(&self, lanes: &[&Live]) -> bool {
-        lanes.iter().all(|lane| self.row_for(lane).is_some())
+        if lanes.is_empty() {
+            return true;
+        }
+        let map = self.row_map();
+        lanes.iter().all(|lane| map.row_for(lane).is_some())
     }
 
     /// Slice counterpart to [`Self::covers`] avoiding a temporary `Vec<&Live>`.
+    #[cfg(test)]
     pub(crate) fn covers_slice(&self, lanes: &[Live]) -> bool {
-        lanes.iter().all(|lane| self.row_for(lane).is_some())
+        if lanes.is_empty() {
+            return true;
+        }
+        self.row_map().covers_slice(lanes)
     }
 
     /// Whether any current lane still reads this launch. A prefetched step
     /// whose only lanes finished (or whose slots were reused) has no reader;
     /// its completion frame must not be read or committed into the new cohort.
+    #[cfg(test)]
     pub(crate) fn has_live_row(&self, live: &[Live]) -> bool {
-        live.iter().any(|lane| self.row_for(lane).is_some())
+        if live.is_empty() {
+            return false;
+        }
+        self.row_map().has_live_row(live)
     }
 }
 

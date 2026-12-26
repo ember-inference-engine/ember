@@ -449,8 +449,13 @@ impl ShadowRankDeviceOps for CudaShadowRankDevice<'_> {
     }
 
     fn read_device_bytes(&self, src_va: u64, dst: &mut [u8]) -> Result<()> {
-        self.readback
-            .read(crate::session::readback::Site::SchedulerBytes, dst, src_va)
+        let stream = super::shadow_probe::readback_stream(self.model_stream);
+        self.readback.read_on(
+            crate::session::readback::Site::SchedulerBytes,
+            stream,
+            dst,
+            src_va,
+        )
     }
 
     fn write_device_bytes(&self, dst_va: u64, src: &[u8]) -> Result<()> {
@@ -596,10 +601,15 @@ impl ShadowRefreshCoordinator {
                     .duty
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (r, (maybe_drain, _)) in all_inputs.into_iter().enumerate() {
-                    if let Some(d) = maybe_drain {
-                        let _ = dm.record_shadow_probe_drain(r, &d);
-                    }
+                if all_inputs
+                    .iter()
+                    .any(|(maybe_drain, _)| maybe_drain.is_some())
+                {
+                    let drains = all_inputs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(r, (maybe_drain, _))| maybe_drain.as_ref().map(|d| (r, d)));
+                    let _ = dm.record_shadow_probe_drains(drains);
                 }
                 let (mode, refresh_epoch, adaptive_allowed) = dm.shadow_refresh_policy_state();
                 if duty.circuit_open || !adaptive_allowed {
@@ -922,7 +932,7 @@ fn execute_rank_phase12_copies(
         // fallback readback, rebase, or HtoD upload failure rolls back this
         // swap wave cleanly (`Ok(false)`) after fencing stream 0 whenever an
         // upload was attempted so no peer write can stay in flight past
-        // Barrier 2 (`david/ember#2641 c149564`/`c149574`/`c149585`).
+        // Barrier 2.
         let mut buf: Vec<u8> = Vec::new();
         let mut wrote_any = false;
         let mut rebase_ok = true;
@@ -1555,6 +1565,128 @@ mod tests {
                 assert_eq!(out.next_sample_enabled, round_idx == 0);
             }
         }
+    }
+
+    #[test]
+    fn barrier0_folds_all_rank_probe_drains_with_one_oracle_recompute() {
+        // 4 ranks, 1 layer, 8 local experts (32 total), k=2; counts below warmup so
+        // Barrier 0 skips planning/copies and measures only the drain fold.
+        let (dm, hbm) = setup_world_and_hbm(EpShadowMode::Auto, 1, 8, 2);
+        let (dm_seq, _) = setup_world_and_hbm(EpShadowMode::Auto, 1, 8, 2);
+        let aborted = AtomicBool::new(false);
+        let before = dm.shadow_oracle_report_compute_count_for_test();
+
+        let make_small_drain = |rank: usize| -> ShadowProbeDrain {
+            let mut counts = vec![0u64; 32];
+            counts[(rank * 8 + 3) % 32] = 1; // nonzero delta per rank, below min_bank_remote_tokens
+            ShadowProbeDrain {
+                route_launches: 1,
+                total_routed_tokens: 1,
+                native_local_tokens: 0,
+                remote_routed_tokens: 1,
+                shadow_hit_tokens: 0,
+                baseline_remote_sends: 1,
+                actual_remote_sends: 1,
+                eliminated_remote_sends: 0,
+                layer_hist_deltas: vec![(0, counts)],
+            }
+        };
+
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for r in 0..4usize {
+                let dm_c = Arc::clone(&dm);
+                let hbm_c = Arc::clone(&hbm);
+                let ab = &aborted;
+                let drain = make_small_drain(r);
+                handles.push(scope.spawn(move || {
+                    let dev = MockRankDevice {
+                        rank: r,
+                        ctx: (r as u64 + 1) << 40,
+                        hbm: hbm_c,
+                        table_uploads: Mutex::new(0),
+                    };
+                    dm_c.run_lockstep_shadow_refresh_step(r, Some(drain), false, &dev, &|| {
+                        ab.load(Ordering::Relaxed)
+                    })
+                    .unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(outcomes.len(), 4);
+        // One all-rank Barrier-0 checkpoint over W=4 drains must materialize the
+        // fleet oracle once, not once per drained rank (base count is 4).
+        assert_eq!(
+            dm.shadow_oracle_report_compute_count_for_test() - before,
+            1,
+            "Barrier-0 must fold all W rank drains with one oracle recompute"
+        );
+
+        // Exact routing & oracle parity vs 4 sequential single-drain folds.
+        let before_seq = dm_seq.shadow_oracle_report_compute_count_for_test();
+        for r in 0..4usize {
+            let drain = make_small_drain(r);
+            dm_seq.record_shadow_probe_drain(r, &drain).unwrap();
+        }
+        assert_eq!(
+            dm_seq.shadow_oracle_report_compute_count_for_test() - before_seq,
+            4
+        );
+        let _ = dm_seq.flush_and_plan_shadow_refresh().unwrap();
+        let snap_batch = dm.shadow_eplb_snapshot().unwrap();
+        let snap_seq = dm_seq.shadow_eplb_snapshot().unwrap();
+        assert_eq!(snap_batch.routing, snap_seq.routing);
+        assert_eq!(
+            snap_batch.elastic_active_k_layer_alloc,
+            snap_seq.elastic_active_k_layer_alloc
+        );
+
+        // All-None Barrier-0 checkpoint must perform zero oracle recomputes.
+        let before_empty = dm.shadow_oracle_report_compute_count_for_test();
+        let empty_outcomes: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for r in 0..4usize {
+                let dm_c = Arc::clone(&dm);
+                let hbm_c = Arc::clone(&hbm);
+                let ab = &aborted;
+                handles.push(scope.spawn(move || {
+                    let dev = MockRankDevice {
+                        rank: r,
+                        ctx: (r as u64 + 1) << 40,
+                        hbm: hbm_c,
+                        table_uploads: Mutex::new(0),
+                    };
+                    dm_c.run_lockstep_shadow_refresh_step(r, None, false, &dev, &|| {
+                        ab.load(Ordering::Relaxed)
+                    })
+                    .unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(empty_outcomes.len(), 4);
+        assert_eq!(
+            dm.shadow_oracle_report_compute_count_for_test(),
+            before_empty
+        );
+
+        // Malformed single drain preserves error parity and skips oracle recompute.
+        let bad_layer = ShadowProbeDrain {
+            layer_hist_deltas: vec![(99, vec![0u64; 32])],
+            ..Default::default()
+        };
+        assert!(dm.record_shadow_probe_drain(0, &bad_layer).is_err());
+        let bad_len = ShadowProbeDrain {
+            layer_hist_deltas: vec![(0, vec![0u64; 3])],
+            ..Default::default()
+        };
+        assert!(dm.record_shadow_probe_drain(0, &bad_len).is_err());
+        assert_eq!(
+            dm.shadow_oracle_report_compute_count_for_test(),
+            before_empty
+        );
     }
 
     #[test]
@@ -2676,8 +2808,8 @@ mod tests {
     }
 
     /// Forced post-P2P `read_device_bytes` failure on rank 2 (reproducing the
-    /// live stress-run `shadow copy settlement failed on rank 2` abort in
-    /// `david/ember#2641 c149557`) must roll back the swap cleanly across all
+    /// live stress-run `shadow copy settlement failed on rank 2` abort)
+    /// must roll back the swap cleanly across all
     /// 4 ranks without returning `Err` or aborting the world, keep the
     /// overwritten shadow slot quiesced to `-1`, and open the refresh circuit
     /// breaker after consecutive failures.
@@ -2725,8 +2857,7 @@ mod tests {
 
     /// Forced `write_device_bytes` failure on rank 2 must fence stream 0 before
     /// rolling back (`Ok(false)`), and if `stream_sync(0)` itself fails it must
-    /// still fail closed with `Err` so no unfenced write can cross Barrier 2
-    /// (`david/ember#2641 c149564`).
+    /// still fail closed with `Err` so no unfenced write can cross Barrier 2.
     #[test]
     fn csf_phase12_write_failure_fences_stream0_before_rollback_and_fails_closed_on_sync_error() {
         // 1. Write fails, stream 0 sync succeeds -> clean rollback across all 4 ranks.

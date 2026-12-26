@@ -75,14 +75,13 @@ pub(crate) struct DualModeProbeOpts {
 /// Boot-time cache/pool configuration passed to `crate::serve::serve(...)` by
 /// `run_dual_mode_probe`.
 ///
-/// Passing `legacy_prefix_cache_flag = false` with `kv_pool_pages = 0` selects
-/// the default block-chain session cache (`serve/run.rs:902-904`), which arms
-/// `session_cache_auto_pool` (`serve/run.rs:1564`) and pages the package's
-/// already-mapped KV planes into `Serving.kv_pool` with zero extra VRAM.
+/// Passing `deterministic = false` with `kv_pool_pages = 0` selects the
+/// default block-chain session cache (`serve/run.rs`), which arms
+/// `session_cache_auto_pool` and pages the package's already-mapped KV planes
+/// into `Serving.kv_pool` with zero extra VRAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProbeServeCacheConfig {
     contract_mode: bool,
-    legacy_prefix_cache_flag: bool,
     kv_pool_pages: usize,
     deterministic: bool,
 }
@@ -90,7 +89,6 @@ struct ProbeServeCacheConfig {
 #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 const PROBE_SERVE_CACHE_CONFIG: ProbeServeCacheConfig = ProbeServeCacheConfig {
     contract_mode: true,
-    legacy_prefix_cache_flag: false,
     kv_pool_pages: 0,
     deterministic: false,
 };
@@ -2039,7 +2037,6 @@ pub(crate) fn run_dual_mode_probe(opts: DualModeProbeOpts) -> Result<()> {
             None,
             0,
             &[],
-            cache_cfg.legacy_prefix_cache_flag,
             false,
             false,
             true,
@@ -2592,7 +2589,7 @@ fn run_probe_prefill_rung(
     };
     let res = (|| -> Result<()> {
         let ticket = serving.launch_with_engram(exec, graph, seq, engram_tokens, engram_live)?;
-        let sync_res = serving.s.cuda.stream_sync(serving.stream);
+        let sync_res = serving.sync_serving_stream();
         let final_res = if ticket.is_some() {
             serving.finish_engram_after(sync_res)
         } else {
@@ -2721,7 +2718,7 @@ fn run_probe_spec_step(
         // Never hold two simultaneous Engram mailbox tickets across Phase 1
         // and Phase 2 (matches `dp_ep_zero_live_split::zero_live_split_can_chain`).
         if prop_ticket.is_some() && vt > 0 {
-            let sync_prop = serving.s.cuda.stream_sync(serving.stream);
+            let sync_prop = serving.sync_serving_stream();
             serving.finish_engram_after(sync_prop)?;
             prop_ticket = None;
         }
@@ -2730,7 +2727,7 @@ fn run_probe_spec_step(
         } else {
             serving.launch_with_engram(verify_exec, verify_graph, seq, vt, vl)?
         };
-        let sync_res = serving.s.cuda.stream_sync(serving.stream);
+        let sync_res = serving.sync_serving_stream();
         let final_res = if verify_ticket.is_some() || prop_ticket.is_some() {
             serving.finish_engram_after(sync_res)
         } else {
@@ -2975,12 +2972,11 @@ mod tests {
     fn boot_auto_pool_with_config(
         cfg: ProbeServeCacheConfig,
     ) -> (bool, bool, Option<super::KvPoolBoot>) {
-        // Exact `serve/run.rs:902-904, 1564, 2685-2705` state machine on the
-        // signed `c64sx3` geometry (`98304` mapped pages of `8704 B`,
-        // `page_tokens = 128`, `page_table_reach = 131072`, `max_tokens = 131072`).
-        let legacy_prefix_cache = cfg.legacy_prefix_cache_flag && !cfg.deterministic;
-        let session_cache_enabled = !cfg.deterministic && !legacy_prefix_cache;
-        let prefix_cache = legacy_prefix_cache || session_cache_enabled;
+        // Exact `serve/run.rs` state machine on the signed `c64sx3` geometry
+        // (`98304` mapped pages of `8704 B`, `page_tokens = 128`,
+        // `page_table_reach = 131072`, `max_tokens = 131072`).
+        let session_cache_enabled = !cfg.deterministic;
+        let prefix_cache = session_cache_enabled;
         let auto_pool_possible = session_cache_auto_pool(
             cfg.kv_pool_pages,
             session_cache_enabled,
@@ -3020,18 +3016,17 @@ mod tests {
 
     #[test]
     fn probe_serve_cache_config_enables_session_cache_auto_pool_on_c64sx3_geometry() {
-        // Reproduces #998 c101824 / c101831: the old `prefix_cache = true` with
-        // `kv_pool_pages = 0` selected legacy prefix cache and left `kv_pool = None`.
-        let old_cfg = ProbeServeCacheConfig {
-            legacy_prefix_cache_flag: true,
+        // `--deterministic` keeps both the session cache and auto-pool off.
+        let det_cfg = ProbeServeCacheConfig {
+            deterministic: true,
             ..PROBE_SERVE_CACHE_CONFIG
         };
-        let (old_session, old_auto, old_boot) = boot_auto_pool_with_config(old_cfg);
-        assert!(!old_session);
-        assert!(!old_auto);
-        assert!(old_boot.is_none());
+        let (det_session, det_auto, det_boot) = boot_auto_pool_with_config(det_cfg);
+        assert!(!det_session);
+        assert!(!det_auto);
+        assert!(det_boot.is_none());
 
-        // Fixed config enables session-cache auto-pool over all 98,304 mapped pages.
+        // Default probe config enables session-cache auto-pool over all 98,304 mapped pages.
         let (session, auto, boot) = boot_auto_pool_with_config(PROBE_SERVE_CACHE_CONFIG);
         assert!(session);
         assert!(auto);

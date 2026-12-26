@@ -125,19 +125,11 @@ pub struct TemplateStyle {
 /// The turn-marker family, read from the template text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatFormat {
-    /// `<|im_start|>role ... <|im_end|>` (Qwen and the reference package).
+    /// `<|im_start|>role ... <|im_end|>` (reference legacy format).
     #[default]
     ImStart,
-    /// `<start_of_turn>role ... <end_of_turn>`, with `<bos>` in front (Gemma 3).
-    Gemma,
-    /// `<s>[INST] user [/INST] assistant</s>`, the Mistral template (Ministral and
-    /// the v3 family). Rendering Qwen's markers at a Mistral model makes it echo
-    /// them: `<|im_end|>` appeared in the answer before this existed.
-    Mistral,
     /// `<|turn>role\n ... <turn|>`, with `<bos>` in front and thinking announced by
-    /// `<|think|>` (Gemma 4's canonical template). A Gemma 4 package that ships no
-    /// template is still a Gemma 4: sending it Qwen's markers makes it answer
-    /// `</think>` and nothing else, which is what it did before this existed.
+    /// `<|think|>` (retained for internal replay-harness test compatibility).
     Gemma4,
     /// DeepSeek V4.1's DSML turn markers (`<｜User｜>`, `<｜Assistant｜>`),
     /// rendered by the vendored encoder (`crate::dsml`) rather than a Jinja
@@ -177,21 +169,14 @@ impl TemplateStyle {
             } else if template.contains("enable_thinking | default(false)") {
                 // Gemma 4's canonical template: thinking is opt-in.
                 false
-            } else if template.contains("[INST]") {
-                // Mistral's template has no thinking block at all.
-                false
             } else {
                 TemplateStyle::default().thinking_by_default
             };
         TemplateStyle {
             thinking_by_default,
             reasoning_preamble: template.contains("reasoning_effort"),
-            format: if template.contains("<start_of_turn>") {
-                ChatFormat::Gemma
-            } else if template.contains("<|turn>") {
+            format: if template.contains("<|turn>") {
                 ChatFormat::Gemma4
-            } else if template.contains("[INST]") {
-                ChatFormat::Mistral
             } else if template.contains("<|im_start|>") {
                 ChatFormat::ImStart
             } else {
@@ -246,9 +231,7 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
         return Err(Error::Container("No messages provided.".into()));
     }
     match opts.style.format {
-        ChatFormat::Gemma => return render_gemma(messages, opts),
         ChatFormat::Gemma4 => return render_gemma4(messages, opts),
-        ChatFormat::Mistral => return render_mistral(messages, opts),
         // The DSML encoder is not a template renderer: it lives in `dsml` and
         // is selected by the chat frontend, never by the legacy text path.
         ChatFormat::DeepSeek => {
@@ -378,83 +361,6 @@ pub fn render(messages: &[Message], opts: &RenderOptions) -> Result<String> {
     Ok(out)
 }
 
-/// Gemma 3's own template, which is short enough to reproduce faithfully:
-///
-/// ```text
-/// <bos>[<start_of_turn>system\n{system}\n\n]<start_of_turn>user\n{content}<end_of_turn>\n
-///      <start_of_turn>model\n{content}<end_of_turn>\n ...{<start_of_turn>model\n}
-/// ```
-///
-/// A system turn is folded into the first user turn and never emitted as its
-/// own turn, `assistant` is spelled `model`, and content is trimmed - all three
-/// are what the template's Jinja says, not a convention of ours.
-fn render_gemma(messages: &[Message], opts: &RenderOptions) -> Result<String> {
-    let cap: usize = 32 + messages.iter().map(|m| m.content.len() + 40).sum::<usize>();
-    let mut out = String::with_capacity(cap);
-    out.push_str("<bos>");
-    let (prefix, rest) = if messages[0].role == "system" {
-        (Some(messages[0].content.trim()), &messages[1..])
-    } else {
-        (None, messages)
-    };
-    for (index, m) in rest.iter().enumerate() {
-        let role = if m.role == "assistant" {
-            "model"
-        } else {
-            m.role.as_str()
-        };
-        out.push_str("<start_of_turn>");
-        out.push_str(role);
-        out.push('\n');
-        if index == 0 {
-            if let Some(sys) = prefix {
-                out.push_str(sys);
-                out.push_str("\n\n");
-            }
-        }
-        out.push_str(m.content.trim());
-        out.push_str("<end_of_turn>\n");
-    }
-    if opts.add_generation_prompt {
-        out.push_str("<start_of_turn>model\n");
-    }
-    Ok(out)
-}
-
-/// Render a conversation the way Mistral's template does.
-///
-/// `<s>`, then one block per message: a system message is `[SYSTEM_PROMPT]…[/SYSTEM_PROMPT]`,
-/// a user turn `[INST]…[/INST]`, and an assistant turn is its content closed by `</s>`.
-/// The template also injects a long default system prompt when the conversation has
-/// none; that text lives inside the Jinja source, so it is the one part of the
-/// template this renderer does not reproduce.
-fn render_mistral(messages: &[Message], opts: &RenderOptions) -> Result<String> {
-    let cap: usize = 8 + messages.iter().map(|m| m.content.len() + 36).sum::<usize>();
-    let mut out = String::with_capacity(cap);
-    out.push_str("<s>");
-    for m in messages {
-        match m.role.as_str() {
-            "system" | "developer" => {
-                out.push_str("[SYSTEM_PROMPT]");
-                out.push_str(m.content.trim());
-                out.push_str("[/SYSTEM_PROMPT]");
-            }
-            "assistant" => {
-                out.push_str(m.content.trim());
-                out.push_str("</s>");
-            }
-            _ => {
-                out.push_str("[INST]");
-                out.push_str(m.content.trim());
-                out.push_str("[/INST]");
-            }
-        }
-    }
-    // `[INST] … [/INST]` already ends where the model continues; nothing to add.
-    let _ = opts.add_generation_prompt;
-    Ok(out)
-}
-
 /// Render a conversation the way Gemma 4's canonical template does.
 ///
 /// `{{ bos_token }}`, then one `<|turn>role\n … <turn|>\n` per message with the
@@ -549,10 +455,6 @@ fn build_repeated_block(prefix: &str, token: &str, count: usize, suffix: &str) -
 pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static str) {
     let n = image_tokens as usize;
     match format {
-        ChatFormat::Gemma => (
-            build_repeated_block("<start_of_image>", "<image_soft_token>", n, ""),
-            "<end_of_turn>",
-        ),
         // Gemma 4's template marks an image with one `<|image|>` token, and the
         // checkpoint's processor replaces *that* token with
         // `boi + N x <|image|> + eoi` (`Gemma4Processor.replace_image_token`),
@@ -567,7 +469,6 @@ pub fn image_block(format: ChatFormat, image_tokens: u32) -> (String, &'static s
             build_repeated_block("<|image>", "<|image|>", n, "<image|>"),
             "<turn|>",
         ),
-        ChatFormat::Mistral => ("[IMG]".to_string(), "[/INST]"),
         ChatFormat::ImStart => (
             build_repeated_block("<|vision_start|>", "<|image_pad|>", n, "<|vision_end|>"),
             "<|im_end|>",
@@ -830,33 +731,19 @@ mod tests {
         );
     }
 
-    const MISTRAL: &str = "{{ bos_token }}{%- if messages[0]['role'] != 'system' -%}{{ '[SYSTEM_PROMPT]x[/SYSTEM_PROMPT]' }}{%- endif -%}{{- '[INST]' -}}{{- '[/INST]' }}";
-
     #[test]
-    fn mistral_renders_inst_blocks_and_closes_assistant_turns() {
-        let style = TemplateStyle::of(MISTRAL);
-        assert_eq!(style.format, ChatFormat::Mistral);
-        assert!(!style.thinking_by_default);
-        let opts = RenderOptions {
-            style,
-            ..Default::default()
-        };
-        let out = render(
-            &[
-                Message::user("Hi"),
-                Message::assistant("Hello!"),
-                Message::user("Again"),
-            ],
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(out, "<s>[INST]Hi[/INST]Hello!</s>[INST]Again[/INST]");
-        let with_system =
-            render(&[Message::system("Be brief."), Message::user("Hi")], &opts).unwrap();
-        assert_eq!(
-            with_system,
-            "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hi[/INST]"
-        );
+    fn retired_gemma3_and_mistral_templates_fail_closed_as_unknown() {
+        let gemma3 = "{{ bos_token }}<start_of_turn>user\n{{ messages[0].content }}<end_of_turn>";
+        let mistral = "{{ bos_token }}{%- if messages[0]['role'] != 'system' -%}{{ '[SYSTEM_PROMPT]x[/SYSTEM_PROMPT]' }}{%- endif -%}{{- '[INST]' -}}{{- '[/INST]' }}";
+        for template in [gemma3, mistral] {
+            let style = TemplateStyle::of(template);
+            assert_eq!(style.format, ChatFormat::Unknown, "{template}");
+            let opts = RenderOptions {
+                style,
+                ..Default::default()
+            };
+            assert!(render(&[Message::user("Hi")], &opts).is_err(), "{template}");
+        }
     }
 
     #[test]
@@ -994,12 +881,6 @@ mod tests {
     /// delimiter, so its block must land just before the turn ends.
     #[test]
     fn the_image_block_belongs_to_the_template_family() {
-        let (gemma, before) = image_block(ChatFormat::Gemma, 3);
-        assert_eq!(
-            gemma,
-            "<start_of_image><image_soft_token><image_soft_token><image_soft_token>"
-        );
-        assert_eq!(before, "<end_of_turn>");
         let (qwen, before) = image_block(ChatFormat::ImStart, 2);
         assert_eq!(
             qwen,
@@ -1023,12 +904,6 @@ mod tests {
         let text_at = gemma4_prompt.find("hi").expect("user text");
         assert!(image_at < text_at, "the image span precedes the user text");
         assert!(gemma4_prompt.starts_with("<|turn>user\n"));
-
-        let mut rendered =
-            String::from("<bos><start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n");
-        insert_images(&mut rendered, ChatFormat::Gemma, &[2]);
-        assert!(rendered
-            .contains("hi<start_of_image><image_soft_token><image_soft_token><end_of_turn>"));
     }
 
     /// In a multi-turn Gemma 4 prompt the request's appended image belongs to
@@ -1199,19 +1074,9 @@ mod tests {
     fn one_image_is_byte_identical_to_the_legacy_insert() {
         let cases = [
             (
-                "<bos><start_of_turn>user\nhi<end_of_turn>\n",
-                ChatFormat::Gemma,
-                "<bos><start_of_turn>user\nhi<start_of_image><image_soft_token><image_soft_token><image_soft_token><end_of_turn>\n",
-            ),
-            (
                 "<|turn>user\nhi<turn|>\n<|turn>model\n",
                 ChatFormat::Gemma4,
                 "<|turn>user\n<|image><|image|><|image|><|image|><image|>hi<turn|>\n<|turn>model\n",
-            ),
-            (
-                "<s>[INST]hi[/INST]",
-                ChatFormat::Mistral,
-                "<s>[INST]hi[IMG][/INST]",
             ),
             (
                 "<|im_start|>user\nhi<|im_end|>\n",

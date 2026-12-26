@@ -296,7 +296,7 @@ fn restore_narrow_chain_prefix_slice(
 }
 
 /// Maximum Narrow `cp4_prefill{T}` chunk span when at least one active
-/// Narrow decoding lane is mid-response (`Refs #2516 c141094`): caps each CP4
+/// Narrow decoding lane is mid-response: caps each CP4
 /// step to `cp4_prefill4096` (`1,024` local tokens/GPU, ~95 ms) instead of
 /// `cp4_prefill16384` (~358 ms) while preserving full `cp4_prefill16384`
 /// throughput when no decoders are active.
@@ -1919,7 +1919,7 @@ impl Serving {
     /// Drain a deferred owner rung during an early mid-chain error before rung
     /// `i + 1` launched.
     fn abort_pending_owner_narrow_rung(&mut self, mut prev: PendingNarrowOwnerRung) {
-        let synced = self.s.cuda.stream_sync(self.stream);
+        let synced = self.sync_serving_stream();
         if prev.host_return_shadow {
             self.finish_host_return_shadow();
         }
@@ -2499,7 +2499,7 @@ impl Serving {
                 continue;
             }
 
-            let sync_res = self.s.cuda.stream_sync(self.stream);
+            let sync_res = self.sync_serving_stream();
             let final_res = if ticket.is_some() {
                 self.finish_engram_after(sync_res)
             } else {
@@ -2660,7 +2660,7 @@ impl Serving {
     }
 
     fn abort_pending_mirror_narrow_rung(&mut self, mut prev: PendingNarrowMirrorRung) {
-        let synced = self.s.cuda.stream_sync(self.stream);
+        let synced = self.sync_serving_stream();
         if synced.is_ok() {
             self.prefill_upload_alt.synced();
             prev.staged_owner.mark_drained();

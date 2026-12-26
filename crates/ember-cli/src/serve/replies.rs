@@ -80,17 +80,26 @@ impl SamplingRefusal {
     }
 }
 
-/// The declared-window refusal that carries its own public message and code,
-/// for routes whose envelope is not the chat body. It is produced before any
-/// launch, so it can be answered as-is instead of prefixed by
-/// `safe_request_message`; other grammar refusals keep their route envelope.
+/// Typed pre-launch refusals (`SamplingRefusal`, `GrammarRefusal`) that carry
+/// their own sanitized public message and code for routes whose envelope is not
+/// the chat body. Preserves JSON-pointer schema paths (e.g. `#/properties/x`)
+/// instead of letting `safe_request_message` scrub them to `"invalid request"`.
 pub(crate) fn protocol_input_refusal(err: &anyhow::Error) -> Option<ProtocolError> {
-    let sampling = err.downcast_ref::<SamplingRefusal>()?;
-    Some(ProtocolError {
-        status: http_code(sampling.status()),
-        message: sampling.message().to_string(),
-        code: Some(sampling.code()),
-    })
+    if let Some(sampling) = err.downcast_ref::<SamplingRefusal>() {
+        return Some(ProtocolError {
+            status: http_code(sampling.status()),
+            message: sampling.message().to_string(),
+            code: Some(sampling.code()),
+        });
+    }
+    if let Some(grammar) = err.downcast_ref::<crate::grammar_serve::GrammarRefusal>() {
+        return Some(ProtocolError {
+            status: http_code(grammar.status()),
+            message: grammar.message().to_string(),
+            code: Some(grammar.code()),
+        });
+    }
+    None
 }
 
 /// Preserve the typed logprob request refusal produced by `chat_input`; all
@@ -367,7 +376,11 @@ pub(crate) fn allowed_methods(path: &str) -> Option<&'static str> {
         _ if path.starts_with("/v1/files/") => Some("DELETE"),
         _ if path.starts_with("/v1/sessions/") => Some("DELETE"),
         "/v1/continuations" => Some("GET, HEAD, POST"),
-        _ if path.starts_with("/v1/continuations/") && path.ends_with("/append") => Some("POST"),
+        _ if path.starts_with("/v1/continuations/")
+            && (path.ends_with("/append") || path.ends_with("/fork")) =>
+        {
+            Some("POST")
+        }
         _ if path.starts_with("/v1/continuations/") => Some("GET, HEAD, DELETE"),
         _ if path.starts_with("/v1/models/") => Some("GET, HEAD"),
         _ => None,

@@ -302,7 +302,7 @@ fn dp_ep_cross_class_vote_serves_the_packed_owner_on_the_winning_single() {
                         if rank == 0 && batch_mode == PrefillBatch::Auto {
                             for (continuous, cap) in [(false, 0), (true, 8192)] {
                                 let mut report = DpEpRankStepReport::default();
-                                let mut prefill_first_seen = std::collections::HashMap::new();
+                                let mut prefill_first_seen = prefill_select::FastU64Map::default();
                                 let offers = serving.dp_ep_prefill_offers(
                                     &lanes,
                                     &refused,
@@ -317,7 +317,7 @@ fn dp_ep_cross_class_vote_serves_the_packed_owner_on_the_winning_single() {
                                 assert!(report.packed_owner_native.is_none());
                             }
                         }
-                        let mut prefill_first_seen = std::collections::HashMap::new();
+                        let mut prefill_first_seen = prefill_select::FastU64Map::default();
                         for step in 0..2 {
                             let mut report = DpEpRankStepReport::default();
                             let packed = serving.dp_ep_prefill_offers(
@@ -1238,7 +1238,7 @@ fn bounded_in_progress_prevents_giant_convoy_while_finishing_near_complete_tails
     //    unstarted turn under SRPT instead of monopolizing 32 waves.
     let giant = mk_chunks(1, 0, 33, 2); // remaining = 32 * 4096 = 131,072
     let medium = mk_chunks(2, 1, 3, 1); // remaining = 3 * 4096 = 12,288
-    let mut first_seen = std::collections::HashMap::new();
+    let mut first_seen = prefill_select::FastU64Map::default();
     first_seen.insert(1, 10);
     first_seen.insert(2, 10);
     let lanes = vec![giant, medium];
@@ -1349,7 +1349,7 @@ fn progress_credit_clears_giant_starvation_latch_while_guaranteeing_bounded_cade
         mk_two_chunk(13, 3), // fresh lane (wait=5 < cooldown_floor) that runs chunk 1
         mk_two_chunk(14, 4), // starved lane that completes prefill completely
     ];
-    let mut first_seen = std::collections::HashMap::new();
+    let mut first_seen = prefill_select::FastU64Map::default();
     let offer_step = 50u64;
     first_seen.insert(10, 5); // wait = 45
     first_seen.insert(11, 5); // wait = 45
@@ -1450,7 +1450,7 @@ fn continuous_packed_prefill_prioritizes_starved_high_slot_lanes_and_prevents_si
     // prefill MUST pack high slots 8..16 first (max_wait=45) so `single_rescue_preempts_packed`
     // never tears an 8-lane packed wave down to a 1-lane single prefill!
     let mut lanes = Vec::new();
-    let mut first_seen = std::collections::HashMap::new();
+    let mut first_seen = prefill_select::FastU64Map::default();
     let epoch_step = 50u64;
     for i in 0..16usize {
         let uid = 100 + i as u64;
@@ -1506,7 +1506,7 @@ fn continuous_packed_prefill_prioritizes_starved_high_slot_lanes_and_prevents_si
         mk_term(204, 4, 400),
         mk_term(205, 5, 400),
     ];
-    let mut mixed_seen = std::collections::HashMap::new();
+    let mut mixed_seen = prefill_select::FastU64Map::default();
     mixed_seen.insert(200, epoch_step);
     mixed_seen.insert(201, epoch_step);
     for uid in 202..=205 {
@@ -1624,7 +1624,7 @@ fn multi_wave_swarm_drains_short_turns_via_packed_prefill_without_giant_convoy_l
     // 8-lane `packed-terminal-prefill-b8-w512-p4096` waves instead of stalling
     // 32 consecutive waves behind the giant!
     let mut lives = Vec::new();
-    let mut first_seen = std::collections::HashMap::new();
+    let mut first_seen = prefill_select::FastU64Map::default();
     let mut epoch_step = 32u64;
     lives.push(mk_giant(1, 0, 33));
     first_seen.insert(1, 0); // giant wait = 32 (starved!)
@@ -1708,8 +1708,6 @@ fn multi_wave_swarm_drains_short_turns_via_packed_prefill_without_giant_convoy_l
 
 #[test]
 fn predict_dp_ep_next_packed_cohort_matches_wave_k_plus_1_with_priority_ctx_and_multi_chunk() {
-    use std::collections::HashMap;
-
     use crate::serve::dp_ep_wave::prefill_select::tests::mk_multi_chunk_lane;
     use crate::serve::sim4::sim::{sim_serving, SimConfig};
     use crate::serve::tests::pair;
@@ -1810,7 +1808,7 @@ fn predict_dp_ep_next_packed_cohort_matches_wave_k_plus_1_with_priority_ctx_and_
             )
         })
         .collect();
-    let mut first_seen: HashMap<u64, u64> = HashMap::new();
+    let mut first_seen: prefill_select::FastU64Map<u64> = prefill_select::FastU64Map::default();
     for (i, lane) in prio_burst.iter().enumerate() {
         // High-slot tail lanes arrived much earlier (`seen = 0`) than fresh low-slot lanes (`seen = 40`).
         let seen = if i >= burst_len - 4 { 0 } else { 40 };
@@ -1909,7 +1907,7 @@ fn predict_dp_ep_next_packed_cohort_matches_wave_k_plus_1_with_priority_ctx_and_
             )
         })
         .collect();
-    let seen = HashMap::new();
+    let seen = prefill_select::FastU64Map::default();
     let ctx = PrefillSelectContext::continuous_with(&seen, 1);
     let predicted = serving
         .predict_dp_ep_next_packed_cohort_with_ctx(&competing, &[4, 5], &refused, true, ctx)
@@ -1936,7 +1934,7 @@ fn packed_only_waves_age_unselected_native_lanes() {
     use crate::serve::sim4::sim::{sim_serving, SimConfig};
     use crate::serve::tests::pair;
     use crate::serve::PrefillBatch;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::BTreeSet;
 
     let world = dp4_world();
     let cfg = SimConfig {
@@ -1955,7 +1953,7 @@ fn packed_only_waves_age_unselected_native_lanes() {
         mk_multi_chunk_lane(&conn, 303, 2, &[("prefill128", 0, 64, true)], 0),
     ];
     let refused = BTreeSet::new();
-    let mut first_seen = HashMap::new();
+    let mut first_seen = prefill_select::FastU64Map::default();
     let mut report = DpEpRankStepReport::default();
     let offers = serving.dp_ep_prefill_offers(
         &lanes,

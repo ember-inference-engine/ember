@@ -48,6 +48,8 @@
 //! 8,192: that package's image ladder uses 4,096-token windows where it used
 //! 8,192 before. Text selection on a package without the marker is unchanged.
 
+pub(crate) mod stall_slicer;
+
 /// A prefill rung's name after its operation prefix: `prefill8192-pipe` ->
 /// `8192-pipe`, `terminal_prefill256-no-mtp` -> `256-no-mtp`. `None` for a
 /// name that is not a prefill rung.

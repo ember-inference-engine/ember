@@ -161,10 +161,96 @@ def _http_get(url: str, timeout: float, api_key: str | None = None) -> tuple[str
     return body, (time.monotonic() - t0) * 1000.0
 
 
-def _sample_nvidia_smi(gpu_indices: str | None = None) -> list[dict[str, float]] | None:
+_NVML_UNSET = object()
+_NVML_CACHED_MODULE: Any = _NVML_UNSET
+
+
+def _opt_float(text: str) -> float | None:
+    tok = text.strip()
+    if not tok or tok.upper() in {"N/A", "[N/A]", "[NOT SUPPORTED]"}:
+        return None
+    try:
+        val = float(tok)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _nvml_module() -> Any:
+    global _NVML_CACHED_MODULE
+    if _NVML_CACHED_MODULE is not _NVML_UNSET:
+        return _NVML_CACHED_MODULE
+    for name in ("pynvml", "nvml"):
+        try:
+            mod = __import__(name)
+            mod.nvmlInit()
+            _NVML_CACHED_MODULE = mod
+            return mod
+        except Exception:
+            continue
+    _NVML_CACHED_MODULE = None
+    return None
+
+
+def _nvml_handle(module: Any, row: dict[str, Any]) -> Any:
+    uuid = row.get("uuid")
+    if uuid:
+        for arg in (str(uuid).encode("utf-8"), str(uuid)):
+            try:
+                return module.nvmlDeviceGetHandleByUUID(arg)
+            except Exception:
+                continue
+    return module.nvmlDeviceGetHandleByIndex(int(row["index"]))
+
+
+def _nvml_int(module: Any, names: tuple[str, ...], handle: Any) -> int | None:
+    for name in names:
+        fn = getattr(module, name, None)
+        if fn is None:
+            continue
+        try:
+            return int(fn(handle))
+        except Exception:
+            continue
+    return None
+
+
+def _attach_nvml_vf_offsets(rows: list[dict[str, Any]], nvml_module: Any | None = None) -> None:
+    if not rows:
+        return
+    if nvml_module is not None:
+        mod = nvml_module
+        try:
+            mod.nvmlInit()
+        except Exception:
+            return
+    else:
+        mod = _nvml_module()
+        if mod is None:
+            return
+    for row in rows:
+        try:
+            handle = _nvml_handle(mod, row)
+        except Exception:
+            continue
+        gpc = _nvml_int(mod, ("nvmlDeviceGetGpcClkVfOffset", "nvmlDeviceGetGpcClkVfOffset_v2"), handle)
+        mem = _nvml_int(mod, ("nvmlDeviceGetMemClkVfOffset", "nvmlDeviceGetMemClkVfOffset_v2"), handle)
+        if gpc is not None:
+            row["gpc_clock_offset_mhz"] = gpc
+        if mem is not None:
+            row["mem_clock_offset_mhz"] = mem
+
+
+def _sample_nvidia_smi(
+    gpu_indices: str | None = None,
+    *,
+    nvml_module: Any | None = None,
+) -> list[dict[str, Any]] | None:
     cmd = [
         "nvidia-smi",
-        "--query-gpu=index,power.draw,temperature.gpu,utilization.gpu,utilization.memory,memory.used,clocks.current.sm",
+        "--query-gpu=index,uuid,power.draw,power.limit,temperature.gpu,utilization.gpu,"
+        "utilization.memory,memory.used,clocks.current.sm,clocks.current.memory,"
+        "clocks.max.sm,clocks.max.memory",
         "--format=csv,noheader,nounits",
     ]
     if gpu_indices:
@@ -173,26 +259,53 @@ def _sample_nvidia_smi(gpu_indices: str | None = None) -> list[dict[str, float]]
         out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=3.0)
     except Exception:
         return None
-    rows: list[dict[str, float]] = []
+    rows: list[dict[str, Any]] = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 7:
-            continue
-        try:
-            rows.append(
-                {
+        if len(parts) >= 12:
+            try:
+                row: dict[str, Any] = {
                     "index": float(parts[0]),
-                    "power_w": float(parts[1]),
-                    "temp_c": float(parts[2]),
-                    "gpu_util_pct": float(parts[3]),
-                    "mem_util_pct": float(parts[4]),
-                    "mem_used_mib": float(parts[5]),
-                    "sm_mhz": float(parts[6]),
+                    "power_w": float(parts[2]),
+                    "temp_c": float(parts[4]),
+                    "gpu_util_pct": float(parts[5]),
+                    "mem_util_pct": float(parts[6]),
+                    "mem_used_mib": float(parts[7]),
+                    "sm_mhz": float(parts[8]),
                 }
-            )
-        except ValueError:
-            continue
-    return rows or None
+            except ValueError:
+                continue
+            if parts[1] and parts[1].upper() not in {"N/A", "[N/A]", "[NOT SUPPORTED]"}:
+                row["uuid"] = parts[1]
+            for key, raw in (
+                ("power_limit_w", parts[3]),
+                ("mem_mhz", parts[9]),
+                ("max_sm_mhz", parts[10]),
+                ("max_mem_mhz", parts[11]),
+            ):
+                val = _opt_float(raw)
+                if val is not None:
+                    row[key] = val
+            rows.append(row)
+        elif len(parts) >= 7:
+            try:
+                rows.append(
+                    {
+                        "index": float(parts[0]),
+                        "power_w": float(parts[1]),
+                        "temp_c": float(parts[2]),
+                        "gpu_util_pct": float(parts[3]),
+                        "mem_util_pct": float(parts[4]),
+                        "mem_used_mib": float(parts[5]),
+                        "sm_mhz": float(parts[6]),
+                    }
+                )
+            except ValueError:
+                continue
+    if not rows:
+        return None
+    _attach_nvml_vf_offsets(rows, nvml_module=nvml_module)
+    return rows
 
 
 def _sample_meminfo() -> dict[str, int] | None:
@@ -212,13 +325,56 @@ def _sample_meminfo() -> dict[str, int] | None:
     return out or None
 
 
+def _gpus_from_prometheus(
+    parsed: dict[str, list[tuple[dict[str, str], float]]],
+) -> list[dict[str, Any]]:
+    """Convert native `/metrics` `ember_gpu_*` gauges into trace GPU rows."""
+    extracted = ember_live.MetricsCollector._extract_gpus(parsed)
+    rows: list[dict[str, Any]] = []
+    for card in extracted:
+        gpu_id = card.get("gpu")
+        row: dict[str, Any] = {
+            "index": float(gpu_id) if isinstance(gpu_id, (int, float)) else gpu_id,
+        }
+        if card.get("rank") is not None:
+            row["rank"] = card["rank"]
+        if card.get("name"):
+            row["name"] = card["name"]
+        for src_key, dst_key, scale in (
+            ("power_w", "power_w", 1.0),
+            ("power_limit_w", "power_limit_w", 1.0),
+            ("temp_c", "temp_c", 1.0),
+            ("gpu_util_pct", "gpu_util_pct", 1.0),
+            ("mem_util_pct", "mem_util_pct", 1.0),
+            ("mem_used_gib", "mem_used_mib", 1024.0),
+            ("mem_total_gib", "mem_total_mib", 1024.0),
+            ("sm_mhz", "sm_mhz", 1.0),
+            ("mem_mhz", "mem_mhz", 1.0),
+            ("sm_max_mhz", "max_sm_mhz", 1.0),
+            ("mem_max_mhz", "max_mem_mhz", 1.0),
+        ):
+            val = card.get(src_key)
+            if val is not None:
+                scaled = float(val) * scale
+                row[dst_key] = round(scaled, 2) if scale != 1.0 else scaled
+        for src_key, dst_key in (
+            ("gpc_vf_offset_mhz", "gpc_clock_offset_mhz"),
+            ("mem_vf_offset_mhz", "mem_clock_offset_mhz"),
+        ):
+            val = card.get(src_key)
+            if val is not None:
+                row[dst_key] = int(val)
+        rows.append(row)
+    return rows
+
+
 def _extract_compact_snapshot(
     ts: float,
     metrics_text: str,
     health_obj: dict[str, Any] | None,
     collector: ember_live.MetricsCollector,
     scrape_ms: float = 0.0,
-    gpus: list[dict[str, float]] | None = None,
+    gpus: list[dict[str, Any]] | None = None,
     meminfo: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     parsed = ember_live.parse_prometheus_text(metrics_text)
@@ -265,8 +421,9 @@ def _extract_compact_snapshot(
     if health_obj is not None:
         record["health_status"] = health_obj.get("status")
         record["health_state"] = health_obj.get("state")
-    if gpus:
-        record["gpus"] = gpus
+    resolved_gpus = gpus if gpus else _gpus_from_prometheus(parsed)
+    if resolved_gpus:
+        record["gpus"] = resolved_gpus
     if meminfo:
         record["meminfo"] = meminfo
     return record
@@ -432,6 +589,16 @@ class StreamingSummaryAccumulator:
         self._gpu_power_w = _BoundedSeriesStats()
         self._gpu_temp_c = _BoundedSeriesStats()
         self._gpu_util = _BoundedSeriesStats()
+        self._gpu_sm_mhz = _BoundedSeriesStats()
+        self._gpu_mem_mhz = _BoundedSeriesStats()
+        self._gpu_power_limits_w: set[float] = set()
+        self._gpu_max_sm_mhz: float | None = None
+        self._gpu_max_mem_mhz: float | None = None
+        self._gpu_gpc_offsets_mhz: set[int] = set()
+        self._gpu_mem_offsets_mhz: set[int] = set()
+        self._gpu_samples_seen: int = 0
+        self._gpu_samples_both_offsets_zero: int = 0
+        self._gpu_any_nonzero_offset: bool = False
         self._active_peak: float | None = None
         self._queue_peak: float | None = None
         self._vram_peak: float | None = None
@@ -509,9 +676,39 @@ class StreamingSummaryAccumulator:
         if g.get("ember_step_stall_us") is not None:
             self._stall_us.add(float(g["ember_step_stall_us"]))
         for gpu in rec.get("gpus") or []:
-            self._gpu_power_w.add(float(gpu["power_w"]))
-            self._gpu_temp_c.add(float(gpu["temp_c"]))
-            self._gpu_util.add(float(gpu["gpu_util_pct"]))
+            self._gpu_samples_seen += 1
+            if gpu.get("power_w") is not None:
+                self._gpu_power_w.add(float(gpu["power_w"]))
+            if gpu.get("temp_c") is not None:
+                self._gpu_temp_c.add(float(gpu["temp_c"]))
+            if gpu.get("gpu_util_pct") is not None:
+                self._gpu_util.add(float(gpu["gpu_util_pct"]))
+            if gpu.get("sm_mhz") is not None:
+                self._gpu_sm_mhz.add(float(gpu["sm_mhz"]))
+            if gpu.get("mem_mhz") is not None:
+                self._gpu_mem_mhz.add(float(gpu["mem_mhz"]))
+            if gpu.get("power_limit_w") is not None:
+                self._gpu_power_limits_w.add(round(float(gpu["power_limit_w"]), 1))
+            if gpu.get("max_sm_mhz") is not None:
+                v = float(gpu["max_sm_mhz"])
+                self._gpu_max_sm_mhz = v if self._gpu_max_sm_mhz is None else max(self._gpu_max_sm_mhz, v)
+            if gpu.get("max_mem_mhz") is not None:
+                v = float(gpu["max_mem_mhz"])
+                self._gpu_max_mem_mhz = v if self._gpu_max_mem_mhz is None else max(self._gpu_max_mem_mhz, v)
+            gpc_raw = gpu.get("gpc_clock_offset_mhz")
+            mem_raw = gpu.get("mem_clock_offset_mhz")
+            gpc_val = int(gpc_raw) if gpc_raw is not None else None
+            mem_val = int(mem_raw) if mem_raw is not None else None
+            if gpc_val is not None:
+                self._gpu_gpc_offsets_mhz.add(gpc_val)
+                if gpc_val != 0:
+                    self._gpu_any_nonzero_offset = True
+            if mem_val is not None:
+                self._gpu_mem_offsets_mhz.add(mem_val)
+                if mem_val != 0:
+                    self._gpu_any_nonzero_offset = True
+            if gpc_val == 0 and mem_val == 0:
+                self._gpu_samples_both_offsets_zero += 1
         mi = rec.get("meminfo") or {}
         if mi.get("MemAvailable"):
             avail_gib = mi["MemAvailable"] / (1024**3)
@@ -651,8 +848,25 @@ class StreamingSummaryAccumulator:
             },
             "hardware": {
                 "gpu_power_w": self._gpu_power_w.finalize(),
+                "gpu_power_limit_w": sorted(self._gpu_power_limits_w),
                 "gpu_temp_c": self._gpu_temp_c.finalize(),
                 "gpu_util_pct": self._gpu_util.finalize(),
+                "gpu_sm_mhz": self._gpu_sm_mhz.finalize(),
+                "gpu_mem_mhz": self._gpu_mem_mhz.finalize(),
+                "gpu_max_sm_mhz": self._gpu_max_sm_mhz,
+                "gpu_max_mem_mhz": self._gpu_max_mem_mhz,
+                "gpu_gpc_clock_offset_mhz": sorted(self._gpu_gpc_offsets_mhz),
+                "gpu_mem_clock_offset_mhz": sorted(self._gpu_mem_offsets_mhz),
+                "gpu_clocks_overclocked": (
+                    True
+                    if self._gpu_any_nonzero_offset
+                    else (
+                        False
+                        if self._gpu_samples_seen > 0
+                        and self._gpu_samples_both_offsets_zero == self._gpu_samples_seen
+                        else None
+                    )
+                ),
                 "host_mem_avail_gib_min": round(self._mem_avail_min_gib, 2)
                 if self._mem_avail_min_gib is not None
                 else None,
@@ -691,6 +905,58 @@ def _fmt_opt(val: Any, suffix: str = "", digits: int = 2) -> str:
     return f"{val}{suffix}"
 
 
+def _fmt_signed_offsets(vals: list[int]) -> str:
+    if not vals:
+        return "n/a"
+    return ",".join(f"+{v}" if v > 0 else str(v) for v in vals)
+
+
+def _fmt_power_limits(vals: list[float]) -> str:
+    if not vals:
+        return "n/a"
+    parts = [f"{int(v)}" if float(v).is_integer() else f"{v:.1f}" for v in vals]
+    return " / ".join(parts) + " W"
+
+
+def _fmt_vf_offset_status(hw: dict[str, Any]) -> str:
+    gpc_off = hw.get("gpu_gpc_clock_offset_mhz") or []
+    mem_off = hw.get("gpu_mem_clock_offset_mhz") or []
+    oc = hw.get("gpu_clocks_overclocked")
+    if oc is True:
+        return f"{_fmt_signed_offsets(gpc_off)} / {_fmt_signed_offsets(mem_off)} MHz (OC)"
+    if oc is False:
+        return f"{_fmt_signed_offsets(gpc_off)} / {_fmt_signed_offsets(mem_off)} MHz (stock)"
+    if gpc_off or mem_off:
+        return f"{_fmt_signed_offsets(gpc_off)} / {_fmt_signed_offsets(mem_off)} MHz (VF partial)"
+    return "VF off n/a"
+
+
+def _render_gpu_clock_truth_row(hw: dict[str, Any]) -> str | None:
+    limits = hw.get("gpu_power_limit_w") or []
+    sm_max = (hw.get("gpu_sm_mhz") or {}).get("max")
+    mem_max = (hw.get("gpu_mem_mhz") or {}).get("max")
+    max_sm = hw.get("gpu_max_sm_mhz")
+    max_mem = hw.get("gpu_max_mem_mhz")
+    gpc_off = hw.get("gpu_gpc_clock_offset_mhz") or []
+    mem_off = hw.get("gpu_mem_clock_offset_mhz") or []
+    oc = hw.get("gpu_clocks_overclocked")
+    if (
+        not limits
+        and mem_max is None
+        and max_sm is None
+        and max_mem is None
+        and not gpc_off
+        and not mem_off
+    ):
+        return None
+    clocks = f"{_fmt_opt(sm_max, '', 0)} / {_fmt_opt(mem_max, '', 0)} MHz"
+    if max_sm is not None or max_mem is not None:
+        clocks += f" (max {_fmt_opt(max_sm, '', 0)} / {_fmt_opt(max_mem, '', 0)})"
+    vf_text = _fmt_vf_offset_status(hw)
+    vf = f"**`{vf_text}`**" if oc is True else f"`{vf_text}`"
+    return f"| **GPU Limits & Clocks (`limit` / `SM` / `Mem` / `VF off`)** | `{_fmt_power_limits(limits)}` · `{clocks}` · {vf} |"
+
+
 def render_markdown(s: dict[str, Any]) -> str:
     req = s["requests"]
     tok = s["tokens"]
@@ -723,8 +989,11 @@ def render_markdown(s: dict[str, Any]) -> str:
         f"| **VMM Migrations (`demoted` / `promoted` / `fails`)** | `{kv['vmm_demoted_pages']:,}` / `{kv['vmm_promoted_pages']:,}` / **`{kv['vmm_migration_failures']}`** |",
         f"| **L3 HostTier (`parks` / `bytes` / `headroom declines`)** | `{kv['host_tier_parks']:,}` / `{kv['host_tier_parked_bytes']:,} B` / `{kv['host_tier_headroom_declines']:,}` |",
         f"| **GPU Power (`avg` / `max` W) & Temp (`max` °C)** | `{_fmt_opt(hw['gpu_power_w']['avg'], ' W', 1)}` / `{_fmt_opt(hw['gpu_power_w']['max'], ' W', 1)}` · `{_fmt_opt(hw['gpu_temp_c']['max'], ' °C', 1)}` |",
-        "",
     ]
+    clock_row = _render_gpu_clock_truth_row(hw)
+    if clock_row is not None:
+        lines.append(clock_row)
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -753,8 +1022,10 @@ def write_timeseries_csv(records: Iterable[dict[str, Any]], csv_path: Path) -> N
             pt = rec.get("point") or {}
             g = rec.get("gauges") or {}
             gpus = rec.get("gpus") or []
-            p_avg = round(sum(x["power_w"] for x in gpus) / len(gpus), 1) if gpus else ""
-            t_max = round(max(x["temp_c"] for x in gpus), 1) if gpus else ""
+            p_vals = [float(x["power_w"]) for x in gpus if x.get("power_w") is not None]
+            t_vals = [float(x["temp_c"]) for x in gpus if x.get("temp_c") is not None]
+            p_avg = round(sum(p_vals) / len(p_vals), 1) if p_vals else ""
+            t_max = round(max(t_vals), 1) if t_vals else ""
             cache_pct = pt.get("cached_share_pct")
             if cache_pct is None:
                 cache_pct = pt.get("cached_prompt_pct", "")
@@ -877,10 +1148,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_compare(args: argparse.Namespace) -> int:
-    a = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    b = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
-
+def render_compare(a: dict[str, Any], b: dict[str, Any]) -> str:
     def _row(name: str, va: float | None, vb: float | None, unit: str = "", higher_better: bool = True) -> str:
         delta = "n/a"
         if va is not None and vb is not None and va != 0:
@@ -904,7 +1172,50 @@ def cmd_compare(args: argparse.Namespace) -> int:
         _row("Shadow Wire Eliminated %", a["shadow_eplb"]["wire_sends_eliminated_pct"], b["shadow_eplb"]["wire_sends_eliminated_pct"], "%"),
         _row("VMM Migration Failures", a["kv_and_vmm"]["vmm_migration_failures"], b["kv_and_vmm"]["vmm_migration_failures"], "", False),
     ]
-    print("\n".join(rows))
+    hwa = a.get("hardware") or {}
+    hwb = b.get("hardware") or {}
+    lim_a = hwa.get("gpu_power_limit_w") or []
+    lim_b = hwb.get("gpu_power_limit_w") or []
+    if lim_a or lim_b:
+        lim_delta = "n/a" if (not lim_a or not lim_b) else ("match" if lim_a == lim_b else "MISMATCH")
+        rows.append(
+            f"| GPU Power Limit | `{_fmt_power_limits(lim_a)}` | `{_fmt_power_limits(lim_b)}` | **{lim_delta}** |"
+        )
+    has_vf_a = bool(
+        hwa.get("gpu_gpc_clock_offset_mhz")
+        or hwa.get("gpu_mem_clock_offset_mhz")
+        or hwa.get("gpu_clocks_overclocked") is not None
+    )
+    has_vf_b = bool(
+        hwb.get("gpu_gpc_clock_offset_mhz")
+        or hwb.get("gpu_mem_clock_offset_mhz")
+        or hwb.get("gpu_clocks_overclocked") is not None
+    )
+    if has_vf_a or has_vf_b:
+        vf_key_a = (
+            hwa.get("gpu_clocks_overclocked"),
+            hwa.get("gpu_gpc_clock_offset_mhz") or [],
+            hwa.get("gpu_mem_clock_offset_mhz") or [],
+        )
+        vf_key_b = (
+            hwb.get("gpu_clocks_overclocked"),
+            hwb.get("gpu_gpc_clock_offset_mhz") or [],
+            hwb.get("gpu_mem_clock_offset_mhz") or [],
+        )
+        if not has_vf_a or not has_vf_b or vf_key_a[0] is None or vf_key_b[0] is None:
+            vf_delta = "n/a"
+        else:
+            vf_delta = "match" if vf_key_a == vf_key_b else "MISMATCH"
+        rows.append(
+            f"| GPU VF Offsets | `{_fmt_vf_offset_status(hwa)}` | `{_fmt_vf_offset_status(hwb)}` | **{vf_delta}** |"
+        )
+    return "\n".join(rows)
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    a = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    b = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
+    print(render_compare(a, b))
     return 0
 
 

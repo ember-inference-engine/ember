@@ -112,7 +112,7 @@ impl Serving {
                 // Keep `staged` alive across `stream_sync` even if a later
                 // `copy_htod_async` errored, because earlier async copies still
                 // read from `staged`.
-                let sync_res = session.cuda.stream_sync(self.stream);
+                let sync_res = self.sync_serving_stream();
                 if let Some(err) = enqueue_err {
                     return Err(err);
                 }

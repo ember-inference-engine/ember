@@ -1,0 +1,106 @@
+# Branches the gate fixture does not take, with the reason. The ledger already
+# covers 54 of the 117 markers; every line here is either an
+# input-shape branch a valid package cannot produce, a refusal no valid request
+# can produce, or a loader shape the CI corpus does not use. `selftest.py`
+# plants the package/request stages; the builder's full run loads the capture
+# directory and replay traces. Keep this list exact: an undeclared or mistyped
+# id fails `coverage.py --exempt`.
+#
+# A bare package: no signed manifest, no serving contract, no input at all.
+boot.input.absent
+boot.serving.absent
+parser.corpus.absent
+# Overlay: no checked-in overlay manifest; the builder passes --overlay.
+boot.overlay.loaded
+boot.overlay.refused
+# Admission: the gate profiles match; a wrong key/body is selftest territory.
+boot.admission.no_publisher
+boot.admission.refused
+boot.admission.key_refused
+# Rank views: the signed four-rank fixture has a directory and plan per rank.
+boot.rank.directory_refused
+boot.rank.plan_refused
+# Engram refusals: a valid catalog and a valid mailbox table are the gate paths.
+boot.engram.catalog_refused
+boot.engram.mailbox_refused
+# Frontend: the fixture tokenizer parses and its frontend loads. A refused
+# tokenizer/frontend is a planted package in selftest.py.
+boot.frontend.refused
+boot.frontend.tokenizer_parse_refused
+boot.frontend.tokenizer_read_refused
+# Template/encoder assets: the p2 fixture has chat_template but no
+# deepseek_encoder; the gb202 manifest is not payload-2. Missing/refused
+# assets are planted variants.
+boot.encoder.asset
+boot.encoder.read_refused
+boot.template.no_asset
+boot.template.read_refused
+# Speculation: the signed fixture declares a usable ladder; no-graph and
+# unusable contracts are planted variants. The catalog validation error and
+# the request's not-eligible row are taken only on an unauthenticated payload
+# (no publisher); the gate admits once.
+boot.spec.error
+boot.spec.no_graphs
+boot.spec.unusable
+request.spec.not_eligible
+# Sampling: the signed fixture pins ranges; the fallback policy needs a package with
+# no sampling facts.
+boot.sampling.fallback
+# Request budget: --budget is a builder flag, never part of the gate.
+request.budget.capped
+# Engram: a manifest-only run has no payload-2 view; an authenticated catalog
+# with live rows is the gate path. Source/row refusals are planted packages.
+request.engram.bytes.not_payload2
+request.engram.bytes.unauthenticated
+request.engram.bytes.source_refused
+request.engram.bytes.stage_refused
+request.engram.hasher_refused
+request.engram.rows_refused
+request.engram.unavailable
+request.engram.no_rank
+# Sampling/reply refusals need a non-finite control (JSON cannot carry one) or
+# a tokenizer that refuses text (the byte-level fixture tokenizer does not).
+request.sampling.refused
+request.plan.sampling_refused
+request.spec.sampling_refused
+request.reply.refused
+# Ladder/spec refusals: the signed ladders plan; a refusal needs a broken
+# graph roster, which the planted spec variant and selftest exercise.
+request.prefix.resume_refused
+request.prefix.session_refused
+request.plan.ladder_refused
+request.plan.stage_refused
+request.spec.lane_refused
+request.spec.plan_refused
+request.spec.policy_refused
+request.spec.stage_refused
+# Vision: one valid 256x256 image is the gate path. No image at all in a
+# request that still calls the image parser, a contract without a vision
+# bucket, and a within-bounds preprocess refusal need planted variants.
+request.vision.no_images
+request.vision.geometry_refused
+request.vision.bounds_refused
+request.vision.preprocess_refused
+# Audio: the gate fixture declares no audio surface; the present branch needs
+# an audio-capable package, which no checked-in fixture has.
+request.audio.present
+# Loader shapes: the gate corpus is one JSON file. The builder's full run
+# reads a directory of ember-agent-replay traces; those loader branches are
+# measured there, not by a second copy of the corpus here.
+requests.array
+requests.body
+requests.directory
+requests.flat
+requests.jsonl
+requests.replay
+# --sample is the builder's first answer; the gate always runs every case.
+sample.subset
+# Manifest-only shape: the captures run on the payload-2 package, so the bare
+# gb202 manifest's boot rows (input, admission, mailbox Engram, fixture
+# frontend, no template asset) are builder/selftest evidence, not the gate.
+boot.input.manifest
+boot.admission.not_payload2
+boot.engram.mailbox
+boot.frontend.fixture
+boot.template.not_payload2
+request.engram.mailbox

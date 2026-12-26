@@ -1478,7 +1478,7 @@ impl Serving {
             self.launch_gate_graph = saved_gate;
             self.wave_resident.invalidate();
             if enqueued_any && !crate::serve::shutdown::requested() {
-                if self.s.cuda.stream_sync(self.stream).is_ok() {
+                if self.sync_serving_stream().is_ok() {
                     self.local_state_burst.mark_synced();
                 }
             } else if !enqueued_any {
@@ -1489,7 +1489,7 @@ impl Serving {
 
         // Phase 3: ONE single `cuStreamSynchronize` drains all `M` ops and
         // every overlapped completion-header read-ahead.
-        let sync_res = self.s.cuda.stream_sync(self.stream);
+        let sync_res = self.sync_serving_stream();
         self.launch_fingerprint = saved_fp;
         self.launch_gate_graph = saved_gate;
         if sync_res.is_ok() {

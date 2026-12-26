@@ -2593,3 +2593,160 @@ fn find_resident_reattach_parent_finds_indexed_parent_in_mixed_render_domain_rin
         Some((41, vec![5, 6, 7, 8]))
     );
 }
+
+#[test]
+fn prune_orphaned_preparked_handles_unsynced_index_batch_evictions_and_rekeys() {
+    const PAGE: usize = 4;
+    const PLANE_BYTES: u64 = 64;
+    const ROW_BYTES: usize = 32;
+
+    let world = test_dp_ep_world(2);
+    let mut fast_srv = test_dp_ep_world_and_rank(
+        0,
+        Arc::clone(&world),
+        PAGE,
+        PLANE_BYTES,
+        ROW_BYTES,
+        16 << 20,
+    );
+    let mut oracle_srv =
+        test_dp_ep_world_and_rank(1, world, PAGE, PLANE_BYTES, ROW_BYTES, 16 << 20);
+    let boot = fast_srv.prefix_boot.clone().expect("boot");
+    let render = RenderIdentity {
+        style: 0,
+        thinking: false,
+    };
+    let pool = Arc::new(ember_core::PagePool::new(2_048));
+    let shared_img = Arc::new(
+        HostImage::test_payload(
+            vec![0x5Au8; 2 * PLANE_BYTES as usize + ROW_BYTES],
+            vec![PLANE_BYTES],
+            PAGE as u32,
+            ROW_BYTES,
+        )
+        .expect("img"),
+    );
+
+    let make_pair_entry = |slot: i64, seq: u64| {
+        let toks: Vec<u32> = (0..8u32).map(|k| (seq as u32) * 16 + k).collect();
+        let key = boot.key(toks.clone(), render);
+        let chain = Arc::new(crate::session_cache::BlockChain::new(
+            PAGE,
+            key.domain_digest(),
+            &toks,
+        ));
+        test_cached_prefix(
+            key,
+            slot,
+            vec![(slot * 2) as i32, (slot * 2 + 1) as i32],
+            Some(pool.lease(2).expect("lease")),
+            None,
+            seq,
+            Some(chain),
+            Some(false),
+        )
+    };
+
+    for i in 1..=96i64 {
+        let seq = 100 + i as u64;
+        fast_srv.cached.push_back(make_pair_entry(i, seq));
+        oracle_srv.cached.push_back(make_pair_entry(i, seq));
+    }
+
+    // Seed 32 preparked entries across slots 1..=32.
+    for i in 0..32usize {
+        let e = &fast_srv.cached[i];
+        let mut origin = [0u8; 32];
+        origin[..8].copy_from_slice(&e.seq.to_le_bytes());
+        let make_rec = || HostRecord {
+            id: 0,
+            origin,
+            meta: stripped_meta(e, origin),
+            image: Arc::clone(&shared_img),
+            pages_kind: RecordPages::Full,
+            backing_key: None,
+            peer_sourced: false,
+            session: None,
+        };
+        fast_srv
+            .host_tier
+            .push_preparked_with_slot(e.seq, e.slot, make_rec());
+        oracle_srv
+            .host_tier
+            .push_preparked_with_slot(e.seq, e.slot, make_rec());
+    }
+
+    // 1. Leave `resident_chain_index` UNSYNCED after a batch eviction (even seqs
+    //    removed) + rekey (odd seqs < 16 moved to slots 500+), exercising the
+    //    O(R + P) lazy `seq_to_slot` map path across multiple misses.
+    for srv in [&mut fast_srv, &mut oracle_srv] {
+        srv.cached.retain(|e| e.seq % 2 == 1 || e.seq > 132);
+        for e in srv.cached.iter_mut() {
+            if e.seq <= 116 {
+                e.slot += 500;
+            }
+        }
+    }
+    assert!(
+        !fast_srv
+            .resident_chain_index
+            .is_synced_to_ring(&fast_srv.cached),
+        "test must exercise unsynced index fallback"
+    );
+    fast_srv
+        .host_tier
+        .prune_orphaned_preparked_with_index(&fast_srv.cached, &fast_srv.resident_chain_index);
+    oracle_srv
+        .host_tier
+        .prune_orphaned_preparked(&oracle_srv.cached);
+
+    let fast_seqs: Vec<u64> = fast_srv.host_tier.preparked.iter().map(|p| p.seq).collect();
+    let oracle_seqs: Vec<u64> = oracle_srv
+        .host_tier
+        .preparked
+        .iter()
+        .map(|p| p.seq)
+        .collect();
+    assert_eq!(fast_seqs, oracle_seqs);
+    assert_eq!(fast_seqs.len(), 16);
+    for &seq in &fast_seqs {
+        let expected_slot = fast_srv
+            .cached
+            .iter()
+            .find(|e| e.seq == seq)
+            .expect("surviving entry")
+            .slot;
+        assert_eq!(
+            fast_srv.host_tier.preparked_slot_hints.get(&seq).copied(),
+            Some(expected_slot),
+            "lazy seq_to_slot map must refresh slot hint for rekeyed seq {seq}"
+        );
+    }
+
+    // 2. Sync index, then evict ONLY the single trailing preparked entry
+    //    (`idx + 1 == preparked.len()` zero-alloc single-find path) and verify
+    //    bit-identical pruning.
+    let last_seq = *fast_seqs.last().expect("non-empty preparked");
+    for srv in [&mut fast_srv, &mut oracle_srv] {
+        srv.cached.retain(|e| e.seq != last_seq);
+    }
+    fast_srv
+        .resident_chain_index
+        .ensure_synced(&fast_srv.cached, PAGE);
+    fast_srv
+        .host_tier
+        .prune_orphaned_preparked_with_index(&fast_srv.cached, &fast_srv.resident_chain_index);
+    oracle_srv
+        .host_tier
+        .prune_orphaned_preparked(&oracle_srv.cached);
+    let fast_after: Vec<u64> = fast_srv.host_tier.preparked.iter().map(|p| p.seq).collect();
+    let oracle_after: Vec<u64> = oracle_srv
+        .host_tier
+        .preparked
+        .iter()
+        .map(|p| p.seq)
+        .collect();
+    assert_eq!(fast_after, oracle_after);
+    assert!(!fast_after.contains(&last_seq));
+    assert_eq!(fast_after.len(), 15);
+}

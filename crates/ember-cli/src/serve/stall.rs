@@ -645,6 +645,33 @@ impl super::Serving {
         self.sync_stream_watched_on(site, self.stream, shape)
     }
 
+    /// Record that `cuStreamSynchronize(self.stream)` succeeded, proving every
+    /// prior asynchronous `SnapshotOverflow` write enqueued on `self.stream` has
+    /// completed on GPU (~1 ns no-op when no overflow write is unsettled).
+    #[inline]
+    pub(in crate::serve) fn note_overflow_stream_synced(&self) {
+        if let Some(tier) = self.overflow.as_ref() {
+            tier.note_stream_synced();
+        }
+    }
+
+    #[inline]
+    fn finish_stream_sync(&self, stream: u64, res: Result<()>) -> Result<()> {
+        if res.is_ok() && stream == self.stream {
+            self.note_overflow_stream_synced();
+        }
+        res
+    }
+
+    /// Synchronize `self.stream` on the active CUDA context and, on success,
+    /// settle any pending asynchronous `SnapshotOverflow` writes enqueued on
+    /// `self.stream`.
+    #[inline]
+    pub(in crate::serve) fn sync_serving_stream(&self) -> Result<()> {
+        let res = self.s.cuda.stream_sync(self.stream);
+        self.finish_stream_sync(self.stream, res)
+    }
+
     /// [`Self::sync_stream_watched`] for a chosen stream (the readback stream
     /// a pipelined speculative round waits on).
     pub(crate) fn sync_stream_watched_on(
@@ -656,16 +683,19 @@ impl super::Serving {
         let (watch, injected) = self.begin_watch(site, shape);
         if self.s.session.is_none() && injected.is_none() {
             watch.disarm();
-            return Ok(());
+            return self.finish_stream_sync(stream, Ok(()));
         }
         if injected.is_some() && self.s.session.is_none() {
             #[cfg(test)]
             watch.finish_injected_wait();
-            anyhow::bail!("injected stream stall at {site}");
+            return self.finish_stream_sync(
+                stream,
+                Err(anyhow::anyhow!("injected stream stall at {site}")),
+            );
         }
         let waited = self.s.cuda.stream_sync(stream);
         watch.disarm();
-        waited
+        self.finish_stream_sync(stream, waited)
     }
 
     /// A single-lane speculative round: its reserved width and the slot-0
@@ -1171,6 +1201,93 @@ mod tests {
         .expect("stop-requested watch must report before deadline");
         assert_eq!(stop_report.site, "stop sync");
         assert_eq!(slot2.deadline_ns.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn sync_stream_watched_settles_overflow_writes_only_on_serving_stream_success() {
+        let mut serving = crate::serve::tests::join_restore_serving(128);
+        serving.stream = 0x100;
+        let mut tier = crate::serve::snapshot_overflow::SnapshotOverflow::new(4, 4, 15, &[], 128)
+            .expect("overflow tier")
+            .with_host_rows(4)
+            .expect("host rows");
+        tier.attach_va(0x5000_0000);
+        tier.attach_host_va(0x6000_0000);
+        // Deliberately leave `write_event` unattached (simulating boot fallback
+        // or failed `event_record`), where only stream sync can settle writes.
+        let host_slot = 16 + 4;
+        tier.mark_slot_unsettled_for_test(host_slot);
+        serving.overflow = Some(tier);
+
+        assert!(serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert!(
+            serving
+                .overflow
+                .as_ref()
+                .unwrap()
+                .peer_state_row_source(host_slot)
+                .is_none(),
+            "unsettled host overflow slot must stay hidden from cross-rank sharing"
+        );
+        let epoch_before = serving.poll_wide_parked_overflow_epoch();
+
+        // 1. Syncing a different stream (e.g. `readback_stream`) must NOT settle
+        //    pending writes on `self.stream`.
+        serving
+            .sync_stream_watched_on("readback sync", 0x200, RoundShape::default())
+            .expect("other-stream sync");
+        assert!(serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert_eq!(serving.poll_wide_parked_overflow_epoch(), epoch_before);
+
+        // 2. A failed serving-stream sync must stay fail-closed.
+        assert!(serving
+            .finish_stream_sync(0x100, Err(anyhow::anyhow!("simulated sync error")))
+            .is_err());
+        assert!(serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert_eq!(serving.poll_wide_parked_overflow_epoch(), epoch_before);
+
+        // 3. A successful `sync_stream_watched` on `self.stream` settles all
+        //    unsettled writes, bumps `settled_epoch`, and unblocks sharing.
+        serving
+            .sync_stream_watched("serving sync", RoundShape::default())
+            .expect("serving-stream sync");
+        assert!(!serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert_eq!(
+            serving.poll_wide_parked_overflow_epoch(),
+            epoch_before.wrapping_add(1)
+        );
+        assert!(
+            serving
+                .overflow
+                .as_ref()
+                .unwrap()
+                .peer_state_row_source(host_slot)
+                .is_some(),
+            "serving-stream sync must make settled host overflow row shareable"
+        );
+
+        // 4. Re-arming an unsettled slot and reporting a failed sync via
+        //    `finish_stream_sync` stays fail-closed, while a subsequent
+        //    `note_overflow_stream_synced()` (matching peer-backend
+        //    `stream_sync(rank, self.stream)` success) settles it and bumps
+        //    `settled_epoch`.
+        serving
+            .overflow
+            .as_ref()
+            .unwrap()
+            .mark_slot_unsettled_for_test(host_slot);
+        let epoch_rearmed = serving.poll_wide_parked_overflow_epoch();
+        assert!(serving
+            .finish_stream_sync(0x100, Err(anyhow::anyhow!("simulated sync error")))
+            .is_err());
+        assert!(serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert_eq!(serving.poll_wide_parked_overflow_epoch(), epoch_rearmed);
+        serving.note_overflow_stream_synced();
+        assert!(!serving.overflow.as_ref().unwrap().has_unsettled_writes());
+        assert_eq!(
+            serving.poll_wide_parked_overflow_epoch(),
+            epoch_rearmed.wrapping_add(1)
+        );
     }
 }
 

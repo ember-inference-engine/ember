@@ -1697,7 +1697,12 @@ impl Serving {
             ) {
                 Ok(admission) => Some(admission),
                 Err(error) => {
-                    self.prefix_abandon(ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        lane.slot,
+                        ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     return Err(anyhow::Error::new(error));
                 }
             },
@@ -1711,7 +1716,12 @@ impl Serving {
             Some(admission) => match self.compose_pool_pages(&resume, admission) {
                 Ok((pages, lease)) => (pages, Some(lease)),
                 Err(error) => {
-                    self.prefix_abandon(ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        lane.slot,
+                        ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     return Err(error);
                 }
             },
@@ -1725,7 +1735,12 @@ impl Serving {
                 &mut resume,
                 self.lane_page_ceiling(lane.slot as usize),
             ) {
-                self.prefix_abandon(ticket, resume.prefix_slot, resume.snapshot_slot);
+                self.prefix_abandon_prelaunch_lane(
+                    lane.slot,
+                    ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
                 return Err(error);
             }
         }

@@ -1,0 +1,152 @@
+{
+  "provenance": "The smallest request corpus that reaches every capture-reachable digest decision: a 256x256 image, a missing image path, an unsupported audio part, valid and truncated DSML completions, both budget fields with every sampling control, a case budget, and a request with no budget. `tools/equiv/coverage.py --minimize` selected these eight; hashes only, no prompt or completion leaves the machine.",
+  "cases": [
+    {
+      "id": "tool_valid_dsml",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Look up Tokyo."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup",
+              "description": "Look up a city",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ],
+        "max_tokens": 33
+      },
+      "raw_completion": "<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"lookup\">\n<\uff5cDSML\uff5c parameter name=\"city\" string=\"true\">\u6771\u4eac</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>"
+    },
+    {
+      "id": "tool_truncated_dsml",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Look up Tokyo."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "lookup"
+            }
+          }
+        ],
+        "max_tokens": 9
+      },
+      "raw_completion": "<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"lookup\">\n<\uff5cDSML\uff5c parameter name=\"city\" string=\"true\">\u6771\u4eac</\uff5cDSML\uff5c parameter>"
+    },
+    {
+      "id": "vision_256",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is in this image?"
+          }
+        ],
+        "image_path": "tools/equiv/fixtures/equiv-256.png",
+        "max_tokens": 4
+      }
+    },
+    {
+      "id": "image_absent",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is in this image?"
+          }
+        ],
+        "image_path": "tools/equiv/fixtures/absent-256.png",
+        "max_tokens": 4
+      }
+    },
+    {
+      "id": "audio_unsupported",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Transcribe this."
+              },
+              {
+                "type": "input_audio",
+                "input_audio": {
+                  "data": "UklGRg==",
+                  "format": "wav"
+                }
+              }
+            ]
+          }
+        ],
+        "max_tokens": 4
+      }
+    },
+    {
+      "id": "max_completion_tokens",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ],
+        "seed": 7,
+        "temperature": 0.6,
+        "top_k": 20,
+        "top_p": 0.95,
+        "min_p": 0.0,
+        "repetition_penalty": 1.05,
+        "presence_penalty": 0.1,
+        "frequency_penalty": 0.2,
+        "max_completion_tokens": 6
+      }
+    },
+    {
+      "id": "no_budget",
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ]
+      }
+    },
+    {
+      "id": "case_budget",
+      "budget": 5,
+      "body": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ]
+      }
+    }
+  ]
+}

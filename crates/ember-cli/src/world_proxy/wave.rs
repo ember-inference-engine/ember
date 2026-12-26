@@ -308,36 +308,527 @@ pub(super) static FRONT_EPOCH_NANOS: std::sync::LazyLock<u64> = std::sync::LazyL
         .unwrap_or(0)
 });
 
+/// Maximum persistent rank-forward worker threads retained by
+/// [`RankForwardPool`]. Covers up to four concurrent 8-rank waves (or eight
+/// concurrent 4-rank waves) with zero per-wave OS thread creation; any excess
+/// ranks beyond available idle workers still run concurrently via an overflow
+/// `std::thread::scope` so `enter_wave` can never deadlock.
+const MAX_RANK_FWD_WORKERS: usize = 32;
+
+/// Full idle bitmask for [`RankForwardPool`] (`MAX_RANK_FWD_WORKERS` low bits).
+const RANK_FWD_ALL_IDLE_MASK: u64 = (1u64 << MAX_RANK_FWD_WORKERS) - 1;
+
+/// Short caller spin budget when waiting on a single remaining rank worker
+/// before parking in the kernel.
+const RANK_FWD_CALLER_SPIN_ITERS: usize = 64;
+
+type RankForwardExec = unsafe fn(*const (), usize);
+type SlotOutcome<T> = Result<T, Box<dyn std::any::Any + Send>>;
+type ReadyWorker = (usize, usize, Option<&'static std::thread::Thread>);
+
+/// # Safety
+/// No-op placeholder initializer for stack-allocated [`RankForwardTask`] arrays;
+/// never invoked by any worker.
+unsafe fn noop_rank_forward_exec(_ctx: *const (), _rank: usize) {}
+
+#[derive(Copy, Clone)]
+struct RankForwardTask {
+    exec: RankForwardExec,
+    ctx: *const (),
+    rank: usize,
+}
+
+struct RankForwardWorkerSlot {
+    task: std::sync::atomic::AtomicPtr<RankForwardTask>,
+    thread: std::sync::OnceLock<std::thread::Thread>,
+}
+
+impl RankForwardWorkerSlot {
+    fn new() -> Self {
+        Self {
+            task: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            thread: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// Persistent lock-free worker pool for multi-rank HTTP wave forwarding.
+///
+/// Workers are spawned lazily on first demand and sleep in
+/// [`std::thread::park`] at 0% CPU when idle, avoiding `W` OS thread creations
+/// and joins on every multi-rank wave.
+struct RankForwardPool {
+    idle_mask: AtomicU64,
+    workers: [RankForwardWorkerSlot; MAX_RANK_FWD_WORKERS],
+    #[cfg(test)]
+    fail_spawn_mask: AtomicU64,
+}
+
+impl RankForwardPool {
+    fn new() -> Self {
+        Self {
+            idle_mask: AtomicU64::new(RANK_FWD_ALL_IDLE_MASK),
+            workers: std::array::from_fn(|_| RankForwardWorkerSlot::new()),
+            #[cfg(test)]
+            fail_spawn_mask: AtomicU64::new(0),
+        }
+    }
+
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<RankForwardPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(RankForwardPool::new)
+    }
+
+    /// Atomically claim up to `want` idle workers via one lock-free CAS loop,
+    /// returning the bitmask of claimed worker slots.
+    #[inline]
+    fn claim_idle(&self, want: usize) -> u64 {
+        if want == 0 {
+            return 0;
+        }
+        loop {
+            let cur = self.idle_mask.load(Ordering::Acquire);
+            if cur == 0 {
+                return 0;
+            }
+            let mut take = 0u64;
+            let mut avail = cur;
+            let mut n = 0usize;
+            while avail != 0 && n < want {
+                let lsb = avail & avail.wrapping_neg();
+                take |= lsb;
+                avail ^= lsb;
+                n += 1;
+            }
+            if self
+                .idle_mask
+                .compare_exchange_weak(cur, cur ^ take, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return take;
+            }
+        }
+    }
+
+    /// Return the thread handle for exclusively claimed slot `idx`, lazily
+    /// spawning the persistent worker thread on first use.
+    fn ensure_worker_thread(&'static self, idx: usize) -> Option<&'static std::thread::Thread> {
+        #[cfg(test)]
+        if (self.fail_spawn_mask.load(Ordering::Acquire) & (1u64 << idx)) != 0 {
+            return None;
+        }
+        let slot = &self.workers[idx];
+        if let Some(t) = slot.thread.get() {
+            return Some(t);
+        }
+        let bit = 1u64 << idx;
+        let handle = std::thread::Builder::new()
+            .name(format!("ember-rank-fwd-{idx}"))
+            .spawn(move || rank_forward_worker_loop(self, idx, bit))
+            .ok()?;
+        let t = handle.thread().clone();
+        Some(slot.thread.get_or_init(|| t))
+    }
+
+    /// Run `f(0)..f(count)` concurrently across claimed persistent pool workers,
+    /// any overflow `std::thread::scope` threads (if fewer than `count - 1`
+    /// workers were idle or a spawn failed), and the calling thread (rank `0`),
+    /// returning outputs in strict rank order `0..count`.
+    ///
+    /// Every rank `0..count` is guaranteed to execute concurrently (never
+    /// serializing two ranks of the same wave), preserving the world-wide
+    /// `enter_wave` deadlock-freedom invariant. Panics inside `f(rank)` are
+    /// caught and mapped through `on_panic(rank)`; if `on_panic(rank)` itself
+    /// panics, every worker still signals completion and restores its idle bit
+    /// via RAII drop guards before the panic is re-thrown on the caller.
+    fn run_concurrently<T, F, P>(&'static self, count: usize, f: F, on_panic: P) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize) -> T + Sync,
+        P: Fn(usize) -> T + Sync,
+    {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            let val = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0))) {
+                Ok(val) => val,
+                Err(_) => on_panic(0),
+            };
+            return vec![val];
+        }
+
+        let want = (count - 1).min(MAX_RANK_FWD_WORKERS);
+        let claimed_mask = self.claim_idle(want);
+
+        let mut slot_vec = Vec::with_capacity(count);
+        for _ in 0..count {
+            slot_vec.push(std::cell::UnsafeCell::new(None));
+        }
+        let results = SyncResultSlots { slots: slot_vec };
+        let env = RankForwardEnv {
+            f: &f,
+            on_panic: &on_panic,
+            results: &results,
+        };
+
+        // Resolve all worker handles and populate all stack tasks before
+        // publishing any task pointer so `task_storage` is only ever
+        // shared-borrowed while workers read from it.
+        let mut ready: [ReadyWorker; MAX_RANK_FWD_WORKERS] = [(0, 0, None); MAX_RANK_FWD_WORKERS];
+        let mut ready_count = 0usize;
+        let mut next_rank = 1usize;
+        let mut overflow_ranks: Vec<usize> = Vec::new();
+        let mut mask = claimed_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            mask ^= bit;
+            let rank = next_rank;
+            next_rank += 1;
+            if let Some(worker_thread) = self.ensure_worker_thread(idx) {
+                ready[ready_count] = (idx, rank, Some(worker_thread));
+                ready_count += 1;
+            } else {
+                self.idle_mask.fetch_or(bit, Ordering::Release);
+                overflow_ranks.push(rank);
+            }
+        }
+
+        let ctx = RankForwardCtx {
+            run: run_rank_trampoline::<T, F, P>,
+            env: (&env as *const RankForwardEnv<'_, T, F, P>).cast::<()>(),
+            remaining: AtomicUsize::new(ready_count),
+            caller: std::thread::current(),
+        };
+        let mut task_storage = [RankForwardTask {
+            exec: noop_rank_forward_exec,
+            ctx: std::ptr::null(),
+            rank: 0,
+        }; MAX_RANK_FWD_WORKERS];
+        let ctx_ptr = (&ctx as *const RankForwardCtx).cast::<()>();
+        for (task_slot, &(_, rank, _)) in task_storage
+            .iter_mut()
+            .zip(ready[..ready_count].iter())
+        {
+            *task_slot = RankForwardTask {
+                exec: exec_rank_forward_worker,
+                ctx: ctx_ptr,
+                rank,
+            };
+        }
+        let tasks = &task_storage[..ready_count];
+
+        // Construct `WaitGuard` strictly BEFORE publishing the first task
+        // pointer to any worker so unwinding can never drop `task_storage`,
+        // `ctx`, `env`, or `results` while a worker still references them.
+        let guard = RankForwardWaitGuard {
+            remaining: &ctx.remaining,
+        };
+
+        for (i, &(idx, _, worker_thread)) in ready[..ready_count].iter().enumerate() {
+            let worker_thread = worker_thread.expect("ready worker handle");
+            let task_ptr = (&tasks[i] as *const RankForwardTask).cast_mut();
+            self.workers[idx].task.store(task_ptr, Ordering::Release);
+            worker_thread.unpark();
+        }
+
+        if next_rank < count || !overflow_ranks.is_empty() {
+            std::thread::scope(|scope| {
+                for &rank in &overflow_ranks {
+                    let f = &f;
+                    let on_panic = &on_panic;
+                    let results = &results;
+                    scope.spawn(move || {
+                        // SAFETY: `results` outlives `scope`, and `rank` is
+                        // uniquely assigned to this overflow thread.
+                        unsafe {
+                            run_rank_into_slot(f, on_panic, results, rank);
+                        }
+                    });
+                }
+                for rank in next_rank..count {
+                    let f = &f;
+                    let on_panic = &on_panic;
+                    let results = &results;
+                    scope.spawn(move || {
+                        // SAFETY: `results` outlives `scope`, and `rank` is
+                        // uniquely assigned to this overflow thread.
+                        unsafe {
+                            run_rank_into_slot(f, on_panic, results, rank);
+                        }
+                    });
+                }
+                // Run rank 0 inline AFTER every peer rank has been dispatched
+                // or spawned so `enter_wave` never deadlocks.
+                // SAFETY: `rank == 0` is uniquely owned by the calling thread.
+                unsafe {
+                    run_rank_into_slot(&f, &on_panic, &results, 0);
+                }
+            });
+        } else {
+            // SAFETY: `rank == 0` is uniquely owned by the calling thread.
+            unsafe {
+                run_rank_into_slot(&f, &on_panic, &results, 0);
+            }
+        }
+
+        drop(guard);
+
+        let mut out = Vec::with_capacity(count);
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for cell in results.slots {
+            match cell
+                .into_inner()
+                .expect("every rank 0..count must be executed once")
+            {
+                Ok(val) => out.push(val),
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        out
+    }
+}
+
+/// Disjoint per-rank output cells written once by each rank's owning thread and
+/// read by the caller strictly after `WaitGuard` (`Acquire`) and any overflow
+/// scope join complete.
+struct SyncResultSlots<T> {
+    slots: Vec<std::cell::UnsafeCell<Option<SlotOutcome<T>>>>,
+}
+
+// SAFETY: Every slot `0..slots.len()` is written at most once by the unique
+// thread assigned that rank; the caller reads `slots` only after all workers
+// synchronize via `remaining == 0` (`Acquire`) and all overflow threads join.
+unsafe impl<T: Send> Sync for SyncResultSlots<T> {}
+// SAFETY: Moving `SyncResultSlots<T>` transfers exclusive ownership of all
+// `Option<Result<T, Box<dyn Any + Send>>>` elements, each of which is `Send`
+// whenever `T: Send`.
+unsafe impl<T: Send> Send for SyncResultSlots<T> {}
+
+struct RankForwardEnv<'a, T, F, P> {
+    f: &'a F,
+    on_panic: &'a P,
+    results: &'a SyncResultSlots<T>,
+}
+
+struct RankForwardCtx {
+    run: unsafe fn(*const (), usize),
+    env: *const (),
+    remaining: AtomicUsize,
+    caller: std::thread::Thread,
+}
+
+// SAFETY: `RankForwardCtx` is pinned on the caller's stack by
+// `RankForwardWaitGuard` until `remaining == 0` (`Acquire`), and `env` points
+// to a live `RankForwardEnv` whose `F`, `P`, and `SyncResultSlots<T>` are
+// `Sync`.
+unsafe impl Sync for RankForwardCtx {}
+
+/// RAII worker completion guard ensuring `remaining.fetch_sub(1, AcqRel)` and
+/// `caller.unpark()` always run before the worker leaves `exec`, even on
+/// unexpected unwind.
+struct WorkerDoneGuard<'a> {
+    remaining: &'a AtomicUsize,
+    caller: std::thread::Thread,
+}
+
+impl Drop for WorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.caller.unpark();
+        }
+    }
+}
+
+/// RAII bit-release guard ensuring a persistent worker always restores its bit
+/// in `pool.idle_mask` strictly after `exec` finishes (including on unwind).
+struct WorkerBitGuard {
+    pool: &'static RankForwardPool,
+    bit: u64,
+}
+
+impl Drop for WorkerBitGuard {
+    fn drop(&mut self) {
+        self.pool.idle_mask.fetch_or(self.bit, Ordering::Release);
+    }
+}
+
+/// Caller drop guard that unconditionally blocks until every dispatched pool
+/// worker has finished referencing caller-stack memory.
+struct RankForwardWaitGuard<'a> {
+    remaining: &'a AtomicUsize,
+}
+
+impl Drop for RankForwardWaitGuard<'_> {
+    fn drop(&mut self) {
+        wait_for_zero_ranks(self.remaining);
+    }
+}
+
+#[inline]
+fn wait_for_zero_ranks(counter: &AtomicUsize) {
+    let cur = counter.load(Ordering::Acquire);
+    if cur == 0 {
+        return;
+    }
+    if cur == 1 {
+        for _ in 0..RANK_FWD_CALLER_SPIN_ITERS {
+            if counter.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    while counter.load(Ordering::Acquire) != 0 {
+        std::thread::park();
+    }
+}
+
+/// # Safety
+/// `rank` must be `< results.slots.len()` and uniquely owned by the calling
+/// thread until completion synchronization.
+unsafe fn run_rank_into_slot<T, F, P>(
+    f: &F,
+    on_panic: &P,
+    results: &SyncResultSlots<T>,
+    rank: usize,
+) where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+    P: Fn(usize) -> T + Sync,
+{
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(rank))) {
+        Ok(val) => Ok(val),
+        Err(panic_payload) => {
+            // Isolate dropping the original panic payload so a panicking custom
+            // payload `Drop` cannot skip `on_panic` or unwind the worker.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(panic_payload);
+            }));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_panic(rank)))
+        }
+    };
+    // SAFETY: Caller guarantees `rank < results.slots.len()` is uniquely owned
+    // by this thread until `remaining == 0` (`Acquire`) / overflow join.
+    unsafe {
+        *results.slots[rank].get() = Some(outcome);
+    }
+}
+
+/// # Safety
+/// `env_ptr` must point to a live `RankForwardEnv<T, F, P>` pinned until
+/// completion, and `rank` must be uniquely assigned to this worker.
+unsafe fn run_rank_trampoline<T, F, P>(env_ptr: *const (), rank: usize)
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+    P: Fn(usize) -> T + Sync,
+{
+    // SAFETY: Caller guarantees `env_ptr` points to a live `RankForwardEnv`.
+    let env = unsafe { &*(env_ptr as *const RankForwardEnv<'_, T, F, P>) };
+    // SAFETY: `rank` is uniquely assigned to this thread.
+    unsafe {
+        run_rank_into_slot(env.f, env.on_panic, env.results, rank);
+    }
+}
+
+/// # Safety
+/// `ctx_ptr` must point to a live [`RankForwardCtx`] pinned on the caller's
+/// stack behind [`RankForwardWaitGuard`] until `remaining == 0`.
+unsafe fn exec_rank_forward_worker(ctx_ptr: *const (), rank: usize) {
+    // SAFETY: Caller pinned `RankForwardCtx` on its stack until `remaining == 0`.
+    let ctx = unsafe { &*(ctx_ptr as *const RankForwardCtx) };
+    // Clone `caller` before touching `remaining` so `_done` never dereferences
+    // `ctx` after decrementing `remaining`.
+    let _done = WorkerDoneGuard {
+        remaining: &ctx.remaining,
+        caller: ctx.caller.clone(),
+    };
+    // SAFETY: `ctx.env` stays live until `_done` drops (`remaining == 0`), and
+    // `rank` is uniquely assigned to this worker.
+    unsafe {
+        (ctx.run)(ctx.env, rank);
+    }
+}
+
+/// Persistent worker loop. Sleeps in [`std::thread::park`] at 0% CPU when idle,
+/// executes dispatched tasks under unwind protection, and restores its idle bit
+/// via [`WorkerBitGuard`] strictly after `exec` completes.
+fn rank_forward_worker_loop(pool: &'static RankForwardPool, idx: usize, bit: u64) {
+    let slot = &pool.workers[idx];
+    loop {
+        let ptr = slot.task.load(Ordering::Acquire);
+        if ptr.is_null() {
+            std::thread::park();
+            continue;
+        }
+        // Clear `slot.task` while `bit` is still 0 (exclusive ownership).
+        slot.task.store(std::ptr::null_mut(), Ordering::Relaxed);
+
+        // Release `bit` back to `idle_mask` strictly after `exec` (and its
+        // `WorkerDoneGuard`) completes, even on an unexpected unwind.
+        let _release_bit = WorkerBitGuard { pool, bit };
+
+        // SAFETY: `ptr` points to a live caller-stack `RankForwardTask` pinned
+        // by `RankForwardWaitGuard` until `exec` decrements `remaining` to 0.
+        let (exec, ctx, rank) = unsafe {
+            let task = &*ptr;
+            (task.exec, task.ctx, task.rank)
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `ctx` and `rank` remain valid until `exec`'s
+            // `WorkerDoneGuard` drops.
+            unsafe {
+                exec(ctx, rank);
+            }
+        }));
+        drop(_release_bit);
+    }
+}
+
+fn run_ranks_concurrently<T, F, P>(count: usize, f: F, on_panic: P) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+    P: Fn(usize) -> T + Sync,
+{
+    RankForwardPool::global().run_concurrently(count, f, on_panic)
+}
+
 /// Interruptible stop signal and event-driven client-disconnect watcher for a
-/// continuous cohort. On Linux, uses a non-blocking self-pipe with `poll(2)`
-/// (`POLLRDHUP`) so the watcher sleeps with zero periodic wakeups and detects
-/// both client disconnects and cohort completion immediately.
+/// continuous cohort. On Linux, uses a non-blocking `eventfd(2)` with `epoll(7)`
+/// (`EPOLLRDHUP`) — falling back to `poll(2)` if `epoll` setup fails — so the
+/// watcher sleeps with zero periodic wakeups, `O(1)` per-event dispatch, and
+/// immediate detection of both client disconnects and cohort completion.
 struct CancelWatch {
     stopped: Mutex<bool>,
     wake: std::sync::Condvar,
     #[cfg(target_os = "linux")]
-    wake_pipe: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+    wake_fd: Option<std::os::fd::OwnedFd>,
     #[cfg(test)]
     before_wait: Option<std::sync::mpsc::Sender<()>>,
 }
 
 #[cfg(target_os = "linux")]
-fn make_wake_pipe() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+fn make_wake_fd() -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
-    let mut fds = [-1i32; 2];
-    // SAFETY: `fds` is a valid 2-element stack array for `pipe2`.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+    // SAFETY: `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)` takes no pointers and
+    // returns a fresh file descriptor or `-1` on error.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
         return None;
     }
-    // SAFETY: `pipe2` returned 0, so `fds[0]` and `fds[1]` are fresh, valid,
-    // exclusively owned file descriptors that are transferred into `OwnedFd`.
-    let (rd, wr) = unsafe {
-        (
-            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
-            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
-        )
-    };
-    Some((rd, wr))
+    // SAFETY: `fd >= 0` is a fresh, valid, exclusively owned file descriptor
+    // returned by `eventfd` and transferred immediately into `OwnedFd`.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 impl CancelWatch {
@@ -346,7 +837,7 @@ impl CancelWatch {
             stopped: Mutex::new(false),
             wake: std::sync::Condvar::new(),
             #[cfg(target_os = "linux")]
-            wake_pipe: make_wake_pipe(),
+            wake_fd: make_wake_fd(),
             #[cfg(test)]
             before_wait: None,
         }
@@ -368,12 +859,25 @@ impl CancelWatch {
             *stopped = true;
             self.wake.notify_all();
             #[cfg(target_os = "linux")]
-            if let Some((_, ref wr)) = self.wake_pipe {
+            if let Some(ref wake_fd) = self.wake_fd {
                 use std::os::fd::AsRawFd;
-                let byte = 1u8;
-                // SAFETY: `wr` is a live owned non-blocking pipe write fd for
-                // the duration of `&self`, and `&byte` is a valid 1-byte buffer.
-                let _ = unsafe { libc::write(wr.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+                let inc = 1u64.to_ne_bytes();
+                loop {
+                    // SAFETY: `wake_fd` is a live owned non-blocking eventfd for
+                    // the duration of `&self`, and `inc` is a valid 8-byte buffer.
+                    // Any `EAGAIN` (counter saturated) is safely ignored because
+                    // `*stopped = true` is already committed under `self.stopped`
+                    // and `wake_fd` is already readable.
+                    let n = unsafe {
+                        libc::write(wake_fd.as_raw_fd(), inc.as_ptr().cast(), inc.len())
+                    };
+                    if n >= 0
+                        || std::io::Error::last_os_error().kind()
+                            != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -403,6 +907,220 @@ impl CancelWatch {
         *guard
     }
 
+    #[cfg(target_os = "linux")]
+    fn watch_disconnects_poll(
+        &self,
+        wake_fd: &std::os::fd::OwnedFd,
+        mut active: Vec<(usize, &TcpStream)>,
+        on_disconnect: &mut impl FnMut(usize),
+    ) {
+        use std::os::fd::AsRawFd;
+        let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(active.len() + 1);
+        while !active.is_empty() && !self.is_stopped() {
+            pollfds.clear();
+            pollfds.push(libc::pollfd {
+                fd: wake_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for &(_, stream) in &active {
+                pollfds.push(libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                });
+            }
+            #[cfg(test)]
+            self.signal_before_wait(); // Past the stop check, with wake_fd in pollfds.
+            // SAFETY: `pollfds` is a contiguous initialized slice of
+            // `pollfds.len()` entries referencing `wake_fd` and `watched`
+            // sockets that all outlive this call.
+            let rc =
+                unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if self.is_stopped() || pollfds[0].revents != 0 {
+                break;
+            }
+            for idx in (0..active.len()).rev() {
+                if self.is_stopped() {
+                    return;
+                }
+                let revents = pollfds[idx + 1].revents;
+                if revents != 0
+                    && ((revents
+                        & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                        || peer_closed(active[idx].1))
+                {
+                    let (lane, _) = active.swap_remove(idx);
+                    on_disconnect(lane);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_disconnects_linux_entries(
+        &self,
+        wake_fd: &std::os::fd::OwnedFd,
+        entries: Vec<(usize, &TcpStream)>,
+        on_disconnect: &mut impl FnMut(usize),
+    ) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        const WAKE_TOKEN: u64 = u64::MAX;
+        const EPOLL_BATCH: usize = 64;
+
+        let mut active: Vec<Option<(usize, &TcpStream)>> =
+            entries.into_iter().map(Some).collect();
+        if active.is_empty() || self.is_stopped() {
+            return;
+        }
+
+        // SAFETY: `epoll_create1(EPOLL_CLOEXEC)` takes no pointers and returns
+        // a fresh epoll file descriptor or `-1` on error.
+        let raw_epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        let epfd = if raw_epfd >= 0 {
+            // SAFETY: `raw_epfd >= 0` is a fresh, valid, exclusively owned
+            // epoll file descriptor transferred immediately into `OwnedFd`.
+            Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_epfd) })
+        } else {
+            None
+        };
+
+        let mut epoll_ready = false;
+        if let Some(ref epfd) = epfd {
+            let mut wake_ev = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: WAKE_TOKEN,
+            };
+            // SAFETY: `epfd` and `wake_fd` are live owned descriptors and
+            // `&mut wake_ev` points to a valid initialized `epoll_event`.
+            let added_wake = unsafe {
+                libc::epoll_ctl(
+                    epfd.as_raw_fd(),
+                    libc::EPOLL_CTL_ADD,
+                    wake_fd.as_raw_fd(),
+                    &mut wake_ev,
+                )
+            } == 0;
+            if added_wake {
+                let mut all_added = true;
+                for (slot, entry) in active.iter().enumerate() {
+                    let Some(&(_, stream)) = entry.as_ref() else {
+                        continue;
+                    };
+                    // Register `EPOLLRDHUP` only (never `EPOLLIN`) so unread
+                    // trailing/pipelined client bytes never wake the watcher.
+                    let mut ev = libc::epoll_event {
+                        events: libc::EPOLLRDHUP as u32,
+                        u64: slot as u64,
+                    };
+                    // SAFETY: `epfd` is a live owned epoll fd, `stream` borrows
+                    // a live socket for the entire call, and `&mut ev` points
+                    // to a valid initialized `epoll_event`.
+                    if unsafe {
+                        libc::epoll_ctl(
+                            epfd.as_raw_fd(),
+                            libc::EPOLL_CTL_ADD,
+                            stream.as_raw_fd(),
+                            &mut ev,
+                        )
+                    } != 0
+                    {
+                        all_added = false;
+                        break;
+                    }
+                }
+                epoll_ready = all_added;
+            }
+        }
+
+        if let (true, Some(epfd)) = (epoll_ready, epfd) {
+            let mut remaining = active.len();
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; EPOLL_BATCH];
+            let mut ready_slots = [0usize; EPOLL_BATCH];
+            while remaining > 0 && !self.is_stopped() {
+                #[cfg(test)]
+                self.signal_before_wait(); // Past the stop check, with wake_fd in epfd.
+                // SAFETY: `epfd` is a live owned epoll fd and `events` is a
+                // contiguous initialized stack buffer of `EPOLL_BATCH` entries.
+                let rc = unsafe {
+                    libc::epoll_wait(
+                        epfd.as_raw_fd(),
+                        events.as_mut_ptr(),
+                        events.len() as libc::c_int,
+                        -1,
+                    )
+                };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                let n = (rc as usize).min(events.len());
+                if self.is_stopped() || events[..n].iter().any(|ev| ev.u64 == WAKE_TOKEN) {
+                    break;
+                }
+                let mut ready_len = 0usize;
+                for ev in &events[..n] {
+                    let slot = ev.u64 as usize;
+                    let Some(&(_, stream)) = active.get(slot).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    let disconnect_flag =
+                        (ev.events & (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32)
+                            != 0;
+                    if disconnect_flag || peer_closed(stream) {
+                        ready_slots[ready_len] = slot;
+                        ready_len += 1;
+                    }
+                }
+                // Deliver same-batch disconnects in deterministic reverse-slot
+                // order (matching the legacy `poll(2)` reverse scan) and
+                // re-check `self.is_stopped()` before every callback so a stop
+                // landing mid-batch or alongside >64 ready disconnects never
+                // fires additional callbacks.
+                ready_slots[..ready_len].sort_unstable_by(|a, b| b.cmp(a));
+                for &slot in &ready_slots[..ready_len] {
+                    if self.is_stopped() {
+                        return;
+                    }
+                    let Some((lane, stream)) = active[slot] else {
+                        continue;
+                    };
+                    // SAFETY: `epfd` and `stream` are live descriptors;
+                    // deleting from `epfd` before clearing prevents spurious
+                    // re-delivery on subsequent wakeups.
+                    let _ = unsafe {
+                        libc::epoll_ctl(
+                            epfd.as_raw_fd(),
+                            libc::EPOLL_CTL_DEL,
+                            stream.as_raw_fd(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    active[slot] = None;
+                    remaining -= 1;
+                    on_disconnect(lane);
+                }
+            }
+            return;
+        }
+
+        // `epfd` was dropped on the `else` branch above; fall back cleanly to
+        // `poll(2)` over the remaining live sockets (e.g. if `epoll_create1`
+        // failed or `epoll_ctl(ADD)` returned `EEXIST` on a duplicate raw fd).
+        let poll_active: Vec<(usize, &TcpStream)> = active.into_iter().flatten().collect();
+        self.watch_disconnects_poll(wake_fd, poll_active, on_disconnect);
+    }
+
     /// Watch `watched` client sockets until [`Self::stop`] is called or every
     /// lane has disconnected, invoking `on_disconnect(lane)` once per closed
     /// client socket.
@@ -415,68 +1133,33 @@ impl CancelWatch {
             return;
         }
         #[cfg(target_os = "linux")]
-        if let Some((ref wake_rd, _)) = self.wake_pipe {
-            use std::os::fd::AsRawFd;
+        if let Some(ref wake_fd) = self.wake_fd {
             let mut active: Vec<(usize, &TcpStream)> = Vec::with_capacity(watched.len());
             for (lane, stream) in watched {
+                if self.is_stopped() {
+                    return;
+                }
                 if peer_closed(stream) {
                     on_disconnect(*lane);
                 } else {
                     active.push((*lane, stream));
                 }
             }
-            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(active.len() + 1);
-            while !active.is_empty() && !self.is_stopped() {
-                pollfds.clear();
-                pollfds.push(libc::pollfd {
-                    fd: wake_rd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                for &(_, stream) in &active {
-                    pollfds.push(libc::pollfd {
-                        fd: stream.as_raw_fd(),
-                        events: libc::POLLRDHUP,
-                        revents: 0,
-                    });
-                }
-                #[cfg(test)]
-                self.signal_before_wait(); // Past the stop check, with the wake pipe in pollfds.
-                // SAFETY: `pollfds` is a contiguous initialized slice of
-                // `pollfds.len()` entries referencing `wake_rd` and `watched`
-                // sockets that all outlive this call.
-                let rc =
-                    unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
-                if rc < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                if pollfds[0].revents != 0 {
-                    break;
-                }
-                for idx in (0..active.len()).rev() {
-                    let revents = pollfds[idx + 1].revents;
-                    if revents != 0
-                        && ((revents
-                            & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
-                            != 0
-                            || peer_closed(active[idx].1))
-                    {
-                        let (lane, _) = active.swap_remove(idx);
-                        on_disconnect(lane);
-                    }
-                }
+            if active.is_empty() || self.is_stopped() {
+                return;
             }
+            self.watch_disconnects_linux_entries(wake_fd, active, &mut on_disconnect);
             return;
         }
         let mut active: Vec<(usize, &TcpStream)> = watched
             .iter()
             .map(|(lane, stream)| (*lane, stream))
             .collect();
-        while !active.is_empty() {
+        while !active.is_empty() && !self.is_stopped() {
             for idx in (0..active.len()).rev() {
+                if self.is_stopped() {
+                    return;
+                }
                 if peer_closed(active[idx].1) {
                     let (lane, _) = active.swap_remove(idx);
                     on_disconnect(lane);
@@ -507,16 +1190,81 @@ fn current_stamp_pair() -> (u64, u64) {
     (created, *FRONT_EPOCH_NANOS)
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn write_hex_trimmed(mut value: u64, dst: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 16];
+    let mut pos = 16;
+    loop {
+        pos -= 1;
+        tmp[pos] = HEX_LOWER[(value & 0xf) as usize];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    let len = 16 - pos;
+    dst[..len].copy_from_slice(&tmp[pos..]);
+    len
+}
+
+#[inline]
+fn write_hex_fixed<const N: usize>(mut value: u64, dst: &mut [u8]) {
+    for byte in dst[..N].iter_mut().rev() {
+        *byte = HEX_LOWER[(value & 0xf) as usize];
+        value >>= 4;
+    }
+}
+
+/// Wave-wide stamp prefix `{created:x}.{epoch:x}{wave_id:016x}` pre-formatted
+/// once on the stack (max 49 ASCII bytes) and reused across every lane.
+struct StampPrefix {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StampPrefix {
+    #[inline]
+    fn new(created: u64, epoch: u64, wave_id: u64) -> Self {
+        let mut buf = [0u8; 64];
+        let mut len = write_hex_trimmed(created, &mut buf);
+        buf[len] = b'.';
+        len += 1;
+        len += write_hex_trimmed(epoch, &mut buf[len..]);
+        write_hex_fixed::<16>(wave_id, &mut buf[len..len + 16]);
+        len += 16;
+        Self { buf, len }
+    }
+
+    #[inline]
+    fn format_lane(&self, lane: usize) -> String {
+        let lane_u64 = lane as u64;
+        let mut lane_buf = [0u8; 16];
+        let lane_len = if lane_u64 <= u64::from(u32::MAX) {
+            write_hex_fixed::<8>(lane_u64, &mut lane_buf[..8]);
+            8
+        } else {
+            write_hex_trimmed(lane_u64, &mut lane_buf)
+        };
+        let mut bytes = Vec::with_capacity(self.len + lane_len);
+        bytes.extend_from_slice(&self.buf[..self.len]);
+        bytes.extend_from_slice(&lane_buf[..lane_len]);
+        // SAFETY: `self.buf[..self.len]` and `lane_buf[..lane_len]` contain
+        // strictly ASCII hex digits (`0-9`, `a-f`) and `.`, which are valid UTF-8.
+        unsafe { String::from_utf8_unchecked(bytes) }
+    }
+}
+
 fn format_stamp(created: u64, epoch: u64, wave_id: u64, lane: usize) -> String {
-    format!("{created:x}.{epoch:x}{wave_id:016x}{lane:08x}")
+    StampPrefix::new(created, epoch, wave_id).format_lane(lane)
 }
 
 /// Mint one wave's canonical stamp strings without cloning any request body.
 pub(super) fn make_wave_stamps(lanes: usize, wave_id: u64) -> Vec<String> {
     let (created, epoch) = current_stamp_pair();
-    (0..lanes)
-        .map(|lane| format_stamp(created, epoch, wave_id, lane))
-        .collect()
+    let prefix = StampPrefix::new(created, epoch, wave_id);
+    (0..lanes).map(|lane| prefix.format_lane(lane)).collect()
 }
 
 /// Put the front's canonical stamp onto `request` in place without cloning its body.
@@ -533,8 +1281,9 @@ pub(super) fn stamp_single_request(request: &mut Request, wave_id: u64, lane: us
 /// without cloning any request body.
 pub(super) fn stamp_wave_requests(wave: &mut [Incoming], wave_id: u64) {
     let (created, epoch) = current_stamp_pair();
+    let prefix = StampPrefix::new(created, epoch, wave_id);
     for (lane, item) in wave.iter_mut().enumerate() {
-        let stamp = format_stamp(created, epoch, wave_id, lane);
+        let stamp = prefix.format_lane(lane);
         item.request
             .headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case(STAMP_HEADER));
@@ -543,6 +1292,16 @@ pub(super) fn stamp_wave_requests(wave: &mut [Incoming], wave_id: u64) {
         }
         item.request.headers.push((STAMP_HEADER.into(), stamp));
     }
+}
+
+/// Lazily allocate a cold per-lane side-table vector on its first `Some` write
+/// so clean agreeing waves perform zero heap allocations for error buffers.
+#[inline]
+fn set_lazy_lane_slot<T>(slots: &mut Vec<Option<T>>, lanes: usize, lane: usize, value: T) {
+    if slots.is_empty() {
+        slots.resize_with(lanes, || None);
+    }
+    slots[lane] = Some(value);
 }
 
 /// Send one wave to every rank, compare the responses, and publish rank 0's
@@ -564,18 +1323,16 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     // Only the shapes `relays_stream` names relay SSE. Every other lane that
     // asked to stream is rewritten to one whole-body answer before any rank
     // sees it.
-    let mut kept = Vec::with_capacity(wave.len());
-    for mut item in wave.drain(..) {
+    wave.retain_mut(|item| {
         if let Err(e) = prepare_rank_request(&mut item.request, world, item.capture.as_mut()) {
             write_json_error(&mut item.stream, 400, "bad_request", &e);
-            continue;
+            return false;
         }
-        kept.push(item);
-    }
-    if kept.is_empty() {
+        true
+    });
+    if wave.is_empty() {
         return Ok(());
     }
-    let mut wave = kept;
     // A wave with any relayed streaming lane must send its SSE frames as they
     // arrive; a buffered-only wave keeps the whole-body compare below.
     if wave.iter().any(|item| item.request.relays_stream()) {
@@ -588,26 +1345,11 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     let lanes = wave.len();
     let per_rank: Vec<Result<Vec<Response>, (usize, String)>> = {
         let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ports
-                .iter()
-                .enumerate()
-                .map(|(rank, port)| {
-                    let request_refs = &request_refs;
-                    scope.spawn(move || {
-                        send_wave(*port, request_refs, wave_id).map_err(|error| (rank, error))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err((0, "rank forward thread panicked".to_string())))
-                })
-                .collect()
-        })
+        run_ranks_concurrently(
+            ports.len(),
+            |rank| send_wave(ports[rank], &request_refs, wave_id).map_err(|error| (rank, error)),
+            |_| Err((0, "rank forward thread panicked".to_string())),
+        )
     };
     let send_us = wave_start.elapsed().as_micros();
     let mut responses = Vec::with_capacity(per_rank.len());
@@ -648,7 +1390,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     let any_200 = responses
         .iter()
         .any(|rank_responses| rank_responses.iter().any(|response| response.status == 200));
-    let mut unverified: Vec<Option<(usize, String)>> = vec![None; lanes];
+    let mut unverified: Vec<Option<(usize, String)>> = Vec::new();
     for lane in 0..lanes {
         let first = &responses[0][lane];
         match compare_lane(
@@ -735,7 +1477,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
                      the world stays up (unverified={})",
                     note_unverified_body()
                 );
-                unverified[lane] = Some((rank, site));
+                set_lazy_lane_slot(&mut unverified, lanes, lane, (rank, site));
             }
         }
     }
@@ -789,7 +1531,7 @@ pub(super) fn dispatch_wave(mut wave: Vec<Incoming>, ports: &[u16], world: &Rank
     // proof of agreement, but that is not a content difference and the world
     // stays up.
     for (lane, (item, response)) in wave.iter_mut().zip(responses[0].iter()).enumerate() {
-        if let Some((rank, _)) = &unverified[lane] {
+        if let Some((rank, _)) = unverified.get(lane).and_then(Option::as_ref) {
             write_json_error(
                 &mut item.stream,
                 502,
@@ -878,19 +1620,17 @@ pub(super) fn dispatch_wave_continuous(
     // Only the shapes `relays_stream` names relay SSE. Every other lane that
     // asked to stream is rewritten to one whole-body answer before any rank
     // sees it, exactly as the wave dispatcher does.
-    let mut kept = Vec::with_capacity(wave.len());
-    for mut item in wave.drain(..) {
+    wave.retain_mut(|item| {
         if let Err(e) = prepare_rank_request(&mut item.request, world, item.capture.as_mut()) {
             write_json_error(&mut item.stream, 400, "bad_request", &e);
-            continue;
+            return false;
         }
-        kept.push(item);
-    }
-    if kept.is_empty() {
+        true
+    });
+    if wave.is_empty() {
         admission.forget_wave(wave_id);
         return Ok(0);
     }
-    let mut wave = kept;
     // A cohort with any relayed streaming lane streams rank 0's frames live; a
     // buffered-only cohort keeps the whole-body compare below.
     if wave.iter().any(|item| item.request.relays_stream()) {
@@ -935,30 +1675,14 @@ pub(super) fn dispatch_wave_continuous(
         // ranks first, then collect their results in rank order.
         let per_rank: Vec<Result<Vec<Option<Response>>, (usize, String)>> = {
             let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
-            std::thread::scope(|inner| {
-                let handles: Vec<_> = ports
-                    .iter()
-                    .enumerate()
-                    .map(|(rank, port)| {
-                        let request_refs = &request_refs;
-                        (
-                            rank,
-                            inner.spawn(move || {
-                                send_wave_continuous(*port, request_refs, wave_id, admission)
-                                    .map_err(|error| (rank, error))
-                            }),
-                        )
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(rank, handle)| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err((rank, "rank forward thread panicked".to_string()))
-                        })
-                    })
-                    .collect()
-            })
+            run_ranks_concurrently(
+                ports.len(),
+                |rank| {
+                    send_wave_continuous(ports[rank], &request_refs, wave_id, admission)
+                        .map_err(|error| (rank, error))
+                },
+                |rank| Err((rank, "rank forward thread panicked".to_string())),
+            )
         };
         watch.stop();
         let mut out = Vec::with_capacity(per_rank.len());
@@ -1005,7 +1729,7 @@ pub(super) fn dispatch_wave_continuous(
     let refused: Vec<Option<String>> = (0..lanes)
         .map(|lane| admission.refusal(crate::continuous::LaneKey::new(wave_id, lane)))
         .collect();
-    let mut unverified: Vec<Option<(usize, String)>> = vec![None; lanes];
+    let mut unverified: Vec<Option<(usize, String)>> = Vec::new();
     // The cohort-wide witness precondition, exactly as `dispatch_wave` states
     // it: every lane is a generation and every answered lane is 200 on every
     // rank. A canceled lane has no answer and `flatten()` skips it; a per-lane
@@ -1083,8 +1807,8 @@ pub(super) fn dispatch_wave_continuous(
         (None, Some(_)) => InitialWitness::Unavailable,
         (None, None) => InitialWitness::NotAttempted,
     };
-    let mut suppressed: Vec<Option<String>> = vec![None; lanes];
-    let mut wave_failures: Vec<Option<String>> = vec![None; lanes];
+    let mut suppressed: Vec<Option<String>> = Vec::new();
+    let mut wave_failures: Vec<Option<String>> = Vec::new();
     for lane in 0..lanes {
         if refused[lane].is_some() {
             continue;
@@ -1135,7 +1859,7 @@ pub(super) fn dispatch_wave_continuous(
                 // The bodies agree, but the cohort's record could not be read:
                 // this lane has no publication proof and must not commit.
                 if let Some(message) = &wave_failed {
-                    wave_failures[lane] = Some(message.clone());
+                    set_lazy_lane_slot(&mut wave_failures, lanes, lane, message.clone());
                 }
             }
             LaneComparison::Differs { ranks } => {
@@ -1186,7 +1910,7 @@ pub(super) fn dispatch_wave_continuous(
                                  the lane fails typed and the world stays up",
                                 sites.join(", ")
                             );
-                            wave_failures[lane] = Some(message.clone());
+                            set_lazy_lane_slot(&mut wave_failures, lanes, lane, message.clone());
                             continue;
                         }
                         let reason = evidence.reason();
@@ -1195,11 +1919,16 @@ pub(super) fn dispatch_wave_continuous(
                              up and the lane gets its typed 502",
                             sites.join(", ")
                         );
-                        suppressed[lane] = Some(format!(
-                            "{} disagreed with rank 0 on cohort lane {lane}; {reason}; no text \
-                             was published",
-                            sites.join(", ")
-                        ));
+                        set_lazy_lane_slot(
+                            &mut suppressed,
+                            lanes,
+                            lane,
+                            format!(
+                                "{} disagreed with rank 0 on cohort lane {lane}; {reason}; no text \
+                                 was published",
+                                sites.join(", ")
+                            ),
+                        );
                     }
                     ContinuousVerdict::Abort { rank, site } => {
                         let response = responses[rank][lane]
@@ -1259,7 +1988,7 @@ pub(super) fn dispatch_wave_continuous(
                      publication",
                     note_unverified_body()
                 );
-                unverified[lane] = Some((rank, site));
+                set_lazy_lane_slot(&mut unverified, lanes, lane, (rank, site));
             }
         }
     }
@@ -1288,12 +2017,12 @@ pub(super) fn dispatch_wave_continuous(
             super::client_capture::mark(item, "error", false);
             continue;
         }
-        if let Some(message) = &wave_failures[lane] {
+        if let Some(message) = wave_failures.get(lane).and_then(Option::as_ref) {
             write_wave_failed_error(&mut item.stream, message);
             super::client_capture::mark(item, "world_wave_failed", false);
             continue;
         }
-        if let Some((rank, _)) = &unverified[lane] {
+        if let Some((rank, _)) = unverified.get(lane).and_then(Option::as_ref) {
             write_json_error(
                 &mut item.stream,
                 502,
@@ -1306,7 +2035,7 @@ pub(super) fn dispatch_wave_continuous(
             super::client_capture::mark(item, "world_unverified", false);
             continue;
         }
-        if let Some(message) = &suppressed[lane] {
+        if let Some(message) = suppressed.get(lane).and_then(Option::as_ref) {
             write_json_error(&mut item.stream, 502, "rank_world_disagrees", message);
             super::client_capture::mark(item, "world_disagrees", false);
             continue;
@@ -1433,30 +2162,14 @@ pub(super) fn dispatch_stream_wave_continuous(
         // collect their streams in rank order.
         let write_results: Vec<Result<Vec<TcpStream>, (usize, String)>> = {
             let request_refs: Vec<&Request> = wave.iter().map(|item| &item.request).collect();
-            std::thread::scope(|inner| {
-                let handles: Vec<_> = ports
-                    .iter()
-                    .enumerate()
-                    .map(|(rank, port)| {
-                        let request_refs = &request_refs;
-                        (
-                            rank,
-                            inner.spawn(move || {
-                                send_wave_continuous_streams(*port, request_refs, wave_id)
-                                    .map_err(|error| (rank, error))
-                            }),
-                        )
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(rank, handle)| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err((rank, "rank forward thread panicked".to_string()))
-                        })
-                    })
-                    .collect()
-            })
+            run_ranks_concurrently(
+                ports.len(),
+                |rank| {
+                    send_wave_continuous_streams(ports[rank], &request_refs, wave_id)
+                        .map_err(|error| (rank, error))
+                },
+                |rank| Err((rank, "rank forward thread panicked".to_string())),
+            )
         };
         let mut rank_streams = Vec::with_capacity(ports.len());
         for entry in write_results {
@@ -1898,5 +2611,622 @@ mod cancel_watch_tests {
         let def2_ids: Vec<u8> = deferred.iter().map(|i| i.request.body[0]).collect();
         assert_eq!(wave2_ids, vec![5, 9, 11]);
         assert_eq!(def2_ids, vec![1, 3, 6, 8, 10]);
+    }
+
+    #[test]
+    fn rank_forward_pool_concurrent_barrier_and_overflow_never_deadlocks() {
+        assert!(run_ranks_concurrently(0, |r| r + 1, |r| r + 1).is_empty());
+
+        for w in [1usize, 2, 4, 8, 40] {
+            let barrier = std::sync::Barrier::new(w);
+            let out = run_ranks_concurrently(
+                w,
+                |rank| {
+                    barrier.wait();
+                    // Hold an overflow rank past the barrier so pool workers
+                    // finish first, proving caller joins overflow `thread::scope`
+                    // strictly before extracting `results`.
+                    if w == 40 && rank == w - 1 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    rank * 7 + 3
+                },
+                |_| usize::MAX,
+            );
+            let expected: Vec<usize> = (0..w).map(|r| r * 7 + 3).collect();
+            assert_eq!(out, expected, "rank order mismatch for width {w}");
+        }
+
+        // Four overlapping dispatchers simultaneously exceeding
+        // `MAX_RANK_FWD_WORKERS = 32` must contend cleanly without deadlock.
+        std::thread::scope(|scope| {
+            for dispatcher in 0..4usize {
+                scope.spawn(move || {
+                    for iter in 0..16usize {
+                        let w = if (dispatcher + iter) & 1 == 0 { 8 } else { 12 };
+                        let barrier = std::sync::Barrier::new(w);
+                        let out = run_ranks_concurrently(
+                            w,
+                            |rank| {
+                                barrier.wait();
+                                (dispatcher, iter, rank)
+                            },
+                            |_| (usize::MAX, usize::MAX, usize::MAX),
+                        );
+                        assert_eq!(out.len(), w);
+                        for (rank, entry) in out.into_iter().enumerate() {
+                            assert_eq!(entry, (dispatcher, iter, rank));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn rank_forward_pool_catches_panics_on_rank_0_worker_ranks_and_panicking_on_panic() {
+        // Use a dedicated pool so concurrent tests cannot perturb `idle_mask`.
+        static PANIC_POOL: std::sync::OnceLock<RankForwardPool> = std::sync::OnceLock::new();
+        let pool = PANIC_POOL.get_or_init(RankForwardPool::new);
+
+        let wait_idle_restored = |p: &RankForwardPool| {
+            let deadline = Instant::now() + WATCHDOG;
+            while p.idle_mask.load(Ordering::Acquire) != RANK_FWD_ALL_IDLE_MASK {
+                assert!(
+                    Instant::now() < deadline,
+                    "pool idle_mask leaked bits: {:#x}",
+                    p.idle_mask.load(Ordering::Acquire)
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        // Single-rank inline panic path.
+        let single = pool.run_concurrently(
+            1,
+            |_| -> Result<usize, usize> { panic!("rank 0 boom") },
+            Err,
+        );
+        assert_eq!(single, vec![Err(0)]);
+        wait_idle_restored(pool);
+
+        // Multi-rank panics on rank 0 and worker ranks 2, 5.
+        let multi = pool.run_concurrently(
+            8,
+            |rank| -> Result<usize, usize> {
+                if matches!(rank, 0 | 2 | 5) {
+                    panic!("rank {rank} boom");
+                }
+                Ok(rank)
+            },
+            Err,
+        );
+        assert_eq!(
+            multi,
+            vec![
+                Err(0),
+                Ok(1),
+                Err(2),
+                Ok(3),
+                Ok(4),
+                Err(5),
+                Ok(6),
+                Ok(7),
+            ]
+        );
+        wait_idle_restored(pool);
+
+        // If `on_panic` itself panics on a worker rank, the caller must not
+        // hang and the worker's idle bit must still be restored.
+        let worker_double_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_concurrently(
+                6,
+                |rank| {
+                    if rank == 3 {
+                        panic!("worker primary panic");
+                    }
+                    rank
+                },
+                |rank| panic!("worker on_panic boom on rank {rank}"),
+            )
+        }));
+        assert!(worker_double_panic.is_err());
+        wait_idle_restored(pool);
+
+        // Same invariant when `on_panic` panics on caller-inline rank 0.
+        let rank0_double_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run_concurrently(
+                4,
+                |rank| {
+                    if rank == 0 {
+                        panic!("rank 0 primary panic");
+                    }
+                    rank
+                },
+                |rank| panic!("rank 0 on_panic boom on rank {rank}"),
+            )
+        }));
+        assert!(rank0_double_panic.is_err());
+        wait_idle_restored(pool);
+
+        // Prove every persistent worker survived the double-panic and still
+        // participates in a full-pool + overflow barrier wave.
+        let full_w = MAX_RANK_FWD_WORKERS + 1;
+        let barrier = std::sync::Barrier::new(full_w);
+        let recovered = pool.run_concurrently(
+            full_w,
+            |rank| {
+                barrier.wait();
+                rank
+            },
+            |_| usize::MAX,
+        );
+        assert_eq!(recovered, (0..full_w).collect::<Vec<_>>());
+        wait_idle_restored(pool);
+
+        // Also exercise the global production entrypoint.
+        let global_res = run_ranks_concurrently(
+            4,
+            |rank| -> Result<usize, usize> {
+                if rank == 0 || rank == 2 {
+                    panic!("global rank {rank} boom");
+                }
+                Ok(rank)
+            },
+            Err,
+        );
+        assert_eq!(global_res, vec![Err(0), Ok(1), Err(2), Ok(3)]);
+
+        // Claimed-worker spawn failure must restore the bit, keep `remaining`
+        // balanced, and execute the failed rank concurrently via overflow scope.
+        static SPAWN_FAIL_POOL: std::sync::OnceLock<RankForwardPool> = std::sync::OnceLock::new();
+        let fail_pool = SPAWN_FAIL_POOL.get_or_init(RankForwardPool::new);
+        for fail_mask in [0b1010u64, RANK_FWD_ALL_IDLE_MASK] {
+            fail_pool.fail_spawn_mask.store(fail_mask, Ordering::Release);
+            let barrier = std::sync::Barrier::new(8);
+            let out = fail_pool.run_concurrently(
+                8,
+                |rank| {
+                    barrier.wait();
+                    rank * 11 + 1
+                },
+                |_| usize::MAX,
+            );
+            assert_eq!(out, (0..8).map(|r| r * 11 + 1).collect::<Vec<_>>());
+            wait_idle_restored(fail_pool);
+        }
+        fail_pool.fail_spawn_mask.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn cancel_watch_epoll_high_fanout_aliased_fd_and_stop_preemption() {
+        use std::io::Write as _;
+
+        let wait_peer_closed = |stream: &TcpStream| {
+            let deadline = Instant::now() + WATCHDOG;
+            while !peer_closed(stream) {
+                assert!(Instant::now() < deadline, "timed out waiting for peer EOF");
+                std::thread::yield_now();
+            }
+        };
+
+        // 1. High fanout (L = 96 > 64 epoll stack batch), pre-closed socket,
+        //    trailing pipelined bytes ignored, and clean stop termination.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut clients = Vec::with_capacity(96);
+        let mut watched = Vec::with_capacity(96);
+        for lane in 0..96usize {
+            let c = std::net::TcpStream::connect(addr).unwrap();
+            let (s, _) = listener.accept().unwrap();
+            clients.push(Some(c));
+            watched.push((lane, s));
+        }
+        drop(clients[0].take());
+        wait_peer_closed(&watched[0].1);
+        clients[1]
+            .as_mut()
+            .unwrap()
+            .write_all(b"pipelined-bytes")
+            .unwrap();
+        assert_eq!(watched[1].1.peek(&mut [0]).unwrap(), 1);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let watch = Arc::new(CancelWatch {
+            before_wait: Some(ready_tx),
+            ..CancelWatch::new()
+        });
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let watcher = Arc::clone(&watch);
+        let handle = std::thread::spawn(move || {
+            watcher.watch_disconnects(&watched, |lane| {
+                seen_tx.send(lane).unwrap();
+            });
+        });
+        let _guard = CancelWatchGuard(&watch);
+        assert_eq!(seen_rx.recv_timeout(WATCHDOG).expect("pre-closed lane 0"), 0);
+        ready_rx.recv_timeout(WATCHDOG).expect("entered wait");
+
+        // Close 70 clients simultaneously (> 64 batch) while lane 1 stays open.
+        for client in clients.iter_mut().take(72).skip(2) {
+            drop(client.take());
+        }
+        let mut closed_lanes = Vec::with_capacity(70);
+        for _ in 0..70 {
+            closed_lanes.push(seen_rx.recv_timeout(WATCHDOG).expect("closed lane"));
+        }
+        closed_lanes.sort_unstable();
+        let expected: Vec<usize> = (2..72).collect();
+        assert_eq!(closed_lanes, expected);
+        while ready_rx.try_recv().is_ok() {}
+        watch.stop();
+        assert_eq!(
+            seen_rx.recv_timeout(WATCHDOG),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "stop must end watcher with zero extra disconnects"
+        );
+        handle.join().expect("high-fanout watcher join");
+
+        // 2. Mid-batch stop preemption with >64 (80) simultaneously ready FDs
+        //    and no WAKE_TOKEN: stopping inside the first callback of the ready
+        //    batch must suppress all remaining queued disconnects.
+        let mut batch_clients = Vec::with_capacity(81);
+        let mut batch_watched = Vec::with_capacity(81);
+        let mut batch_probes = Vec::with_capacity(80);
+        for lane in 0..81usize {
+            let c = std::net::TcpStream::connect(addr).unwrap();
+            let (s, _) = listener.accept().unwrap();
+            if lane >= 1 {
+                batch_probes.push(s.try_clone().unwrap());
+            }
+            batch_clients.push(Some(c));
+            batch_watched.push((lane, s));
+        }
+        let (b_ready_tx, b_ready_rx) = std::sync::mpsc::channel();
+        let batch_watch = Arc::new(CancelWatch {
+            before_wait: Some(b_ready_tx),
+            ..CancelWatch::new()
+        });
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (batch_seen_tx, batch_seen_rx) = std::sync::mpsc::channel();
+        let bw = Arc::clone(&batch_watch);
+        let batch_handle = std::thread::spawn(move || {
+            let mut callbacks = 0usize;
+            bw.watch_disconnects(&batch_watched, |lane| {
+                callbacks += 1;
+                batch_seen_tx.send(lane).unwrap();
+                if callbacks == 1 {
+                    trigger_tx.send(()).unwrap();
+                    resume_rx.recv().expect("resume after queuing 80 EOFs");
+                } else {
+                    // Stop mid-batch on the first lane of the >64 ready batch.
+                    bw.stop();
+                }
+            });
+        });
+        let _batch_guard = CancelWatchGuard(&batch_watch);
+        b_ready_rx.recv_timeout(WATCHDOG).expect("batch watcher armed");
+        drop(batch_clients[0].take());
+        trigger_rx.recv_timeout(WATCHDOG).expect("lane 0 paused callback");
+        for client in batch_clients.iter_mut().skip(1) {
+            drop(client.take());
+        }
+        for probe in &batch_probes {
+            wait_peer_closed(probe);
+        }
+        resume_tx.send(()).unwrap();
+        batch_handle.join().expect("batch watcher join");
+        let fired: Vec<usize> = batch_seen_rx.iter().collect();
+        assert_eq!(
+            fired.len(),
+            2,
+            "stop inside >64-ready batch must fire only trigger + stopping callback, got {fired:?}"
+        );
+        assert_eq!(fired[0], 0);
+        assert!((1..=80).contains(&fired[1]));
+
+        // 3. Cloned (`try_clone`) socket pairs both notify cleanly.
+        let c_dup = std::net::TcpStream::connect(addr).unwrap();
+        let (s_dup, _) = listener.accept().unwrap();
+        let s_dup_clone = s_dup.try_clone().unwrap();
+        let dup_watched = vec![(10usize, s_dup), (11usize, s_dup_clone)];
+        let (dup_ready_tx, dup_ready_rx) = std::sync::mpsc::channel();
+        let dup_watch = Arc::new(CancelWatch {
+            before_wait: Some(dup_ready_tx),
+            ..CancelWatch::new()
+        });
+        let (dup_seen_tx, dup_seen_rx) = std::sync::mpsc::channel();
+        let dw = Arc::clone(&dup_watch);
+        let dup_handle = std::thread::spawn(move || {
+            dw.watch_disconnects(&dup_watched, |lane| {
+                dup_seen_tx.send(lane).unwrap();
+            });
+        });
+        let _dup_guard = CancelWatchGuard(&dup_watch);
+        dup_ready_rx.recv_timeout(WATCHDOG).expect("dup watcher armed");
+        drop(c_dup);
+        let mut dup_lanes = vec![
+            dup_seen_rx.recv_timeout(WATCHDOG).expect("dup lane 1"),
+            dup_seen_rx.recv_timeout(WATCHDOG).expect("dup lane 2"),
+        ];
+        dup_lanes.sort_unstable();
+        assert_eq!(dup_lanes, vec![10, 11]);
+        dup_handle.join().expect("dup watcher join");
+
+        // 4. Linux-only: duplicate raw FD triggers real `EEXIST` in
+        //    `epoll_ctl(ADD)` and exercises the `poll(2)` fallback cleanly.
+        #[cfg(target_os = "linux")]
+        {
+            let c_alias = std::net::TcpStream::connect(addr).unwrap();
+            let (s_alias, _) = listener.accept().unwrap();
+            let (alias_ready_tx, alias_ready_rx) = std::sync::mpsc::channel();
+            let alias_watch = CancelWatch {
+                before_wait: Some(alias_ready_tx),
+                ..CancelWatch::new()
+            };
+            let wake_fd = alias_watch.wake_fd.as_ref().expect("linux eventfd");
+            let mut alias_lanes = Vec::new();
+            std::thread::scope(|scope| {
+                let closer = scope.spawn(move || {
+                    alias_ready_rx
+                        .recv_timeout(WATCHDOG)
+                        .expect("poll fallback armed");
+                    drop(c_alias);
+                });
+                alias_watch.watch_disconnects_linux_entries(
+                    wake_fd,
+                    vec![(20usize, &s_alias), (21usize, &s_alias)],
+                    &mut |lane| alias_lanes.push(lane),
+                );
+                closer.join().expect("closer join");
+            });
+            assert_eq!(alias_lanes, vec![21, 20]);
+
+            // 5. Linux-only: `eventfd` unavailable (`wake_fd: None`) falls back
+            //    to `wait_stop` polling and detects disconnects + stop cleanly.
+            let c_nofd_a = std::net::TcpStream::connect(addr).unwrap();
+            let (s_nofd_a, _) = listener.accept().unwrap();
+            let _c_nofd_b = std::net::TcpStream::connect(addr).unwrap();
+            let (s_nofd_b, _) = listener.accept().unwrap();
+            let nofd_watched = vec![(30usize, s_nofd_a), (31usize, s_nofd_b)];
+            let (nofd_ready_tx, nofd_ready_rx) = std::sync::mpsc::channel();
+            let nofd_watch = Arc::new(CancelWatch {
+                wake_fd: None,
+                before_wait: Some(nofd_ready_tx),
+                ..CancelWatch::new()
+            });
+            let (nofd_seen_tx, nofd_seen_rx) = std::sync::mpsc::channel();
+            let nw = Arc::clone(&nofd_watch);
+            let nofd_handle = std::thread::spawn(move || {
+                nw.watch_disconnects(&nofd_watched, |lane| {
+                    nofd_seen_tx.send(lane).unwrap();
+                });
+            });
+            let _nofd_guard = CancelWatchGuard(&nofd_watch);
+            nofd_ready_rx
+                .recv_timeout(WATCHDOG)
+                .expect("wait_stop fallback armed");
+            drop(c_nofd_a);
+            assert_eq!(
+                nofd_seen_rx
+                    .recv_timeout(WATCHDOG)
+                    .expect("wait_stop disconnect"),
+                30
+            );
+            nofd_watch.stop();
+            assert_eq!(
+                nofd_seen_rx.recv_timeout(WATCHDOG),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            nofd_handle.join().expect("nofd watcher join");
+
+            // 6. Linux-only: direct `watch_disconnects_poll` fallback (used if
+            //    `epoll_create1` fails) wakes immediately on single `eventfd`.
+            let c_poll_a = std::net::TcpStream::connect(addr).unwrap();
+            let (s_poll_a, _) = listener.accept().unwrap();
+            let _c_poll_b = std::net::TcpStream::connect(addr).unwrap();
+            let (s_poll_b, _) = listener.accept().unwrap();
+            let (poll_ready_tx, poll_ready_rx) = std::sync::mpsc::channel();
+            let (poll_seen_tx, poll_seen_rx) = std::sync::mpsc::channel();
+            let poll_watch = CancelWatch {
+                before_wait: Some(poll_ready_tx),
+                ..CancelWatch::new()
+            };
+            let poll_wake_fd = poll_watch.wake_fd.as_ref().expect("linux eventfd");
+            let mut poll_lanes = Vec::new();
+            std::thread::scope(|scope| {
+                let pw = &poll_watch;
+                let driver = scope.spawn(move || {
+                    poll_ready_rx
+                        .recv_timeout(WATCHDOG)
+                        .expect("direct poll fallback armed");
+                    drop(c_poll_a);
+                    assert_eq!(
+                        poll_seen_rx
+                            .recv_timeout(WATCHDOG)
+                            .expect("poll fallback disconnect"),
+                        40
+                    );
+                    pw.stop();
+                });
+                poll_watch.watch_disconnects_poll(
+                    poll_wake_fd,
+                    vec![(40usize, &s_poll_a), (41usize, &s_poll_b)],
+                    &mut |lane| {
+                        poll_lanes.push(lane);
+                        poll_seen_tx.send(lane).unwrap();
+                    },
+                );
+                driver.join().expect("poll driver join");
+            });
+            assert_eq!(poll_lanes, vec![40]);
+        }
+    }
+
+    #[test]
+    fn lazy_lane_slot_zero_alloc_when_clean_and_sparse_writes() {
+        let mut slots: Vec<Option<(usize, String)>> = Vec::new();
+        assert_eq!(slots.capacity(), 0);
+        assert!(slots.iter().all(Option::is_none));
+        for lane in 0..64 {
+            assert!(slots.get(lane).and_then(Option::as_ref).is_none());
+        }
+
+        // First cold error at a high lane index allocates once and leaves all
+        // sibling lanes as `None`.
+        set_lazy_lane_slot(&mut slots, 64, 63, (3, "body".to_string()));
+        assert_eq!(slots.len(), 64);
+        assert!(!slots.iter().all(Option::is_none));
+        for lane in 0..63 {
+            assert!(slots.get(lane).and_then(Option::as_ref).is_none());
+        }
+        assert_eq!(
+            slots.get(63).and_then(Option::as_ref),
+            Some(&(3usize, "body".to_string()))
+        );
+    }
+
+    #[test]
+    fn stamp_prefix_parity_with_format_macro() {
+        let created_vals = [
+            0u64,
+            1,
+            15,
+            16,
+            0xdead_beef,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            u64::MAX,
+        ];
+        let epoch_vals = [0u64, 1, 15, 16, u64::from(u32::MAX), u64::MAX];
+        let wave_vals = [0u64, 1, 15, 16, 0x0123_4567_89ab_cdef, u64::MAX];
+        let mut lane_vals = vec![0usize, 1, 15, 16, 255, 65_535, u32::MAX as usize];
+        #[cfg(target_pointer_width = "64")]
+        lane_vals.extend_from_slice(&[
+            (u32::MAX as usize) + 1,
+            0x1_2345_6789usize,
+            usize::MAX,
+        ]);
+
+        for &created in &created_vals {
+            for &epoch in &epoch_vals {
+                for &wave_id in &wave_vals {
+                    let prefix = StampPrefix::new(created, epoch, wave_id);
+                    for &lane in &lane_vals {
+                        let expected = format!("{created:x}.{epoch:x}{wave_id:016x}{lane:08x}");
+                        assert_eq!(prefix.format_lane(lane), expected);
+                        assert_eq!(format_stamp(created, epoch, wave_id, lane), expected);
+                    }
+                }
+            }
+        }
+
+        let stamps = make_wave_stamps(16, 42);
+        assert_eq!(stamps.len(), 16);
+        let shared = &stamps[0][..stamps[0].len() - 8];
+        for (lane, stamp) in stamps.iter().enumerate() {
+            assert_eq!(&stamp[..stamp.len() - 8], shared);
+            assert_eq!(&stamp[stamp.len() - 8..], format!("{lane:08x}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark: run explicitly with --release -- --ignored --nocapture"]
+    fn bench_rank_forward_pool_and_cancel_watch_ab() {
+        const WAVES: usize = 10_000;
+        for w in [4usize, 8usize] {
+            // Warm up persistent workers.
+            for _ in 0..64 {
+                let _ = run_ranks_concurrently(w, |rank| rank, |_| 0);
+            }
+
+            let t_scope = Instant::now();
+            let mut acc_scope = 0usize;
+            for iter in 0..WAVES {
+                let res: Vec<usize> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..w)
+                        .map(|rank| scope.spawn(move || iter.wrapping_add(rank)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or(0))
+                        .collect()
+                });
+                acc_scope = acc_scope.wrapping_add(res[w - 1]);
+            }
+            let scope_us = t_scope.elapsed().as_micros();
+
+            let t_pool = Instant::now();
+            let mut acc_pool = 0usize;
+            for iter in 0..WAVES {
+                let res = run_ranks_concurrently(w, |rank| iter.wrapping_add(rank), |_| 0);
+                acc_pool = acc_pool.wrapping_add(res[w - 1]);
+            }
+            let pool_us = t_pool.elapsed().as_micros();
+            assert_eq!(acc_scope, acc_pool);
+            eprintln!(
+                "rank_forward_ab W={w} waves={WAVES}: thread::scope={scope_us}us pool={pool_us}us speedup={:.2}x",
+                scope_us as f64 / pool_us.max(1) as f64
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            const SOCKETS: usize = 64;
+            const RETIRE: usize = 16;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let run_watch_bench = |use_epoll: bool| -> u128 {
+                let mut clients = Vec::with_capacity(SOCKETS);
+                let mut watched = Vec::with_capacity(SOCKETS);
+                for lane in 0..SOCKETS {
+                    let c = std::net::TcpStream::connect(addr).unwrap();
+                    let (s, _) = listener.accept().unwrap();
+                    clients.push(Some(c));
+                    watched.push((lane, s));
+                }
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let watch = CancelWatch {
+                    before_wait: Some(ready_tx),
+                    ..CancelWatch::new()
+                };
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let started = Instant::now();
+                std::thread::scope(|scope| {
+                    let w = &watch;
+                    let driver = scope.spawn(move || {
+                        ready_rx.recv_timeout(WATCHDOG).unwrap();
+                        for client in clients.iter_mut().take(RETIRE) {
+                            drop(client.take());
+                            done_rx.recv_timeout(WATCHDOG).unwrap();
+                        }
+                        w.stop();
+                    });
+                    if use_epoll {
+                        watch.watch_disconnects(&watched, |lane| {
+                            let _ = done_tx.send(lane);
+                        });
+                    } else {
+                        let wake_fd = watch.wake_fd.as_ref().expect("linux eventfd");
+                        let active: Vec<(usize, &TcpStream)> =
+                            watched.iter().map(|(l, s)| (*l, s)).collect();
+                        watch.watch_disconnects_poll(wake_fd, active, &mut |lane| {
+                            let _ = done_tx.send(lane);
+                        });
+                    }
+                    driver.join().unwrap();
+                });
+                started.elapsed().as_micros()
+            };
+
+            let poll_us = run_watch_bench(false);
+            let epoll_us = run_watch_bench(true);
+            eprintln!(
+                "cancel_watch_ab L={SOCKETS} retire={RETIRE}: poll={poll_us}us epoll={epoll_us}us speedup={:.2}x",
+                poll_us as f64 / epoll_us.max(1) as f64
+            );
+        }
     }
 }

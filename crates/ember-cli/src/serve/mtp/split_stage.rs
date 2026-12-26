@@ -11,6 +11,7 @@ use crate::mtp_serve::split_depth::{
 };
 use crate::mtp_serve::{NamedSpecGraph, RoundPlan, SpeculativeCatalog};
 
+mod forced_draft;
 pub(crate) mod sa_pinned_upload;
 mod shadow_masks;
 
@@ -583,167 +584,6 @@ fn lane_mask_sa_policy(
 }
 
 impl Serving {
-    /// Resolve active Prompt+Self SA tail extension context for this split wave:
-    /// returns `Some((buffers, verify_width, sa_ext_d))` iff the target verify
-    /// family declares `sa_extension_depth_for(proposal) > 0`, the session maps
-    /// all four SA buffers, the wave's maximum verify rung has packed-budget
-    /// headroom above the Phase-1 proposal tokens (`proposal_base_tokens <
-    /// rep.graph.packed`), and at least one submitted lane can legally extend
-    /// beyond `proposal.graph.width`.
-    ///
-    /// Returning `None` when SA headroom is zero (e.g. steady `C=1024`
-    /// `B=256, P=1536` where `256 * 6 == 1536`) or no lane is SA-eligible
-    /// preserves Phase-1 -> Phase-2 stream chaining (`SplitChainDecision::Chain`),
-    /// which already zeroes dirty device `sa_extension_lengths` while
-    /// `sa_tail::sync_lane` catches up lazily whenever a lane later enters SA.
-    fn sa_tail_context(
-        &self,
-        proposal: &NamedSpecGraph,
-        confidence_verifiers: Option<&[NamedSpecGraph]>,
-        fallback: &NamedSpecGraph,
-        proposal_plan: &RoundPlan,
-        lanes: &[crate::mtp_serve::ServingLane],
-        group: &[Live],
-    ) -> Option<(
-        crate::session::sa_extension::SaExtensionBuffers,
-        usize,
-        usize,
-    )> {
-        self.sa_tail_context_with_buffers(
-            self.s.staging.sa_extension,
-            proposal,
-            confidence_verifiers,
-            fallback,
-            proposal_plan,
-            lanes,
-            group,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sa_tail_context_with_buffers(
-        &self,
-        buffers: Option<crate::session::sa_extension::SaExtensionBuffers>,
-        proposal: &NamedSpecGraph,
-        confidence_verifiers: Option<&[NamedSpecGraph]>,
-        fallback: &NamedSpecGraph,
-        proposal_plan: &RoundPlan,
-        lanes: &[crate::mtp_serve::ServingLane],
-        group: &[Live],
-    ) -> Option<(
-        crate::session::sa_extension::SaExtensionBuffers,
-        usize,
-        usize,
-    )> {
-        let rep = confidence_verifiers
-            .and_then(|v| v.last())
-            .unwrap_or(fallback);
-        let sa_ext_d = rep.sa_extension_depth_for(proposal);
-        if sa_ext_d == 0 {
-            return None;
-        }
-        let buffers = buffers?;
-        if !self
-            .mtp_split_depth
-            .sa_tail
-            .is_active_for(sa_ext_d, Some(buffers))
-        {
-            return None;
-        }
-        let prop_width = proposal.graph.width;
-        let verify_width = rep.graph.width;
-        let page_tokens = self.page_tokens.max(1);
-        let mut proposal_base_tokens = 0usize;
-        let mut any_eligible = false;
-        for &lane_idx in &proposal_plan.submitted {
-            let base_lim = proposal_plan
-                .lengths
-                .get(lane_idx)
-                .copied()
-                .flatten()
-                .unwrap_or(1)
-                .max(1);
-            proposal_base_tokens = proposal_base_tokens.saturating_add(base_lim);
-            if !any_eligible && base_lim == prop_width {
-                let live = &group[lane_idx];
-                if lane_mask_may_allow_sa(live, lanes[lane_idx].lane.text.len()) {
-                    let legal = crate::mtp_serve::sa_tail::SaTailRuntime::legal_phase2_ceiling(
-                        &lanes[lane_idx],
-                        live.pages.len(),
-                        page_tokens,
-                        verify_width,
-                    );
-                    if legal > prop_width {
-                        any_eligible = true;
-                    }
-                }
-            }
-        }
-        let has_headroom = if self.mtp_confidence && !self.deterministic {
-            proposal_plan.submitted.len().saturating_add(prop_width) <= rep.graph.packed
-        } else {
-            proposal_base_tokens < rep.graph.packed
-        };
-        if !any_eligible || !has_headroom {
-            return None;
-        }
-        Some((buffers, verify_width, sa_ext_d))
-    }
-
-    /// Pre-seed / catch up each SA-eligible Wide lane's
-    /// `PromptSelfSuffixAutomaton` inside Phase-1 `packed-proposal`'s GPU
-    /// compute shadow so midpoint `build_midpoint_preview` hits O(1)
-    /// already-synced automatons instead of stalling all 4 GPUs on
-    /// `seed_prompt` after `stream_sync`. Pure CPU and infallible.
-    pub(super) fn pre_sync_wide_sa_lanes(
-        &mut self,
-        proposal_plan: &RoundPlan,
-        lanes: &[crate::mtp_serve::ServingLane],
-        group: &[Live],
-        prop_width: usize,
-        max_batch: usize,
-        verify_width: usize,
-    ) {
-        let submitted_len = proposal_plan.submitted.len();
-        if submitted_len == 0 || submitted_len > max_batch {
-            return;
-        }
-        let page_tokens = self.page_tokens;
-        for &lane_idx in &proposal_plan.submitted {
-            let base_ceiling = proposal_plan
-                .lengths
-                .get(lane_idx)
-                .copied()
-                .flatten()
-                .unwrap_or(1)
-                .max(1);
-            if base_ceiling != prop_width {
-                continue;
-            }
-            let live = &group[lane_idx];
-            let lane = &lanes[lane_idx];
-            if !lane_mask_sa_policy(live, lane.lane.text.len()).allows_sa() {
-                continue;
-            }
-            let legal_ceil = crate::mtp_serve::sa_tail::SaTailRuntime::legal_phase2_ceiling(
-                lane,
-                live.pages.len(),
-                page_tokens,
-                verify_width,
-            )
-            .min(verify_width);
-            if legal_ceil <= prop_width {
-                continue;
-            }
-            self.mtp_split_depth.sa_tail.sync_lane(
-                usize::try_from(live.slot).unwrap_or(0),
-                u64::try_from(lane.lane.generation).unwrap_or(0),
-                live.ids.as_ref(),
-                live.out.as_slice(),
-            );
-        }
-    }
-
     /// Build compact per-lane [`SplitLaneInput`] slices for midpoint selection
     /// and retrospective auditing, omitting confidence rows whenever
     /// `!have_confidence || ceiling <= 1` without heap allocation up to
@@ -1774,8 +1614,8 @@ impl Serving {
                 let sa_upload = &mut self.sa_upload;
                 self.mtp_split_depth
                     .sa_tail
-                    .zero_dirty_sa_lengths_with(sa_buffers, |src, copies| {
-                        sa_upload.upload(cuda, stream, src, copies)
+                    .zero_dirty_sa_lengths_direct(sa_buffers, |max_bytes, pack| {
+                        sa_upload.upload_packed_with(cuda, stream, max_bytes, pack)
                     })?;
             }
             let chosen_verify = match verify_index {
@@ -2352,7 +2192,7 @@ impl Serving {
                 if drain_or_leak_staged_wave_upload(
                     StagedWaveUpload::armed(staged, Vec::new()),
                     shutdown::requested(),
-                    || self.s.cuda.stream_sync(self.stream).is_ok(),
+                    || self.sync_serving_stream().is_ok(),
                 ) {
                     self.wave_upload.synced();
                 }
@@ -2369,7 +2209,7 @@ impl Serving {
             Err(err) => {
                 self.wave_resident.invalidate();
                 if drain_or_leak_staged_wave_upload(staged_upload, shutdown::requested(), || {
-                    self.s.cuda.stream_sync(self.stream).is_ok()
+                    self.sync_serving_stream().is_ok()
                 }) {
                     self.wave_upload.synced();
                 }
@@ -2392,7 +2232,7 @@ impl Serving {
             Err(err) => {
                 self.wave_resident.invalidate();
                 if drain_or_leak_staged_wave_upload(staged_upload, shutdown::requested(), || {
-                    self.s.cuda.stream_sync(self.stream).is_ok()
+                    self.sync_serving_stream().is_ok()
                 }) {
                     self.wave_upload.synced();
                 }
@@ -2586,6 +2426,8 @@ impl Serving {
         let draft_us = u64::try_from(t_phase1.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let t_mid = std::time::Instant::now();
+        let mut forced_by_row = std::mem::take(&mut self.mtp_split_depth.wide_forced_draft_scratch);
+        forced_by_row.clear();
         let early_mask_res = if clamp_after_verify {
             None
         } else if let Some(early_res) = early_mask_shadow {
@@ -2594,12 +2436,15 @@ impl Serving {
                     return Ok(());
                 };
                 if late.any() {
-                    self.publish_split_masks_selected(
+                    self.publish_split_masks_selected_with_forced_ext(
                         &proposal_plan,
                         lanes,
                         group,
                         early_cap.unwrap_or(proposal.graph.width),
                         late.as_slice(),
+                        proposal.graph.width,
+                        sa_ctx,
+                        &mut forced_by_row,
                     )?;
                 }
                 Ok(())
@@ -2607,11 +2452,14 @@ impl Serving {
             Some(res)
         } else {
             Some(shadow_mask_res.take().unwrap().and_then(|()| {
-                self.publish_split_masks(
+                self.publish_split_masks_with_forced_ext(
                     &proposal_plan,
                     lanes,
                     group,
                     early_cap.unwrap_or(proposal.graph.width),
+                    proposal.graph.width,
+                    sa_ctx,
+                    &mut forced_by_row,
                 )
             }))
         };
@@ -2638,7 +2486,7 @@ impl Serving {
         } else {
             false
         };
-        let sa_preview = if let Some((sa_buffers, sa_verify_width, sa_ext_d)) = sa_ctx {
+        let mut sa_preview = if let Some((sa_buffers, sa_verify_width, sa_ext_d)) = sa_ctx {
             let mut preview =
                 std::mem::take(&mut self.mtp_split_depth.sa_tail.wide_preview_scratch);
             preview.clear();
@@ -2664,10 +2512,22 @@ impl Serving {
                         .unwrap_or(1)
                         .max(1);
                     let mask_policy = lane_mask_sa_policy(live, lane.lane.text.len());
+                    let slot = usize::try_from(live.slot).unwrap_or(0);
+                    let generation = u64::try_from(lane.lane.generation).unwrap_or(0);
+                    if mask_policy.allows_sa() {
+                        let fleet_scope = self.lane_sa_fleet_scope(live);
+                        self.mtp_split_depth.sa_tail.sync_lane_scoped(
+                            slot,
+                            generation,
+                            live.ids.as_ref(),
+                            live.out.as_slice(),
+                            fleet_scope,
+                        );
+                    }
                     sa_views.push(
                         crate::mtp_serve::sa_tail::SaLaneView {
-                            slot: usize::try_from(live.slot).unwrap_or(0),
-                            generation: u64::try_from(lane.lane.generation).unwrap_or(0),
+                            slot,
+                            generation,
                             prompt_ids: live.ids.as_ref(),
                             out_ids: live.out.as_slice(),
                             base_ceiling,
@@ -2717,6 +2577,21 @@ impl Serving {
                     &mut preview,
                 );
                 self.mtp_split_depth.sa_tail.drafts_i32_scratch = raw_drafts;
+                preview.set_interactive_rows(proposal_plan.submitted.iter().map(|&lane_idx| {
+                    group[lane_idx].request_priority()
+                        == crate::serve::qos::RequestPriority::Interactive
+                }));
+                if !forced_by_row.is_empty() && early_mask_res.as_ref().is_none_or(Result::is_ok) {
+                    forced_draft::inject_forced_drafts_into_preview(
+                        &mut preview,
+                        &forced_by_row,
+                        &proposal_plan.submitted,
+                        lanes,
+                        group,
+                        self.page_tokens,
+                        sa_verify_width,
+                    );
+                }
             }
             Some(preview)
         } else {
@@ -2800,13 +2675,32 @@ impl Serving {
             mask_res?;
         } else {
             shadow_mask_res.take().unwrap()?;
-            self.publish_split_masks(
+            let late_sa_ctx = sa_ctx.map(|(b, _, e)| (b, chosen_verify.graph.width, e));
+            self.publish_split_masks_with_forced_ext(
                 &proposal_plan,
                 lanes,
                 group,
                 mask_positions(chosen_verify, proposal_plan.submitted.len()),
+                proposal.graph.width,
+                late_sa_ctx,
+                &mut forced_by_row,
             )?;
+            if let Some(preview) = sa_preview.as_mut() {
+                if !forced_by_row.is_empty() {
+                    forced_draft::inject_forced_drafts_into_preview(
+                        preview,
+                        &forced_by_row,
+                        &proposal_plan.submitted,
+                        lanes,
+                        group,
+                        self.page_tokens,
+                        chosen_verify.graph.width,
+                    );
+                }
+            }
         }
+        forced_by_row.clear();
+        self.mtp_split_depth.wide_forced_draft_scratch = forced_by_row;
 
         let mut verify_plan = RoundPlan {
             named: chosen_verify.clone(),
@@ -2821,13 +2715,13 @@ impl Serving {
             let cuda = &self.s.cuda;
             let stream = self.stream;
             let sa_upload = &mut self.sa_upload;
-            let upload_res = self.mtp_split_depth.stage_and_upload_wide_sa_phase2_with(
+            let upload_res = self.mtp_split_depth.stage_and_upload_wide_sa_phase2_direct(
                 sa_buffers,
                 chosen_verify,
                 sa_ext_d,
                 &preview,
                 &mut verify_plan,
-                |src, copies| sa_upload.upload(cuda, stream, src, copies),
+                |max_bytes, pack| sa_upload.upload_packed_with(cuda, stream, max_bytes, pack),
             );
             self.mtp_split_depth.sa_tail.wide_preview_scratch = preview;
             if let Some(dirty_prefix_bytes) = upload_res? {
@@ -2843,8 +2737,8 @@ impl Serving {
             let sa_upload = &mut self.sa_upload;
             self.mtp_split_depth
                 .sa_tail
-                .zero_dirty_sa_lengths_with(sa_buffers, |src, copies| {
-                    sa_upload.upload(cuda, stream, src, copies)
+                .zero_dirty_sa_lengths_direct(sa_buffers, |max_bytes, pack| {
+                    sa_upload.upload_packed_with(cuda, stream, max_bytes, pack)
                 })?;
         }
         let mid_us = u64::try_from(t_mid.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -3156,6 +3050,7 @@ impl Serving {
                     self.metrics.phase.record_sa_tail(sa_stats);
                 }
             }
+            self.sync_sa_tail_memory_metrics();
         }
         if !self.is_leader() && !self.is_dp_ep_world() && self.rank_world().is_some() {
             return;
@@ -3308,7 +3203,7 @@ impl Serving {
                 Ok(exec) => exec,
                 Err(error) => {
                     if (arena_in_flight || pageable_in_flight)
-                        && self.s.cuda.stream_sync(self.stream).is_err()
+                        && self.sync_serving_stream().is_err()
                     {
                         if arena_in_flight {
                             std::mem::forget(self.mtp_upload_arena.take());
@@ -3324,7 +3219,7 @@ impl Serving {
                 Ok(exec) => exec,
                 Err(error) => {
                     if (arena_in_flight || pageable_in_flight)
-                        && self.s.cuda.stream_sync(self.stream).is_err()
+                        && self.sync_serving_stream().is_err()
                     {
                         if arena_in_flight {
                             std::mem::forget(self.mtp_upload_arena.take());
@@ -3359,7 +3254,7 @@ impl Serving {
                     });
                 if let Err(error) = mask_res {
                     if (arena_in_flight || pageable_in_flight)
-                        && self.s.cuda.stream_sync(self.stream).is_err()
+                        && self.sync_serving_stream().is_err()
                     {
                         if arena_in_flight {
                             std::mem::forget(self.mtp_upload_arena.take());
@@ -3597,9 +3492,7 @@ impl Serving {
         let proposal_exec = match self.ensure_built(&proposal.name, false, None, None) {
             Ok(exec) => exec,
             Err(error) => {
-                if (arena_in_flight || pageable_in_flight)
-                    && self.s.cuda.stream_sync(self.stream).is_err()
-                {
+                if (arena_in_flight || pageable_in_flight) && self.sync_serving_stream().is_err() {
                     if arena_in_flight {
                         std::mem::forget(self.mtp_upload_arena.take());
                     }

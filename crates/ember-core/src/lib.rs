@@ -119,21 +119,23 @@ pub use stage_contract::{plan_graph, Planned, StageCtx};
 pub use suffix_draft::{
     build_tree_ancestor_masks, query_batch_multi_source_inline_consistent,
     query_dual_source_after_dspark_inline, query_dual_source_after_dspark_inline_consistent,
-    query_multi_source_after_dspark_inline_consistent, sa_match_len_bucket,
-    verify_hybrid_dspark_sa_step, verify_tree_speculation_step, BatchSaQuery, BatchSaSource,
-    HybridVerifyOutcome, InlineSuffixExtension, LaneHazardResidual, MatchLenHazardTable,
-    PromptSelfSuffixAutomaton, SaHazardRegime, SharedPrefixSaCache, SuffixExtension,
-    SuffixHazardEstimator, TreeBranchProposal, TreeVerifyNode, DEFAULT_MAX_QUERY_CONTEXT,
+    query_multi_source_after_dspark_inline_consistent,
+    query_multi_source_with_corpus_inline_consistent, sa_match_len_bucket,
+    trim_extension_at_separator, verify_hybrid_dspark_sa_step, verify_tree_speculation_step,
+    BatchSaQuery, BatchSaSource, FleetCorpusSa, HybridVerifyOutcome, InlineSuffixExtension,
+    LaneHazardResidual, MatchLenHazardTable, PromptSelfSuffixAutomaton, SaHazardRegime,
+    SharedPrefixSaCache, SuffixExtension, SuffixHazardEstimator, TreeBranchProposal,
+    TreeVerifyNode, DEFAULT_FLEET_CORPUS_MAX_TOKENS, DEFAULT_MAX_QUERY_CONTEXT,
     DEFAULT_MAX_WINDOW_TOKENS, DEFAULT_MIN_MATCH_LEN, DEFAULT_SHARED_HEAD_PREFIX_TOKENS,
     DEFAULT_SHARED_PREFIX_SA_ENTRIES, DEFAULT_SHARED_PREFIX_SA_MAX_BYTES,
-    DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, HEAD_FALLBACK_MATCH_LEN, MAX_INLINE_SUFFIX_EXT,
+    DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, FLEET_CORPUS_SEPARATOR, FLEET_FALLBACK_MATCH_LEN,
+    FLEET_MIN_INGEST_TOKENS, FLEET_MIN_MATCH_LEN, HEAD_FALLBACK_MATCH_LEN, MAX_INLINE_SUFFIX_EXT,
     SA_HAZARD_REGIMES, SA_IMMEDIATE_RECENCY_TOKENS, SA_MATCH_LEN_BUCKETS, SUFFIX_AGREE_SINGLE,
 };
 pub use tokenizer::{AddedToken, DeclaredControl, Tokenizer};
 pub use trust::{TrustEntry, TrustRoot, TRUST_ROOT_SCHEMA};
 pub use vision::{
-    preprocess as preprocess_image, preprocess_gemma4, preprocess_row_major, preprocess_siglip,
-    row_major_geometry, Gemma4, ImagePositions, RowMajorGeometry, RowMajorTokens, Siglip,
-    VisionInputs, ROW_MAJOR_FLOATS,
+    preprocess as preprocess_image, preprocess_row_major, row_major_geometry, ImagePositions,
+    RowMajorGeometry, RowMajorTokens, VisionInputs, ROW_MAJOR_FLOATS,
 };
 pub use vmm::{parse_vmm, VmmAlloc, VmmMap, VmmPlan};

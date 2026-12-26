@@ -27,7 +27,7 @@ fn make_turn_prefix(sys_hash: u64, sys_bytes: u32, turns: &[(u64, u32)]) -> Cont
     cp
 }
 
-/// Live `omp` swarm pathology (`c141774`, `agent-swarm-006` / `agent-swarm-015`):
+/// Live swarm pathology (`worker-006` / `worker-015`):
 /// a single cell sends ONE `X-Session-Id` across its main agent (`tools=11`),
 /// 3 concurrent subagents (`tools=9`), and short title calls (`tools=0`).
 ///
@@ -170,12 +170,14 @@ fn shared_session_header_main_and_subagents_stay_pinned_in_wide_mode() {
             prefix_hash: cell_session,
             content_prefixes: main_t3,
             estimated_pages: 130,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: cell_session,
             content_prefixes: sub_c_t4,
             estimated_pages: 140,
+            interactive: false,
             owner: None,
         },
     ];
@@ -285,6 +287,7 @@ fn shared_session_header_main_and_subagents_stay_pinned_in_narrow_mode() {
                 &[(0xD301, 2_000), (0xD302, 10_000), (0xD303, 8_000)],
             ),
             estimated_pages: 75,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
@@ -295,6 +298,7 @@ fn shared_session_header_main_and_subagents_stay_pinned_in_narrow_mode() {
                 &[(0xC001, 4_000), (0xC002, 9_000)],
             ),
             estimated_pages: 95,
+            interactive: false,
             owner: None,
         },
     ];
@@ -321,6 +325,7 @@ fn identical_concurrent_prompts_with_shared_header_still_spread_across_ranks() {
             prefix_hash: shared_hdr,
             content_prefixes: identical_prompt,
             estimated_pages: 40,
+            interactive: false,
             owner: None,
         })
         .collect();
@@ -477,7 +482,7 @@ fn saturated_fleet_grants_affinity_slack_to_returning_multiplexed_subagent() {
     assert_router_invariants(&router);
 }
 
-/// Stress-run `c149653` reproduction (`worker-068`/`-069`/`-072`/`-107`):
+/// Stress-run reproduction (`worker-068`/`-069`/`-072`/`-107`):
 /// a cell runs a parent and 3–4 forked subagents sharing one `prompt_cache_key`,
 /// all carrying 100k–232k tokens warm on Card 1.
 ///
@@ -682,12 +687,14 @@ fn c149653_same_batch_forks_near_bucket_and_hard_cap_stay_on_warm_card_while_ide
             prefix_hash: cell_key,
             content_prefixes: parent_t2,
             estimated_pages: 1_820,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: cell_key,
             content_prefixes: fork_t2,
             estimated_pages: 1_545,
+            interactive: false,
             owner: None,
         },
     ];
@@ -720,12 +727,14 @@ fn c149653_same_batch_forks_near_bucket_and_hard_cap_stay_on_warm_card_while_ide
             prefix_hash: burst_key,
             content_prefixes: exact,
             estimated_pages: 450,
+            interactive: false,
             owner: None,
         },
         DpLaneBid {
             prefix_hash: burst_key,
             content_prefixes: exact,
             estimated_pages: 450,
+            interactive: false,
             owner: None,
         },
     ];

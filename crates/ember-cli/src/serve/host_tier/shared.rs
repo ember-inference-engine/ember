@@ -460,7 +460,8 @@ pub(super) struct SharedHostEntry {
     pub(super) backing_key: BackingStoreKey,
     pub(super) pages_kind: RecordPages,
     pub(super) image: Arc<HostImage>,
-    pub(super) tokens: Arc<[u32]>,
+    pub(super) tokens: crate::prefix_cache::PrefixTokens,
+    pub(super) chain: Option<Arc<crate::session_cache::BlockChain>>,
     pub(super) render: RenderIdentity,
     pub(super) namespace: Option<crate::prefix_cache::CacheNamespace>,
     pub(super) arm: StateArm,
@@ -500,7 +501,8 @@ impl SharedHostEntry {
             backing_key,
             pages_kind: record.pages_kind,
             image: Arc::clone(&record.image),
-            tokens: Arc::from(record.meta.key.prefix.tokens.as_slice()),
+            tokens: record.meta.key.prefix.tokens.clone(),
+            chain: record.meta.chain.clone(),
             render: record.meta.key.prefix.render,
             namespace: record.meta.key.namespace.clone(),
             arm: record.meta.arm,
@@ -523,14 +525,29 @@ impl SharedHostEntry {
     /// Materialize a rank-local stripped [`CachedPrefix`] rebound to `boot`'s
     /// local mapped-weights key and [`BlockChain`] domain digest so resident
     /// admission eligibility and block-hash prefilters match on the importing rank.
+    ///
+    /// Shares the underlying [`crate::prefix_cache::PrefixTokens`] `Arc` with
+    /// zero token buffer copies, and reuses the published `Arc<BlockChain>`
+    /// directly whenever `(block_tokens, domain_digest, token_len)` match.
     pub(super) fn rebind_meta(&self, boot: &PrefixBoot, page_tokens: usize) -> CachedPrefix {
-        let mut key = boot.key(self.tokens.to_vec(), self.render);
+        let mut key = boot.key_with_salt_tokens(self.tokens.clone(), self.render, None);
         key.namespace = self.namespace.clone();
-        let chain = Some(Arc::new(crate::session_cache::BlockChain::new(
-            page_tokens.max(1),
-            key.domain_digest(),
-            &key.prefix.tokens,
-        )));
+        let block_tokens = page_tokens.max(1);
+        let domain = key.domain_digest();
+        let chain = match self.chain.as_ref() {
+            Some(existing)
+                if existing.block_tokens() == block_tokens
+                    && existing.domain() == domain
+                    && existing.tokens() == key.prefix.tokens.len() =>
+            {
+                Some(Arc::clone(existing))
+            }
+            _ => Some(Arc::new(crate::session_cache::BlockChain::new(
+                block_tokens,
+                domain,
+                &key.prefix.tokens,
+            ))),
+        };
         let link = self.in_chain.then_some(ChainLink {
             parent: None,
             reply: self.reply,
@@ -573,6 +590,133 @@ pub(super) struct PeerCandidate {
     pub(super) shared_id: u64,
     pub(super) meta: CachedPrefix,
     pub(super) entry: Arc<SharedHostEntry>,
+}
+
+const PEER_VALIDATOR_CACHE_LIMIT: usize = 16;
+
+/// Per-sync validator for incoming [`SharedHostEntry`] records.
+///
+/// Rejects foreign namespaces and mismatched KV/state geometry in O(1) with
+/// zero allocations before touching SHA-256, and memoizes both
+/// `PrefixBoot::world_domain_digest(render)` and
+/// `BackingStoreKey::for_checkpoint(render, arm, namespace)` across the sync
+/// batch so repeated peers sharing `(render, arm, namespace)` perform zero
+/// redundant SHA-256 hashes or `PackageIdentity` allocations.
+pub(super) struct PeerEntryValidator<'a> {
+    boot: &'a PrefixBoot,
+    raw_page_tokens: usize,
+    page_tokens: usize,
+    row_bytes: usize,
+    kv_planes: &'a [KvPlane],
+    world_domains: Vec<(RenderIdentity, [u8; 32])>,
+    expected_keys: Vec<(
+        RenderIdentity,
+        StateArm,
+        Option<crate::prefix_cache::CacheNamespace>,
+        BackingStoreKey,
+    )>,
+    next_world_evict: usize,
+    next_key_evict: usize,
+}
+
+impl<'a> PeerEntryValidator<'a> {
+    pub(super) fn new(
+        boot: &'a PrefixBoot,
+        raw_page_tokens: usize,
+        row_bytes: usize,
+        kv_planes: &'a [KvPlane],
+    ) -> Self {
+        Self {
+            boot,
+            raw_page_tokens,
+            page_tokens: raw_page_tokens.max(1),
+            row_bytes,
+            kv_planes,
+            world_domains: Vec::new(),
+            expected_keys: Vec::new(),
+            next_world_evict: 0,
+            next_key_evict: 0,
+        }
+    }
+
+    fn world_domain_digest(&mut self, render: RenderIdentity) -> [u8; 32] {
+        if let Some(&(_, digest)) = self.world_domains.iter().find(|&&(r, _)| r == render) {
+            return digest;
+        }
+        let digest = self.boot.world_domain_digest(render);
+        if self.world_domains.len() < PEER_VALIDATOR_CACHE_LIMIT {
+            self.world_domains.push((render, digest));
+        } else {
+            self.world_domains[self.next_world_evict] = (render, digest);
+            self.next_world_evict = (self.next_world_evict + 1) % PEER_VALIDATOR_CACHE_LIMIT;
+        }
+        digest
+    }
+
+    fn expected_backing_key(
+        &mut self,
+        render: RenderIdentity,
+        arm: StateArm,
+        namespace: Option<&crate::prefix_cache::CacheNamespace>,
+    ) -> BackingStoreKey {
+        let ns_str = namespace.map(crate::prefix_cache::CacheNamespace::as_str);
+        if let Some(&(_, _, _, key)) = self.expected_keys.iter().find(|(r, a, cached_ns, _)| {
+            *r == render
+                && *a == arm
+                && cached_ns
+                    .as_ref()
+                    .map(crate::prefix_cache::CacheNamespace::as_str)
+                    == ns_str
+        }) {
+            return key;
+        }
+        let world_domain = self.world_domain_digest(render);
+        let key = BackingStoreKey::for_checkpoint(
+            world_domain,
+            arm,
+            self.raw_page_tokens,
+            self.kv_planes.iter().map(|plane| plane.page_bytes),
+            self.row_bytes,
+            ns_str,
+        );
+        let entry = (render, arm, namespace.cloned(), key);
+        if self.expected_keys.len() < PEER_VALIDATOR_CACHE_LIMIT {
+            self.expected_keys.push(entry);
+        } else {
+            self.expected_keys[self.next_key_evict] = entry;
+            self.next_key_evict = (self.next_key_evict + 1) % PEER_VALIDATOR_CACHE_LIMIT;
+        }
+        key
+    }
+
+    pub(super) fn is_valid(&mut self, entry: &SharedHostEntry) -> bool {
+        if !self.boot.accepts_entry_namespace(entry.namespace.as_ref()) {
+            return false;
+        }
+        if entry.image.page_tokens() as usize != self.page_tokens
+            || entry.image.row_bytes() != self.row_bytes
+        {
+            return false;
+        }
+        let total_pages = entry.tokens.len() / self.page_tokens;
+        if entry.page_count < total_pages
+            || Some(entry.image.pages()) != entry.pages_kind.expected_image_pages(total_pages)
+        {
+            return false;
+        }
+        let plane_widths = entry.image.plane_widths();
+        if plane_widths.len() != self.kv_planes.len()
+            || !plane_widths
+                .iter()
+                .zip(self.kv_planes)
+                .all(|(width, plane)| *width == plane.page_bytes)
+        {
+            return false;
+        }
+        let expected_key =
+            self.expected_backing_key(entry.render, entry.arm, entry.namespace.as_ref());
+        entry.backing_key.matches(&expected_key)
+    }
 }
 
 const SLAB_NONE: u32 = u32::MAX;
@@ -1557,6 +1701,14 @@ impl SharedHostTier {
             .map(InflightBucket::len)
             .sum()
     }
+
+    #[cfg(test)]
+    pub(super) fn test_claim_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_claim_id
+    }
 }
 
 struct WorldSharedSlot {
@@ -1751,7 +1903,7 @@ mod shared_tests {
         assert_eq!(prior[0].session, full.session);
         assert_eq!(new.session, delta.session);
         assert!(Arc::ptr_eq(&new.image, &all));
-        assert!(Arc::ptr_eq(&new.tokens, &prior[0].tokens));
+        assert!(new.tokens.shares_backing_with(&prior[0].tokens));
         let PeerSyncDelta::Full { entries, .. } = shared.snapshot_peers_since(99, 0) else {
             panic!("expected full snapshot");
         };
@@ -2652,5 +2804,326 @@ mod shared_tests {
             let got_order: Vec<u64> = entries.iter().map(|e| e.shared_id).collect();
             assert_eq!(got_order, oracle.full_peers(owner));
         }
+    }
+
+    fn make_test_boot(weights_seed: u8, namespace: &str) -> PrefixBoot {
+        PrefixBoot {
+            content_id: Some(crate::prefix_cache::ContentDigest::new([0x11; 32])),
+            content_origin: Some(crate::serve::ContentOrigin::Declared),
+            weights: Some(crate::prefix_cache::ContentDigest::new([weights_seed; 32])),
+            tokenizer: Some(crate::prefix_cache::ContentDigest::new([0x33; 32])),
+            namespace: namespace.to_string(),
+            mode: crate::prefix_cache::ContinuationMode::Ordinary,
+            context: crate::prefix_cache::ContextGeometry {
+                context_tokens: 4096,
+                page_tokens: 16,
+            },
+            adapter: crate::prefix_cache::AdapterIdentity::Base,
+            engram: crate::prefix_cache::EngramIdentity::Legacy,
+            capacity_pages: Some(64),
+            page_bytes: 65_536,
+        }
+    }
+
+    #[test]
+    fn shared_entry_rebind_shares_prefix_tokens_and_reuses_matching_block_chain() {
+        let page_tokens = 16usize;
+        let render = RenderIdentity {
+            style: 1,
+            thinking: true,
+        };
+        let boot_a = make_test_boot(0x22, "shared-ns");
+        let boot_same = make_test_boot(0x22, "shared-ns");
+        let boot_other_weights = make_test_boot(0x44, "shared-ns");
+        let salt = crate::prefix_cache::CacheSalt::from_raw("tenant-alpha").expect("salt");
+        let tokens_arc = Arc::new((0u32..64).collect::<Vec<u32>>());
+        let prefix_tokens =
+            crate::prefix_cache::PrefixTokens::from_arc_prefix(Arc::clone(&tokens_arc), 64);
+
+        let key = boot_a.key_with_salt_tokens(prefix_tokens, render, Some(salt));
+        let orig_chain = Arc::new(crate::session_cache::BlockChain::new(
+            page_tokens,
+            key.domain_digest(),
+            &key.prefix.tokens,
+        ));
+        let img = Arc::new(
+            HostImage::test_payload(vec![0x5A; 4 * 64 + 32], vec![64], page_tokens as u32, 32)
+                .expect("test host image"),
+        );
+        let bk = BackingStoreKey::for_checkpoint(
+            boot_a.world_domain_digest(render),
+            StateArm::Speculative,
+            page_tokens,
+            [64u64].into_iter(),
+            32,
+            key.namespace.as_ref().map(|ns| ns.as_str()),
+        );
+        let origin = make_bench_origin(42);
+        let mut record = HostRecord {
+            id: 1,
+            origin,
+            meta: CachedPrefix {
+                key,
+                slot: 0,
+                page_base: 0,
+                pages: Vec::new(),
+                lease: None,
+                stored_pages: 4,
+                page_count: 4,
+                snapshot_pages: 0..0,
+                in_use: false,
+                shared_readers: 0,
+                row_reuse_inflight: false,
+                poisoned: false,
+                host_origin: Some(origin),
+                writer: None,
+                seq: 1,
+                last_used: 1,
+                last_active_ms: 0,
+                arm: StateArm::Speculative,
+                chain: Some(Arc::clone(&orig_chain)),
+                link: None,
+            },
+            image: img,
+            pages_kind: RecordPages::Full,
+            backing_key: Some(bk),
+            peer_sourced: false,
+            session: None,
+        };
+
+        let shared_entry = SharedHostEntry::from_record(7, &record, bk);
+        assert!(shared_entry.tokens.shares_arc(&tokens_arc));
+        assert!(shared_entry
+            .tokens
+            .shares_backing_with(&record.meta.key.prefix.tokens));
+
+        // Identical domain + page_tokens: zero token copy AND zero BlockChain rehash.
+        let rebound_same = shared_entry.rebind_meta(&boot_same, page_tokens);
+        assert!(rebound_same.key.prefix.tokens.shares_arc(&tokens_arc));
+        assert_eq!(rebound_same.key.namespace, record.meta.key.namespace);
+        let same_chain = rebound_same.chain.as_ref().expect("chain present");
+        assert!(Arc::ptr_eq(same_chain, &orig_chain));
+
+        // Different rank mapped-weights digest: zero token copy, rebuilt domain-bound BlockChain.
+        let rebound_other = shared_entry.rebind_meta(&boot_other_weights, page_tokens);
+        assert!(rebound_other.key.prefix.tokens.shares_arc(&tokens_arc));
+        assert_eq!(rebound_other.key.namespace, record.meta.key.namespace);
+        let other_chain = rebound_other.chain.as_ref().expect("chain present");
+        assert!(!Arc::ptr_eq(other_chain, &orig_chain));
+        let expected_other = crate::session_cache::BlockChain::new(
+            page_tokens,
+            rebound_other.key.domain_digest(),
+            &rebound_other.key.prefix.tokens,
+        );
+        assert_eq!(other_chain.domain(), rebound_other.key.domain_digest());
+        assert_eq!(other_chain.as_ref(), &expected_other);
+
+        // Different page_tokens forces rebuild even on matching weights.
+        let rebound_width = shared_entry.rebind_meta(&boot_same, 8);
+        assert!(rebound_width.key.prefix.tokens.shares_arc(&tokens_arc));
+        let width_chain = rebound_width.chain.as_ref().expect("chain present");
+        assert!(!Arc::ptr_eq(width_chain, &orig_chain));
+        assert_eq!(width_chain.block_tokens(), 8);
+
+        // Missing published chain falls back cleanly while still sharing PrefixTokens.
+        record.meta.chain = None;
+        let no_chain_entry = SharedHostEntry::from_record(8, &record, bk);
+        let rebound_none = no_chain_entry.rebind_meta(&boot_same, page_tokens);
+        assert!(rebound_none.key.prefix.tokens.shares_arc(&tokens_arc));
+        assert_eq!(
+            rebound_none.chain.as_deref(),
+            Some(orig_chain.as_ref()),
+            "fallback BlockChain must match precomputed chain exactly"
+        );
+    }
+
+    #[test]
+    fn peer_entry_validator_matches_exact_policy_across_memoized_batches_and_rejections() {
+        let page_tokens = 16usize;
+        let row_bytes = 32usize;
+        let planes = [
+            KvPlane {
+                va: 0x1000,
+                page_bytes: 64,
+                pages: 16,
+                vmm_vram_bytes: 0,
+                vmm_host_chunk_bytes: 0,
+            },
+            KvPlane {
+                va: 0x2000,
+                page_bytes: 128,
+                pages: 16,
+                vmm_vram_bytes: 0,
+                vmm_host_chunk_bytes: 0,
+            },
+        ];
+        let boot = make_test_boot(0x22, "shared-ns");
+        let img_full = Arc::new(
+            HostImage::test_payload(
+                vec![0x5A; 2 * (64 + 128) + row_bytes],
+                vec![64, 128],
+                page_tokens as u32,
+                row_bytes,
+            )
+            .expect("full image"),
+        );
+
+        let make_entry = |render: RenderIdentity,
+                          arm: StateArm,
+                          ns: Option<crate::prefix_cache::CacheNamespace>,
+                          bk: BackingStoreKey,
+                          img: Arc<HostImage>,
+                          pages_kind: RecordPages,
+                          page_count: usize| {
+            SharedHostEntry {
+                shared_id: 1,
+                origin: make_bench_origin(1),
+                backing_key: bk,
+                pages_kind,
+                image: img,
+                tokens: vec![1u32; 32].into(),
+                chain: None,
+                render,
+                namespace: ns,
+                arm,
+                reply: false,
+                stored_pages: 2,
+                page_count,
+                writer: None,
+                last_used: 1,
+                last_active_ms: 0,
+                in_chain: false,
+                stored_alloc: 0,
+                stored_turns: 0,
+                had_child: false,
+                shared_or_forked: false,
+                reused: false,
+                session: None,
+            }
+        };
+
+        let mut validator = PeerEntryValidator::new(&boot, page_tokens, row_bytes, &planes);
+
+        // Exercise > PEER_VALIDATOR_CACHE_LIMIT distinct (render, arm, salt) triples
+        // plus repeated cache hits so eviction and memoization are both verified.
+        let mut valid_entries = Vec::new();
+        for i in 0..20usize {
+            let render = RenderIdentity {
+                style: (i % 2) as u32,
+                thinking: (i % 4) >= 2,
+            };
+            let arm = if i % 3 == 0 {
+                StateArm::Dense
+            } else {
+                StateArm::Speculative
+            };
+            let salt = (i > 0).then(|| {
+                crate::prefix_cache::CacheSalt::from_raw(&format!("tenant-{i}")).expect("salt")
+            });
+            let ns = crate::prefix_cache::CacheNamespace::new(
+                crate::prefix_cache::CacheNamespace::with_cache_salt(&boot.namespace, salt),
+            );
+            let bk = BackingStoreKey::for_checkpoint(
+                boot.world_domain_digest(render),
+                arm,
+                page_tokens,
+                planes.iter().map(|p| p.page_bytes),
+                row_bytes,
+                Some(ns.as_str()),
+            );
+            valid_entries.push(make_entry(
+                render,
+                arm,
+                Some(ns),
+                bk,
+                Arc::clone(&img_full),
+                RecordPages::Full,
+                2,
+            ));
+        }
+        for pass in 0..2 {
+            for (i, entry) in valid_entries.iter().enumerate() {
+                assert!(
+                    validator.is_valid(entry),
+                    "valid entry {i} rejected on pass {pass}"
+                );
+            }
+        }
+        assert!(validator.world_domains.len() <= PEER_VALIDATOR_CACHE_LIMIT);
+        assert!(validator.expected_keys.len() <= PEER_VALIDATOR_CACHE_LIMIT);
+
+        let base = &valid_entries[0];
+
+        // Missing namespace, foreign namespace, and forged salt are rejected.
+        let mut missing_ns = base.clone();
+        missing_ns.namespace = None;
+        assert!(!validator.is_valid(&missing_ns));
+
+        let mut foreign_ns = base.clone();
+        foreign_ns.namespace = Some(crate::prefix_cache::CacheNamespace::new("other-ns"));
+        assert!(!validator.is_valid(&foreign_ns));
+
+        let mut forged_ns = base.clone();
+        forged_ns.namespace = Some(crate::prefix_cache::CacheNamespace::new(
+            "shared-ns#salt:not-64-hex",
+        ));
+        assert!(!validator.is_valid(&forged_ns));
+
+        // Mismatched arm (wrong backing key) is rejected even after caching the valid arm.
+        let mut wrong_arm = base.clone();
+        wrong_arm.arm = StateArm::Speculative;
+        assert!(!validator.is_valid(&wrong_arm));
+
+        // Wrong page_count / image pages / row_bytes / page_tokens / plane_widths are rejected.
+        let mut short_page_count = base.clone();
+        short_page_count.page_count = 1;
+        assert!(!validator.is_valid(&short_page_count));
+
+        let mut wrong_kind = base.clone();
+        wrong_kind.pages_kind = RecordPages::Delta {
+            base_span: 16,
+            base_pages: 1,
+            base_origin: make_bench_origin(99),
+        };
+        assert!(!validator.is_valid(&wrong_kind));
+
+        let img_wrong_row = Arc::new(
+            HostImage::test_payload(
+                vec![0x5A; 2 * (64 + 128) + 64],
+                vec![64, 128],
+                page_tokens as u32,
+                64,
+            )
+            .expect("wrong row image"),
+        );
+        let mut wrong_row = base.clone();
+        wrong_row.image = img_wrong_row;
+        assert!(!validator.is_valid(&wrong_row));
+
+        let img_wrong_widths = Arc::new(
+            HostImage::test_payload(
+                vec![0x5A; 2 * (64 + 256) + row_bytes],
+                vec![64, 256],
+                page_tokens as u32,
+                row_bytes,
+            )
+            .expect("wrong width image"),
+        );
+        let mut wrong_widths = base.clone();
+        wrong_widths.image = img_wrong_widths;
+        assert!(!validator.is_valid(&wrong_widths));
+
+        let img_wrong_pt = Arc::new(
+            HostImage::test_payload(
+                vec![0x5A; 2 * (64 + 128) + row_bytes],
+                vec![64, 128],
+                8,
+                row_bytes,
+            )
+            .expect("wrong page_tokens image"),
+        );
+        let mut wrong_pt = base.clone();
+        wrong_pt.image = img_wrong_pt;
+        assert!(!validator.is_valid(&wrong_pt));
     }
 }

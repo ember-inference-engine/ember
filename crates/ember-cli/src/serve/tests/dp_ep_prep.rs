@@ -1196,3 +1196,126 @@ fn dp_ep_front_claim_inflight_and_worker_precomputes_local_chain() {
     assert_eq!(chain.domain(), expected_domain);
     assert_eq!(chain.tokens(), lane.input.ids.len());
 }
+
+#[test]
+fn dp_ep_pre_prep_refuses_inverted_exact_schema_bounds_across_surfaces() {
+    let world = make_dp_ep_world();
+    let (mut serving, _) = agent_conformance::trace_serving_at_dsv41(128);
+    serving.world = true;
+    serving.test_world = Some(Arc::clone(&world));
+    serving.prompt_tokens = world.prompt_tokens();
+    serving.dp_ep_pre_prep_active = true;
+    let words = serving.tokenizer.id_bound().div_ceil(32);
+    let eng = ember_core::grammar::GrammarEngine::from_tokenizer(&serving.tokenizer, &[1], words)
+        .expect("dsv41 grammar engine");
+    let mut masks = crate::serve::mtp::packed_mask::PackedMasks::new(
+        crate::packed_mask_contract::Layout {
+            drafts_va: 0x1000_0000,
+            mask_va: 0x2000_0000,
+            batch: 4,
+            depth: 1,
+            width: 2,
+            words,
+        },
+        Arc::clone(&serving.tokenizer),
+    )
+    .expect("packed masks");
+    masks.attach_grammar_engine(eng);
+    serving.packed_masks = Some(masks);
+    serving.mtp_catalog = Some(crate::serve::tests::mtp_seam_catalog());
+    serving.mtp = true;
+    serving.contract = true;
+
+    // Seed a continuation so we also cover continuation-delta chat schema bounds.
+    let scope = crate::serve::files::scope("");
+    let created = serving
+        .continuations
+        .create_or_append(
+            &serde_json::json!({
+                "messages": [{"role": "user", "content": "prior turn"}]
+            }),
+            None,
+            &scope,
+            "",
+            0,
+            |_, _, _, _, _| crate::serve::continuations::PinBasis {
+                token_count: 0,
+                pin_keys: Vec::new(),
+            },
+        )
+        .expect("create continuation");
+    let cont_id = created["id"].as_str().expect("continuation id").to_string();
+
+    let env = serving.batch_prep_env(Arc::new(AtomicBool::new(false)));
+
+    let bad_messages_body = br#"{"model":"deepseek-v4.1","max_tokens":32,"messages":[{"role":"user","content":"return json"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"x":{"type":"number","minimum":1000000000000000000001,"maximum":1000000000000000000000}}}}}}"#;
+    let bad_responses_tools_body = br#"{"model":"deepseek-v4.1","max_output_tokens":32,"input":"call calc","tools":[{"type":"function","name":"calc","parameters":{"type":"object","properties":{"x":{"type":"number","minimum":1000000000000000000001,"maximum":1000000000000000000000}}}}]}"#;
+    let bad_cont_rf_body = format!(
+        "{{\"model\":\"deepseek-v4.1\",\"continuation_id\":\"{cont_id}\",\"messages\":[{{\"role\":\"user\",\"content\":\"delta json\"}}],\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"s\",\"schema\":{{\"type\":\"object\",\"properties\":{{\"x\":{{\"type\":\"number\",\"minimum\":1000000000000000000001,\"maximum\":1000000000000000000000}}}}}}}}}},\"max_tokens\":32}}"
+    );
+    let bad_cont_tools_body = format!(
+        "{{\"model\":\"deepseek-v4.1\",\"continuation_id\":\"{cont_id}\",\"messages\":[{{\"role\":\"user\",\"content\":\"delta\"}}],\"tools\":[{{\"type\":\"function\",\"function\":{{\"name\":\"calc\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"x\":{{\"type\":\"number\",\"minimum\":1000000000000000000001,\"maximum\":1000000000000000000000}}}}}}}}}}],\"max_tokens\":32}}"
+    );
+
+    let cases: [(&str, &str, &[u8]); 4] = [
+        (
+            "/v1/messages",
+            "X-Ember-Request-Stamp: 9.b001\r\nanthropic-version: 2023-06-01\r\n",
+            bad_messages_body.as_slice(),
+        ),
+        (
+            "/v1/responses",
+            "X-Ember-Request-Stamp: 9.b002\r\n",
+            bad_responses_tools_body.as_slice(),
+        ),
+        (
+            "/v1/chat/completions",
+            "X-Ember-Request-Stamp: 9.b003\r\n",
+            bad_cont_rf_body.as_bytes(),
+        ),
+        (
+            "/v1/chat/completions",
+            "X-Ember-Request-Stamp: 9.b004\r\n",
+            bad_cont_tools_body.as_bytes(),
+        ),
+    ];
+
+    for (path, hdr, body) in cases {
+        pre_prepare_dp_ep_batch_lane(&env, &world, "POST", path, body, hdr);
+        let key = (
+            RequestStamp::from_headers(hdr).witness_key().unwrap(),
+            path.to_string(),
+        );
+        assert!(
+            !matches!(
+                world.batch_prep().try_consume_prepared(key, false),
+                crate::rank_group::TryConsumePrepared::Ready(_)
+            ),
+            "{path}: DP-EP pre-prep must not publish a request with inverted exact schema bounds"
+        );
+
+        let (mut conn, mut client) = pair();
+        assert!(
+            prepare_batch_lane(&mut serving, &mut conn, hdr, body, path).is_none(),
+            "{path}: prepare_batch_lane must refuse inverted exact schema bounds"
+        );
+        drop(conn);
+        let reply = drain_socket(&mut client);
+        assert!(
+            reply.contains("400 Bad Request") && reply.contains("#/properties/x/minimum"),
+            "{path}: expected 400 preserving JSON pointer detail, got: {reply}"
+        );
+        if path != "/v1/messages" {
+            assert!(
+                reply.contains("unsupported_schema"),
+                "{path}: expected unsupported_schema code, got: {reply}"
+            );
+        }
+    }
+
+    assert_eq!(
+        serving.raw_body_cache.protocol_stats(),
+        (0, 0, 0),
+        "DP-EP pre-prep must not cache rejected Messages or Responses bodies"
+    );
+}

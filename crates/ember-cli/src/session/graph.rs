@@ -2417,6 +2417,14 @@ fn build_graph_with_attn_inner(
         graph_guard.keep = true;
         Some(built)
     } else {
+        if !retain_template
+            && !built.keep_graph
+            && s.capture.is_none()
+            && !ember_cuda::profiler_safe_enabled()
+            && super::graph_pair::maybe_retain_pair_template(s, exec, &built)
+        {
+            graph_guard.keep = true;
+        }
         None
     };
     Ok((exec, kept_template))

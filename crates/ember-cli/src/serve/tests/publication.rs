@@ -728,6 +728,7 @@ pub(crate) fn replay_serving(with_audio: bool, tokens: &[u32], stopped: bool) ->
         spec_queue: Default::default(),
         pending_page: None,
         wave_ahead: Default::default(),
+        narrow_header_ahead: Default::default(),
         spec_upload_stream: None,
         spec_consumer_event: None,
         spec_upload_event: None,

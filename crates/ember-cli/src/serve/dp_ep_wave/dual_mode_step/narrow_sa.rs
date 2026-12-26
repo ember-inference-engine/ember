@@ -264,11 +264,13 @@ impl Serving {
             if legal_ceil <= prop_width {
                 continue;
             }
-            self.mtp_split_depth.sa_tail.sync_lane(
+            let fleet_scope = self.lane_sa_fleet_scope(live);
+            self.mtp_split_depth.sa_tail.sync_lane_scoped(
                 item.narrow_slot,
                 u64::try_from(sidecar.lane.generation).unwrap_or(0),
                 live.ids.as_ref(),
                 live.out.as_slice(),
+                fleet_scope,
             );
         }
     }
@@ -336,6 +338,17 @@ impl Serving {
             let mask_policy = item.mask.as_deref().map_or(SaMaskPolicy::Unmasked, |m| {
                 m.sa_midpoint_policy(sidecar.lane.text.len())
             });
+            let generation = u64::try_from(sidecar.lane.generation).unwrap_or(0);
+            if mask_policy.allows_sa() {
+                let fleet_scope = self.lane_sa_fleet_scope(live);
+                self.mtp_split_depth.sa_tail.sync_lane_scoped(
+                    item.narrow_slot,
+                    generation,
+                    live.ids.as_ref(),
+                    live.out.as_slice(),
+                    fleet_scope,
+                );
+            }
             let logical_pages = sharded_kv_lanes
                 .get(&item.lane_id)
                 .map_or(live.pages.len(), |st| st.logical_pages);
@@ -344,7 +357,7 @@ impl Serving {
                     row_idx,
                     SaLaneView {
                         slot: item.narrow_slot,
-                        generation: u64::try_from(sidecar.lane.generation).unwrap_or(0),
+                        generation,
                         prompt_ids: live.ids.as_ref(),
                         out_ids: live.out.as_slice(),
                         base_ceiling: stage_meta
@@ -375,6 +388,7 @@ impl Serving {
             |tok| SaTokenClass::classify(tokenizer, tok),
         );
         self.mtp_split_depth.sa_tail.drafts_i32_scratch = raw_drafts;
+        self.sync_sa_tail_memory_metrics();
         Ok(owned_rows)
     }
 
@@ -548,7 +562,7 @@ impl Serving {
         let sa_upload = &mut self.sa_upload;
         let (total_rows, dirty_prefix_bytes) =
             with_narrow_base_ceilings(stage_meta, prop_width, |base_ceilings| {
-                sa_tail.stage_and_upload_narrow_phase2_into(
+                sa_tail.stage_and_upload_narrow_phase2_direct(
                     buffers,
                     merged,
                     base_ceilings,
@@ -558,7 +572,7 @@ impl Serving {
                     ctx.sa_ext_d,
                     owned_slot_gens,
                     updated_limits,
-                    |src, copies| sa_upload.upload(cuda, stream, src, copies),
+                    |max_bytes, pack| sa_upload.upload_packed_with(cuda, stream, max_bytes, pack),
                 )
             })?;
         if let Some(dirty_prefix_bytes) = dirty_prefix_bytes {
@@ -641,6 +655,7 @@ impl Serving {
                 self.metrics.phase.record_sa_tail(stats);
             }
         }
+        self.sync_sa_tail_memory_metrics();
     }
 }
 

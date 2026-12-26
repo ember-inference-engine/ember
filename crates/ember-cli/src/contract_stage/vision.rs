@@ -15,162 +15,20 @@ pub fn image_bounds(pkg: &PackageContracts) -> Result<(u64, u64)> {
 /// The front end a package's image path uses, when it is not the Qwen processor.
 #[derive(Debug, Clone, Copy)]
 pub enum ImageFrontend {
-    /// Gemma 3's fixed-side SigLIP tower (layout 8 in format 4, layout 10 in
-    /// the patched v6 schema).
-    Siglip(ember_core::Siglip),
-    /// Gemma 4's position-aware 16x16-patch tower (layout 9 in format 4,
-    /// layout 11 in the patched v6 schema), whose processor geometry is in
-    /// the package's `f2.f9` or `f2.f11` profile.
-    Gemma4(ember_core::Gemma4),
     /// DeepSeek V4.1 Flash's patch-14 / merge-3 row-major tower (layout 7),
     /// whose resize profile is in `ImageSettings` oneof field 7.
     DeepseekRowMajor(ember_core::contract::DeepseekRowMajorImage),
-    /// A layout with no implemented preprocessor: 2 (Mimo), 3 (DeepSeek V4),
-    /// 4 (Moonvit), 5 (Step), 6 (Radio). Carried instead of `None` so the
-    /// image path refuses by name; `None` means "the Qwen processor", and
-    /// these images must never be preprocessed with it.
+    /// A layout with no implemented preprocessor: 2..=6 and retired Gemma
+    /// layouts 8..=11. Carried instead of `None` so the image path refuses by
+    /// name; `None` means "the Qwen processor", and these images must never be
+    /// preprocessed with it.
     Unsupported { layout: u64 },
 }
 
 /// The front end a package's image path uses, when it is not the Qwen processor.
-///
-/// Layouts 8 and 10 are Gemma's SigLIP tower; 10 is the patched v6 tag and
-/// carries its declared side/patch/sequence profile in `f2.f10`. Layouts 9 and
-/// 11 are Gemma 4, whose profile carries the patch/pool/soft-token numbers;
-/// format 6 spells that profile as `PatchMergeImageSettings` (patch side and
-/// largest patch count; the pooling window is the plan's
-/// `patches_per_feature`) or, in the patched schema, `Gemma4ImageSettings`.
-/// A layout-9/11 package with neither shape fails closed rather than being fed
-/// the Qwen processor's 2x2 merge (which produced 576 image tokens for an
-/// image the checkpoint declares as 256).
 pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
     let model = &pkg.model;
     match model.frontend.image_layout {
-        Some(8) => Ok(Some(ImageFrontend::Siglip(ember_core::Siglip {
-            patches_per_feature: model.vision.patches_per_feature.max(1) as usize,
-            ..ember_core::Siglip::default()
-        }))),
-        Some(10) => {
-            // The patched v6 schema moved SigLIP from oneof field 8 to field
-            // 10 and gave it a declared profile: square side, patch side,
-            // image token and text tokens per image. The reference requires
-            // that profile, so a layout-10 package without one fails closed
-            // instead of being preprocessed at a hard-coded side; a profile
-            // the tower cannot run fails closed too.
-            let Some(s) = pkg.frontend.image.and_then(|i| i.siglip) else {
-                anyhow::bail!(
-                    "layout-10 SigLIP package is missing its f2.f10 profile \
-                     (image_size, patch_size, image_token_id, image_seq_length)"
-                );
-            };
-            let mut g = ember_core::Siglip::default();
-            let side = usize::try_from(s.image_size).unwrap_or(0);
-            let patch = usize::try_from(s.patch).unwrap_or(0);
-            let seq = usize::try_from(s.image_seq_length).unwrap_or(0);
-            if s.image_token_id.is_none() {
-                anyhow::bail!(
-                    "layout-10 SigLIP package is missing its f2.f10 profile image_token_id \
-                     (image_size {side}, patch {patch}, image_seq_length {seq})"
-                );
-            }
-            if side == 0 || patch != g.patch || !side.is_multiple_of(g.patch) || seq == 0 {
-                anyhow::bail!(
-                    "layout-10 SigLIP package declares an unsupported profile \
-                     (image_size {side}, patch {patch}, image_seq_length {seq}); \
-                     the SigLIP tower needs {}-pixel patches, a non-zero side \
-                     divisible by {}, and a non-zero image_seq_length",
-                    g.patch,
-                    g.patch
-                );
-            }
-            let side_pixels = side
-                .checked_mul(side)
-                .filter(|pixels| *pixels <= 64 * 1024 * 1024);
-            if side_pixels.is_none() {
-                anyhow::bail!(
-                    "layout-10 SigLIP package declares an unsupported profile \
-                     (image_size {side} exceeds the 64 Mi-pixel staging bound)"
-                );
-            }
-            let grid = side / g.patch;
-            let patches = grid * grid;
-            if !patches.is_multiple_of(seq) {
-                anyhow::bail!(
-                    "layout-10 SigLIP image_seq_length {seq} does not divide the \
-                     {patches}-patch grid"
-                );
-            }
-            g.side = side;
-            g.patches_per_feature = (patches / seq).max(1);
-            Ok(Some(ImageFrontend::Siglip(g)))
-        }
-        Some(9) | Some(11) => {
-            // The profile lives in the ImageSettings wrapper (`ModelIndex.f8`
-            // in format 6, `Info.f8` in format 4), not in the ModelContract
-            // frontend block, which carries only the layout tag and the image
-            // token. Read the same tail as the stop ids.
-            // Layout 9 is the pre-v6 local tag (field 9 profile); the patched
-            // v6 reader moved Gemma 4 to layout/preparation 11 and oneof field
-            // 11. Format 6's field 9 is either the pinned upstream
-            // `PatchMergeImageSettings` (patch 14, pixel bounds, CLIP-style
-            // normalisation) or the local flarepack Gemma 4 dialect (patch 16,
-            // field 2 = patch area); both are validated at the contract site.
-            if let Some(p) = pkg.frontend.image.and_then(|i| i.patch_merge) {
-                p.validate().map_err(anyhow::Error::msg)?;
-            }
-            if let Some(p) = pkg.frontend.image.and_then(|i| i.gemma4_v6) {
-                p.validate().map_err(anyhow::Error::msg)?;
-            }
-            let from_f8 = pkg.frontend.image.and_then(|i| {
-                if let Some(g) = i.gemma4 {
-                    if g.patch == 0 || g.pool == 0 || g.max_soft_tokens == 0 {
-                        return None;
-                    }
-                    return Some(ember_core::Gemma4 {
-                        patch: g.patch as usize,
-                        pool: g.pool as usize,
-                        max_soft_tokens: g.max_soft_tokens as usize,
-                    });
-                }
-                if let Some(p) = i.gemma4_v6 {
-                    return ember_core::Gemma4::from_patch_merge(
-                        u64::from(p.patch_size),
-                        p.max_patches,
-                        model.vision.patches_per_feature,
-                    );
-                }
-                let p = i.patch_merge?;
-                ember_core::Gemma4::from_patch_merge(
-                    u64::from(p.patch_size),
-                    p.max_patches(),
-                    model.vision.patches_per_feature,
-                )
-            });
-            let from_contract = {
-                // Keep the ModelContract path as a fallback for a package whose
-                // frontend block happens to carry the profile too.
-                let f = &model.frontend;
-                match (f.image_patch, f.image_pool, f.image_soft_tokens) {
-                    (Some(patch), Some(pool), Some(soft)) if patch > 0 && pool > 0 && soft > 0 => {
-                        Some(ember_core::Gemma4 {
-                            patch: patch as usize,
-                            pool: pool as usize,
-                            max_soft_tokens: soft as usize,
-                        })
-                    }
-                    _ => None,
-                }
-            };
-            let Some(g) = from_f8.or(from_contract) else {
-                anyhow::bail!(
-                    "Gemma 4 package (layout 9 or 11) is missing its image \
-                     profile (legacy f2.f9.1/.2/.3, v6 f2.f11.1/.2/.3, or the \
-                     v6 PatchMergeImageSettings plus \
-                     VisionCapacity.patches_per_feature)"
-                );
-            };
-            Ok(Some(ImageFrontend::Gemma4(g)))
-        }
         // Layout 7 is DeepSeek V4.1 Flash's row-major tower
         // (`DEEPSEEK_ROW_MAJOR_IMAGE_LAYOUT` in the upstream proto and the
         // ignition DSV41 recipe): patch 14, 3x3 downsample, min 295,936
@@ -227,13 +85,11 @@ pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
             }
             Ok(Some(ImageFrontend::DeepseekRowMajor(profile)))
         }
-        // Layout 3 is the older DeepSeek V4 profile (patch 14, 8:1 width
-        // clamp, 381-token budget), not the V4.1 row-major layout. Layouts
-        // 2/4/5/6 have no ember processor either. Routing any of them to
-        // `None` (the Qwen 2x2 processor) would silently produce another
-        // tower's patches, so they refuse by name. Text-only serving is
-        // unaffected.
-        Some(layout @ 2..=6) => Ok(Some(ImageFrontend::Unsupported { layout })),
+        // Layouts 2..=6 and retired Gemma layouts 8..=11 have no Ember
+        // preprocessor. Routing any of them to `None` (the Qwen 2x2 processor)
+        // would silently produce another tower's patches, so they fail closed
+        // by name. Text-only serving is unaffected.
+        Some(layout @ (2..=6 | 8..=11)) => Ok(Some(ImageFrontend::Unsupported { layout })),
         _ => Ok(None),
     }
 }
@@ -245,6 +101,7 @@ pub fn image_geometry(pkg: &PackageContracts) -> Result<Option<ImageFrontend>> {
 /// smaller than the image: the largest bucket cannot hold it, and staging its
 /// rows into that graph's declared capacity would run a launch the graph does
 /// not cover.
+#[cfg(test)]
 #[must_use]
 pub fn vision_capacity(pkg: &PackageContracts, patches: u32) -> Option<usize> {
     pkg.model
@@ -267,15 +124,6 @@ pub fn preprocess_image(
     bounds: (u64, u64),
 ) -> Result<ember_core::VisionInputs> {
     match frontend {
-        Some(ImageFrontend::Siglip(g)) => Ok(ember_core::preprocess_siglip(rgb, width, height, g)?),
-        Some(ImageFrontend::Gemma4(g)) => {
-            g.validate().map_err(anyhow::Error::msg)?;
-            let patches = g.patches(width, height) as u32;
-            let capacity = vision_capacity(pkg, patches).unwrap_or(patches as usize);
-            Ok(ember_core::preprocess_gemma4(
-                rgb, width, height, g, capacity,
-            )?)
-        }
         Some(ImageFrontend::DeepseekRowMajor(profile)) => {
             let span = pkg
                 .model
@@ -315,10 +163,10 @@ pub fn preprocess_image(
     }
 }
 
-/// A package whose image layout ember has no preprocessor for (3 DeepSeek
-/// row-major, 7 Radio). The refusal is typed so the HTTP surface can name it
-/// instead of answering 500; the image never reaches the Qwen processor,
-/// which would silently produce a different tower's patches.
+/// A package whose image layout ember has no preprocessor for (layouts 2..=6
+/// and retired Gemma layouts 8..=11). The refusal is typed so the HTTP surface
+/// can name it instead of answering 500; the image never reaches the Qwen
+/// processor, which would silently produce a different tower's patches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLayoutRefusal {
     pub layout: u64,

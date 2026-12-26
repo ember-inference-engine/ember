@@ -703,7 +703,7 @@ impl MailboxDelivery {
                             None => staged_run = Some((row_offset, lane_rows)),
                         }
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, not(feature = "cuda")))]
                     PrefetchBacking::External => {
                         copy_prefetch_to_staging_at(table, slot, frame, row_offset, lane_rows);
                         match &mut staged_run {

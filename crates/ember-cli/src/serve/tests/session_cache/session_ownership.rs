@@ -1193,11 +1193,11 @@ fn row_reuse_invalidation_counts_through_indexed_lookup_and_unsynced_fallback() 
             serving
                 .resident_chain_index
                 .ensure_synced(&serving.cached, PAGE);
-            serving.cached.mutate_metadata_by_slot(
-                1,
-                &mut serving.resident_chain_index,
-                |entry| entry.row_reuse_inflight = true,
-            );
+            serving
+                .cached
+                .mutate_metadata_by_slot(1, &mut serving.resident_chain_index, |entry| {
+                    entry.row_reuse_inflight = true
+                });
             assert!(matches!(
                 serving
                     .resident_chain_index
@@ -1227,4 +1227,206 @@ fn row_reuse_invalidation_counts_through_indexed_lookup_and_unsynced_fallback() 
             "unpinned invalidated source leaves the ring under synced={synced}"
         );
     }
+}
+
+/// Pre-launch `kv_pool_exhausted` in both multi-choice group drivers
+/// (`admit_chat_choice_with` and `admit_completion_choice_with`) happens
+/// before any GPU split snapshot touches the destination row, so an in-place
+/// reused prefix entry must stay healthy, unpinned, and selectable.
+#[test]
+fn prelaunch_group_kv_pool_exhaustion_preserves_in_place_reused_entry() {
+    const PAGE: usize = 16;
+    let mut serving = pooled_hit_serving(PAGE, 8);
+    let prefix: Vec<u32> = (0..64u32).collect();
+    let _entry_tail = store_pooled_entry(&mut serving, prefix, 1, 64, 4, StateArm::Dense);
+    let pool = serving.kv_pool.clone().expect("kv pool");
+    let _drain = pool
+        .lease(pool.free_pages())
+        .expect("drain remaining pool pages");
+    assert_eq!(pool.free_pages(), 0);
+
+    let continuation: Vec<u32> = (0..96u32).collect();
+    let stamp = RequestStamp::now();
+
+    // 1. Multi-choice `/v1/chat/completions` (`admit_chat_choice_with`).
+    let chat_input = ChatInput {
+        ids: continuation.clone().into(),
+        budget: 8,
+        eos: EosPolicy::default(),
+        token_stops: Vec::new(),
+        sampling: ember_core::stage::Sampling::default(),
+        logprobs: None,
+        grammar: None,
+        packed_grammar: None,
+        tool: false,
+        native: None,
+        reasoning_expected: false,
+        session_boundary: 0,
+        own_session_boundary: 0,
+        replay_anchor: 0,
+        structural_shared_boundary: 0,
+        exact_end_ok: false,
+        shared_head: false,
+        images: Vec::new(),
+        audio: None,
+        media: crate::modality::MediaSpans::default(),
+        streaming: false,
+        include_usage: false,
+        include_timings: false,
+        continuous_usage_stats: false,
+        test: TestControls::default(),
+        cache_salt: None,
+        prefix_requirement: PrefixRequirement::default(),
+        n: 2,
+    };
+    let chat_group = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::serve::chat_group::ChatGroupState::new(
+            "chatcmpl-test".to_string(),
+            0,
+            serving.model_id.clone(),
+            2,
+            continuation.len() as u64,
+            false,
+            false,
+            false,
+        ),
+    ));
+    let (conn, _client) = pair();
+    let chat_err = crate::serve::chat_group::admit_chat_choice_with(
+        &mut serving,
+        conn,
+        std::sync::Arc::new(serde_json::json!({})),
+        &chat_input,
+        &stamp,
+        0,
+        &mut [],
+        &chat_group,
+        0,
+    )
+    .err()
+    .expect("chat choice must refuse when pool is empty");
+    assert!(
+        matches!(
+            chat_err,
+            CompletionGroupRefusal::Capacity {
+                code: "kv_pool_exhausted",
+                ..
+            }
+        ),
+        "expected kv_pool_exhausted chat group refusal"
+    );
+    assert_eq!(serving.cached.len(), 1);
+    assert!(!serving.cached[0].poisoned);
+    assert!(!serving.cached[0].in_use);
+    assert!(!serving.cached[0].row_reuse_inflight);
+    assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+    assert_eq!(serving.prefix_hook.open_tickets(), 0);
+    assert!(serving.reserved_snapshots.is_empty());
+
+    // 2. Multi-choice `/v1/completions` (`admit_completion_lane_with`).
+    let cmpl_body = serde_json::json!({"prompt": "hi", "n": 2, "max_tokens": 8});
+    let plan = crate::serve::completion::completion_plan(&serving.tokenizer, &cmpl_body)
+        .expect("completion plan");
+    let cmpl_input = crate::serve::completion::CompletionInput {
+        ids: continuation,
+        budget: 8,
+        eos: EosPolicy::default(),
+        token_stops: Vec::new(),
+        sampling: ember_core::stage::Sampling::default(),
+        reasoning_expected: false,
+        session_boundary: 0,
+        test: TestControls::default(),
+        cache_salt: None,
+        prefix_requirement: PrefixRequirement::default(),
+    };
+    let cmpl_group = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::serve::completion::CompletionGroupState::new(&plan, &serving.model_id, &[96]),
+    ));
+    let (conn2, _client2) = pair();
+    let cmpl_err = crate::serve::completion::admit_completion_lane_with(
+        &mut serving,
+        conn2,
+        serde_json::json!({}),
+        cmpl_input,
+        0,
+        &mut [],
+        &cmpl_group,
+        &plan,
+        0,
+        0,
+        0,
+        "hi".to_string(),
+        0,
+    )
+    .err()
+    .expect("completion choice must refuse when pool is empty");
+    assert!(
+        matches!(
+            cmpl_err,
+            CompletionGroupRefusal::Capacity {
+                code: "kv_pool_exhausted",
+                ..
+            }
+        ),
+        "expected kv_pool_exhausted completion group refusal"
+    );
+    assert_eq!(serving.cached.len(), 1);
+    assert!(!serving.cached[0].poisoned);
+    assert!(!serving.cached[0].in_use);
+    assert!(!serving.cached[0].row_reuse_inflight);
+    assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+    assert_eq!(serving.prefix_hook.open_tickets(), 0);
+    assert!(serving.reserved_snapshots.is_empty());
+}
+
+/// Pre-launch world restore demotion (`abandon_world_restore`) for a resident
+/// VRAM entry (`host_origin == None`) happens before any prefill launch touches
+/// the destination row, so an in-place reused entry must stay healthy and
+/// unpinned instead of being invalidated.
+#[test]
+fn abandon_world_restore_preserves_resident_reused_entry_without_host_origin() {
+    const PAGE: usize = 16;
+    let mut serving = pooled_hit_serving(PAGE, 8);
+    let prefix: Vec<u32> = (0..64u32).collect();
+    let _entry_tail = store_pooled_entry(&mut serving, prefix, 1, 64, 4, StateArm::Dense);
+    let continuation: Vec<u32> = (0..96u32).collect();
+    let admission = serving
+        .prefix_admit(
+            PrefixRoute::ChatCompletions,
+            &[],
+            0,
+            &continuation,
+            8,
+            false,
+            false,
+            &[],
+            false,
+            PrefixOwnership::Batch {
+                lane: 0,
+                max_batch: 4,
+                page_rebinding_measured: true,
+            },
+            0,
+            true,
+        )
+        .expect("continuation admits as in-place reuse");
+    assert_eq!(admission.resume.prefix_slot, 1);
+    assert_eq!(admission.resume.snapshot_slot, 1);
+    assert!(serving.cached[0].row_reuse_inflight);
+
+    let mut lane = test_live(pair().0);
+    lane.slot = 0;
+    lane.resume = admission.resume;
+    lane.prefix_ticket = admission.ticket;
+    lane.host_origin = None;
+
+    serving.abandon_world_restore(&mut lane);
+    assert_eq!(serving.cached.len(), 1);
+    assert!(!serving.cached[0].poisoned);
+    assert!(!serving.cached[0].in_use);
+    assert!(!serving.cached[0].row_reuse_inflight);
+    assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+    assert_eq!(serving.prefix_hook.metrics().invalidations, 0);
+    assert_eq!(serving.prefix_hook.open_tickets(), 0);
+    assert!(serving.reserved_snapshots.is_empty());
 }

@@ -7,7 +7,8 @@ use anyhow::Result;
 
 use super::{DualModeEpochState, DualModeLoopControl};
 use crate::dual_mode::live::{dual_mode_lane_id, DualModeStepDecision};
-use crate::rank_group::RankWorld;
+use crate::dual_mode::ExecutionMode;
+use crate::rank_group::{DpEpStepKind, RankWorld};
 use crate::serve::dp_ep_wave::DP_EP_JOIN_WAIT_SLICE;
 use crate::serve::lanes::Live;
 use crate::serve::{ingest_job, Job, Serving};
@@ -349,4 +350,59 @@ impl Serving {
             }
         }
     }
+}
+
+/// Conservative, world-identical lower bound on fleet-wide live decode/spec
+/// lanes from the just-agreed [`DpEpStepDecision`].
+pub(in crate::serve) fn wide_decision_fleet_lane_lower_bound(
+    decision: &crate::rank_group::DpEpStepDecision,
+    max_spec_width: usize,
+) -> usize {
+    match decision.kind {
+        DpEpStepKind::Speculative if decision.fleet_live_lanes > 0 => decision.fleet_live_lanes,
+        DpEpStepKind::Speculative => {
+            let width = max_spec_width.max(1);
+            decision
+                .local_live_tokens
+                .iter()
+                .map(|&toks| toks / width)
+                .sum()
+        }
+        DpEpStepKind::Decode if decision.fleet_live_lanes > 0 => decision.fleet_live_lanes,
+        DpEpStepKind::Decode => decision.local_live_tokens.iter().sum(),
+        DpEpStepKind::Prefill
+        | DpEpStepKind::PackedPrefill
+        | DpEpStepKind::HeteroMain
+        | DpEpStepKind::HeteroSplit => decision.fleet_live_lanes,
+        _ => 0,
+    }
+}
+
+/// Shared steady-wide dual-mode turn skip predicate used by both live
+/// [`can_skip_steady_wide_dual_mode_turn`] and `serve::trace_sim`.
+#[inline]
+pub(in crate::serve) fn can_skip_steady_wide_dual_mode(
+    active_mode: ExecutionMode,
+    mirror_in_flight: bool,
+    enter_max_lanes: usize,
+    prev_wide_fleet_lanes: usize,
+) -> bool {
+    active_mode == ExecutionMode::Wide
+        && !mirror_in_flight
+        && prev_wide_fleet_lanes > enter_max_lanes.saturating_add(enter_max_lanes / 2)
+}
+
+/// Whether all `W` ranks in a steady Wide DP-EP epoch may skip the dual-mode
+/// `agree_step` barrier and per-round parked-checkpoint sync on this step.
+#[inline]
+pub(in crate::serve) fn can_skip_steady_wide_dual_mode_turn(
+    epoch: &DualModeEpochState,
+    prev_wide_fleet_lanes: usize,
+) -> bool {
+    can_skip_steady_wide_dual_mode(
+        epoch.dual_mode.active_mode(),
+        epoch.dual_mode.mirror_in_flight(),
+        epoch.dual_mode.enter_max_lanes(),
+        prev_wide_fleet_lanes,
+    )
 }

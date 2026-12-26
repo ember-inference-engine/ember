@@ -740,6 +740,86 @@ impl Cuda {
             ),
         )
     }
+
+    /// Whether the loaded CUDA driver exposes native `cuMemcpyBatchAsync_v2`.
+    pub fn htod_batch_available(&self) -> bool {
+        *HTOD_BATCH_AVAILABLE
+    }
+
+    /// Enqueue `(destination, raw source pointer, byte count)` HtoD writes in
+    /// input order using `cuMemcpyBatchAsync_v2` for multi-entry ascending
+    /// disjoint runs on a non-legacy stream (`stream > 1`), falling back to
+    /// [`Self::copy_htod_async_raw`] for single-entry runs or legacy streams.
+    ///
+    /// Mirrors [`Self::copy_htod_batch_async`] for worker-written staging
+    /// planes (such as Engram mailbox frames queued behind `cuStreamWaitValue32`)
+    /// without forming `&[u8]`. Never retries: an error may leave earlier
+    /// copies enqueued.
+    ///
+    /// # Safety
+    /// Every `(dst, src, len)` with `len > 0` must have `src` naming `len`
+    /// readable bytes that stay valid until `stream` is synchronised.
+    pub unsafe fn copy_htod_batch_async_raw(
+        &self,
+        stream: u64,
+        copies: &[(u64, *const u8, usize)],
+    ) -> anyhow::Result<()> {
+        use crate::htod_batch_raw::{submit_raw_runs, MAX_ENTRIES};
+        use std::mem::MaybeUninit;
+
+        // Both NULL and CU_STREAM_LEGACY name the legacy default stream,
+        // which the batch API explicitly excludes.
+        let native = copies.len() > 1 && stream > 1 && *HTOD_BATCH_AVAILABLE;
+        submit_raw_runs(copies, native, |run| {
+            if let &[(dst, src, len)] = run {
+                // SAFETY: caller's contract guarantees `src..src+len` stays
+                // readable until `stream` drains.
+                return unsafe { self.copy_htod_async_raw(stream, dst, src, len) };
+            }
+
+            self.note_host_copy(stream)?;
+            let mut dsts = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut srcs = [MaybeUninit::uninit(); MAX_ENTRIES];
+            let mut sizes = [MaybeUninit::uninit(); MAX_ENTRIES];
+            for (i, &(dst, src, len)) in run.iter().enumerate() {
+                dsts[i].write(dst);
+                srcs[i].write(src as sys::CUdeviceptr);
+                sizes[i].write(len);
+            }
+            let no_hint = sys::CUmemLocation {
+                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_INVALID,
+                __bindgen_anon_1: sys::CUmemLocation_st__bindgen_ty_1 { id: 0 },
+            };
+            let mut attrs = sys::CUmemcpyAttributes {
+                srcAccessOrder: sys::CUmemcpySrcAccessOrder::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                srcLocHint: no_hint,
+                dstLocHint: no_hint,
+                flags: 0,
+            };
+            let mut first = 0;
+            // SAFETY: the first `run.len()` entries in each array are
+            // initialized. One attribute set starts at index zero and covers
+            // the entire batch. `submit_raw_runs` checked non-null pointers,
+            // non-overflowing ranges, and ascending disjoint destinations; the
+            // caller guarantees every source span remains valid until `stream`
+            // drains. Never retry: an error need not mean no copies were enqueued.
+            unsafe {
+                check(
+                    "cuMemcpyBatchAsync_v2",
+                    sys::cuMemcpyBatchAsync_v2(
+                        dsts.as_mut_ptr().cast(),
+                        srcs.as_mut_ptr().cast(),
+                        sizes.as_mut_ptr().cast(),
+                        run.len(),
+                        &mut attrs,
+                        &mut first,
+                        1,
+                        stream as sys::CUstream,
+                    ),
+                )
+            }
+        })
+    }
     /// Read `src` from `context`'s device. Capture uses this for a peer
     /// pointer: the bytes belong to the owning rank's device, so the read
     /// runs in that context and the previous context is restored before
@@ -925,6 +1005,9 @@ impl Cuda {
     /// one graph per record, so without this the driver would accumulate
     /// thousands of live executables.
     pub fn graph_exec_destroy(&self, exec: u64) -> anyhow::Result<()> {
+        for parent_exec in graph_pair::evict_child(self.instance_id, exec) {
+            self.copy_order.remove_exec(parent_exec);
+        }
         graph_exec_destroy_raw(exec)?;
         self.copy_order.remove_exec(exec);
         Ok(())
@@ -1039,6 +1122,119 @@ impl Cuda {
             capture.after_launch(self, stream);
         }
         Ok((0, events_ok))
+    }
+
+    /// Enter and leave the world [`LaunchGate`] with `graph`'s launch identity
+    /// and `exec`'s peer-copy flag without recording events, capture hooks, or
+    /// calling `cuGraphLaunch`.
+    ///
+    /// Entry 1 of the peer-safe two-entry chained narrow-split pair protocol
+    /// (`B7-60`): every eligible rank advances the proposal gate ordinal and
+    /// drains pre-gate host DMA identically, while deferring GPU submission to
+    /// Entry 2 so no peer rank can wait on an unsubmitted collective.
+    pub fn graph_launch_gate_placeholder(
+        &self,
+        exec: u64,
+        stream: u64,
+        graph: &str,
+        fingerprint: BatchFingerprint,
+    ) -> anyhow::Result<()> {
+        self.copy_order.last_launch_peer_drained.set(false);
+        if let (Some(gate), Some(rank)) = (&self.launch_gate, self.launch_rank) {
+            let mut peer_drained = false;
+            gate.launch(
+                rank,
+                self.next_launch_identity(graph),
+                fingerprint,
+                self.copy_order.is_peer_exec(exec),
+                || self.drain_host_copies(gate),
+                || Ok(()),
+                || {
+                    peer_drained = true;
+                    self.wait_copy_stream_for_exec(exec, stream, gate)
+                },
+            )?;
+            self.copy_order.last_launch_peer_drained.set(peer_drained);
+        }
+        Ok(())
+    }
+
+    /// Launch one fused parent executable (`execs = &[parent]`) or both child
+    /// executables in order (`execs = &[prop, verify]`) inside a single
+    /// [`LaunchGate`] entry and optional `(begin, end)` event window.
+    ///
+    /// Computes `peer = execs.iter().any(is_peer_exec)` uniformly across fused
+    /// and fallback ranks and records in `*submitted_count` how many
+    /// `cuGraphLaunch` calls succeeded before any error so callers can
+    /// distinguish first-launch failure (abort delivery) from partial
+    /// second-launch failure (drain armed proposal ticket on stream per `#3042`).
+    pub fn graph_launch_pair_observed(
+        &self,
+        execs: &[u64],
+        stream: u64,
+        graph: &str,
+        fingerprint: BatchFingerprint,
+        begin: Option<u64>,
+        end: Option<u64>,
+        submitted_count: &mut usize,
+    ) -> anyhow::Result<(u64, bool)> {
+        *submitted_count = 0;
+        anyhow::ensure!(
+            !execs.is_empty(),
+            "graph_launch_pair_observed requires at least one exec"
+        );
+        let peer = execs.iter().any(|&exec| self.copy_order.is_peer_exec(exec));
+        let drain_exec = *execs.last().expect("non-empty execs");
+        // Capture before the gate (matching `graph_launch_shaped_observed`):
+        // every rank snapshots inputs before peers are released to launch.
+        if let Some(capture) = &self.capture {
+            capture.before_launch(self, execs[0], stream);
+        }
+        let clock = begin.is_some().then(std::time::Instant::now);
+        let mut submit = || {
+            let gate_ns = clock.map_or(0, |start| {
+                u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
+            let mut events_ok = begin.is_none_or(|e| self.event_record(e, stream).is_ok());
+            for &exec in execs {
+                // SAFETY: `exec` and `stream` are live handles in this context.
+                // This rank is the sole submitter; its peers have passed the
+                // launch gate.
+                unsafe {
+                    check(
+                        "cuGraphLaunch",
+                        sys::cuGraphLaunch(exec as sys::CUgraphExec, stream as sys::CUstream),
+                    )?;
+                }
+                *submitted_count += 1;
+            }
+            events_ok &= end.is_none_or(|e| self.event_record(e, stream).is_ok());
+            Ok((gate_ns, events_ok))
+        };
+        self.copy_order.last_launch_peer_drained.set(false);
+        let result = if let (Some(gate), Some(rank)) = (&self.launch_gate, self.launch_rank) {
+            let mut peer_drained = false;
+            let res = gate.launch(
+                rank,
+                self.next_launch_identity(graph),
+                fingerprint,
+                peer,
+                || self.drain_host_copies(gate),
+                submit,
+                || {
+                    peer_drained = true;
+                    self.wait_copy_stream_for_exec(drain_exec, stream, gate)
+                },
+            )?;
+            self.copy_order.last_launch_peer_drained.set(peer_drained);
+            res
+        } else {
+            submit()?
+        };
+        if let Some(capture) = &self.capture {
+            capture.after_launch(self, stream);
+        }
+        Ok(result)
     }
 }
 

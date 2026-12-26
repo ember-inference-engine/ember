@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 
-use super::super::reply_continue::{stale_reply_leaves, ReplyTurn};
+use super::super::reply_continue::ReplyTurn;
 use super::super::*;
 use super::input::{synthesize_reply_tokens, PreparedTrace};
 use super::metrics::{FleetCountersSnapshot, TurnRecord};
@@ -1329,6 +1329,7 @@ fn build_sim_serving(
         spec_queue: Default::default(),
         pending_page: None,
         wave_ahead: Default::default(),
+        narrow_header_ahead: Default::default(),
         spec_upload_stream: None,
         spec_consumer_event: None,
         spec_upload_event: None,
@@ -3303,7 +3304,7 @@ impl SimRank {
                             pages: &lane.pages,
                         };
                         if let Ok(plan) = self.serving.reply_plan(&turn, parent_span) {
-                            let stale = stale_reply_leaves(&self.serving.cached, plan.parent);
+                            let stale = self.serving.stale_reply_leaves_indexed(plan.parent);
                             self.serving.retire_reply_slots(&stale, "superseded");
                             if let Some(row) = self.serving.reply_row(Some(plan.parent)) {
                                 let scratch = self.serving.overflow_scratch_for_store(row);

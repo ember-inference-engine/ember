@@ -118,7 +118,10 @@ impl Serving {
     /// owner never grants a lease for them (`strict` only; `reuse-async` leaves
     /// the returned ids marked dirty in the pool bitset and clears them
     #[inline]
-    fn phase1_source_hold_overlaps_lease(&self, lease: &ember_core::PageLease) -> bool {
+    pub(in crate::serve) fn phase1_source_hold_overlaps_lease(
+        &self,
+        lease: &ember_core::PageLease,
+    ) -> bool {
         !self.phase1_source_hold.active_pages.is_empty()
             && lease.pages().iter().any(|&p| {
                 u32::try_from(p)
@@ -168,8 +171,94 @@ impl Serving {
         *entries = keep;
     }
 
+    /// Publish live per-rank SA-tail host memory gauges when SA telemetry is
+    /// armed (preserving Class A isolation on non-SA packages).
+    #[inline]
+    pub(in crate::serve) fn sync_sa_tail_memory_metrics(&self) {
+        if self.metrics.phase.is_sa_tail_armed() {
+            let (prefix_bytes, slot_bytes) = self.mtp_split_depth.sa_tail.memory_bytes();
+            self.metrics
+                .phase
+                .set_sa_tail_memory_bytes(prefix_bytes, slot_bytes);
+        }
+    }
+
+    /// Release one `(slot, generation)` entry from the per-rank SA tail table
+    /// and refresh live SA host-RAM gauges when armed.
+    #[inline]
+    pub(in crate::serve) fn release_sa_tail_slot_id(&mut self, slot: i64, generation: i64) {
+        if let (Ok(slot), Ok(gen)) = (usize::try_from(slot), u64::try_from(generation)) {
+            self.mtp_split_depth.sa_tail.release_slot(slot, gen);
+            self.sync_sa_tail_memory_metrics();
+        }
+    }
+
+    /// Resolve the tenant-isolated [`ember_core::FleetCorpusSa`] scope for
+    /// `lane`. Fails closed (`None`) under `--deterministic`, for any unsalted
+    /// request (preventing cross-user speculative timing side-channels on
+    /// shared-key or unauthenticated deployments), or for unauthenticated lanes
+    /// on an API-key-protected boot.
+    #[inline]
+    pub(in crate::serve) fn lane_sa_fleet_scope(&self, lane: &Live) -> Option<u64> {
+        if self.deterministic {
+            return None;
+        }
+        let salt = lane.cache_salt?;
+        let token: Option<&str> = lane.sink.token().map(std::convert::AsRef::as_ref);
+        if self.api_keys.is_some() && token.is_none() {
+            return None;
+        }
+        Some(crate::dp_ep_spec_policy::hybrid::compute_fleet_scope_id(
+            token,
+            Some(salt),
+        ))
+    }
+
+    /// Release any per-rank SA tail table entry owned by `lane` across all
+    /// retirement paths (normal finish, dense decode, cancel/disconnect,
+    /// fault, and rebalance departure), and ingest strictly cleanly-finished
+    /// (`lane.done && lane.failure.is_none() && !lane.gone`) explicit-salt
+    /// completions into `FleetCorpusSa` at most once.
+    #[inline]
+    pub(in crate::serve) fn release_sa_tail_lane(&mut self, lane: &Live) {
+        let mut touched = false;
+        if lane.done
+            && lane.failure.is_none()
+            && !lane.gone
+            && lane.out.len() >= ember_core::FLEET_MIN_INGEST_TOKENS
+        {
+            if let Some(scope) = self.lane_sa_fleet_scope(lane) {
+                if self.mtp_split_depth.sa_tail.ingest_fleet_corpus_segment(
+                    Some(scope),
+                    lane.cache_salt,
+                    &lane.out,
+                ) {
+                    touched = true;
+                }
+            }
+        }
+        if let Ok(slot) = usize::try_from(lane.slot) {
+            if let Some(sidecar) = lane.mtp.as_ref() {
+                if let Ok(gen) = u64::try_from(sidecar.lane.generation) {
+                    self.mtp_split_depth.sa_tail.release_slot(slot, gen);
+                    touched = true;
+                }
+            }
+            if let Ok(gen) = u64::try_from(lane.resume.generation) {
+                self.mtp_split_depth.sa_tail.release_slot(slot, gen);
+                touched = true;
+            }
+        }
+        if touched {
+            self.sync_sa_tail_memory_metrics();
+        }
+    }
+
     /// asynchronously on next grant without fencing on release).
     pub(crate) fn release_lane_pages(&mut self, lane: &mut Live) {
+        // Releasing host SA slot memory touches no GPU stream, so always drop
+        // it even on abandoned launches or hygiene-off boots.
+        self.release_sa_tail_lane(lane);
         // A stop that abandoned a launch may not touch the serving stream: the
         // clear fences it (`KvClearDevice::fence_stream` is
         // `cuStreamSynchronize`) and the abandoned launch may still be queued

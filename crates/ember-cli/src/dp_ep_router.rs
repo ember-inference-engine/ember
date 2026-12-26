@@ -331,6 +331,7 @@ pub(crate) struct DpLaneBid {
     pub(crate) prefix_hash: Option<u64>,
     pub(crate) content_prefixes: ContentPrefixes,
     pub(crate) estimated_pages: usize,
+    pub(crate) interactive: bool,
     pub(crate) owner: Option<usize>,
 }
 
@@ -1306,6 +1307,7 @@ impl DpRankAssigner {
                     bid.estimated_pages,
                     allow_slack,
                     false,
+                    bid.interactive,
                 );
             }
             return;
@@ -1323,6 +1325,7 @@ impl DpRankAssigner {
                     bid.estimated_pages,
                     allow_slack,
                     batch_dup,
+                    bid.interactive,
                 );
             }
             return;
@@ -1390,6 +1393,7 @@ impl DpRankAssigner {
                 bid.estimated_pages,
                 allow_slack,
                 batch_dup,
+                bid.interactive,
             );
         }
     }
@@ -1434,6 +1438,7 @@ impl DpRankAssigner {
             content_prefixes,
             estimated_pages,
             allow_slack,
+            false,
             false,
         )
     }
@@ -1480,6 +1485,7 @@ impl DpRankAssigner {
             content_prefixes,
             estimated_pages,
             false,
+            false,
         );
         if let Some(r) = rank {
             self.record_content_and_multiplex(prefix_hash, &content_prefixes, r);
@@ -1492,11 +1498,17 @@ impl DpRankAssigner {
     pub(crate) fn assign_narrow_batch(&mut self, bids: &mut [DpLaneBid]) {
         if bids.len() <= 1 {
             for bid in bids {
-                bid.owner = self.assign_narrow_balanced_with_content(
+                let rank = self.assign_narrow_inner::<false>(
                     bid.prefix_hash,
                     bid.content_prefixes,
                     bid.estimated_pages,
+                    false,
+                    bid.interactive,
                 );
+                if let Some(r) = rank {
+                    self.record_content_and_multiplex(bid.prefix_hash, &bid.content_prefixes, r);
+                }
+                bid.owner = rank;
             }
             return;
         }
@@ -1602,6 +1614,7 @@ impl DpRankAssigner {
                 bid.content_prefixes,
                 bid.estimated_pages,
                 batch_dup,
+                bid.interactive,
             );
             if let Some(r) = rank {
                 self.record_content_and_multiplex(bid.prefix_hash, &bid.content_prefixes, r);
@@ -1616,6 +1629,7 @@ impl DpRankAssigner {
         content_prefixes: ContentPrefixes,
         estimated_pages: usize,
         batch_dup: bool,
+        interactive: bool,
     ) -> Option<usize> {
         let world = self.world_size;
         let mut min_active = usize::MAX;
@@ -1839,9 +1853,12 @@ impl DpRankAssigner {
         let balance_cold_pages = affinity.is_none()
             && min_active > 0
             && (estimated_pages >= COLD_PREFILL_BALANCE_MIN_PAGES || any_heavy_cold);
+        let interactive_skew_cap = min_active.saturating_add(self.max_skew.max(2));
         let eligible_narrow_window = |r: usize| -> bool {
             self.has_capacity(r, estimated_pages)
-                && if balance_fresh_owned {
+                && if interactive && affinity.is_none() {
+                    self.active_lanes[r] <= interactive_skew_cap
+                } else if balance_fresh_owned {
                     self.active_lanes[r] <= min_active.saturating_add(1)
                         && !(any_below_bucket && self.active_lanes[r] >= target_bucket)
                 } else {
@@ -1943,73 +1960,101 @@ impl DpRankAssigner {
                 m
             }
         };
-        let chosen = (self.next_rr..world)
-            .chain(0..self.next_rr)
-            .filter(|&r| {
-                self.has_capacity(r, estimated_pages)
-                    && if balance_fresh_owned {
-                        self.active_lanes[r] <= min_active.saturating_add(1)
+        let chosen = if interactive && affinity.is_none() {
+            (self.next_rr..world)
+                .chain(0..self.next_rr)
+                .filter(|&r| self.has_capacity(r, estimated_pages))
+                .min_by_key(|&r| {
+                    let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
+                    let over_skew = self.active_lanes[r] > interactive_skew_cap;
+                    let prefill_bucket = self.effective_prefill_pages(r) / COLD_PREFILL_SKEW_PAGES;
+                    let over_bucket = any_below_bucket_all && self.active_lanes[r] >= target_bucket;
+                    let kv_bucket = if any_kv_pressured {
+                        max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
+                            / KV_HEADROOM_SKEW_PAGES
                     } else {
-                        self.active_lanes[r] == min_active
-                    }
-            })
-            .min_by_key(|&r| {
-                let over_bucket = any_below_bucket && self.active_lanes[r] >= target_bucket;
-                let wanted_later = LOOKAHEAD && self.remaining_pins[r] > 0;
-                let revisit = affinity.is_some_and(|a| a.is_warm(r));
-                let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
-                let kv_bucket = if any_kv_pressured {
-                    max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
-                        / KV_HEADROOM_SKEW_PAGES
-                } else {
-                    0
-                };
-                let cold_pages = if balance_cold_pages {
-                    self.effective_prefill_pages(r)
-                } else {
-                    0
-                };
-                let recent_over_slack = (balance_cold_pages || any_kv_pressured)
-                    && balance_fresh_owned
-                    && self.recent_owned[r]
-                        > min_recent.saturating_add(COLD_PREFILL_MAX_RECENT_SLACK);
-                let cold_overloaded = balance_cold_pages
-                    && cold_pages >= min_cold_pages.saturating_add(COLD_PREFILL_SKEW_PAGES);
-                let cp2_pair_busy = self.cp2_pair_spread
-                    && world >= 4
-                    && world.is_multiple_of(2)
-                    && self.active_lanes[r] == 0
-                    && self.active_lanes[r ^ 1] > 0;
-                if balance_fresh_owned {
+                        0
+                    };
                     (
+                        kv_tight,
+                        over_skew,
+                        self.is_heavy_prefill_rank(r),
+                        prefill_bucket,
                         over_bucket,
-                        wanted_later,
-                        !revisit,
-                        kv_tight,
-                        recent_over_slack,
-                        cold_overloaded,
-                        cp2_pair_busy,
+                        self.active_lanes[r],
                         kv_bucket,
                         self.recent_owned[r],
-                        cold_pages,
-                        self.active_lanes[r],
                     )
-                } else {
-                    (
-                        false,
-                        wanted_later,
-                        !revisit,
-                        kv_tight,
-                        false,
-                        cold_overloaded,
-                        cp2_pair_busy,
-                        kv_bucket,
-                        self.active_lanes[r],
-                        cold_pages,
-                        self.recent_owned[r],
-                    )
-                }
-            });
+                })
+        } else {
+            (self.next_rr..world)
+                .chain(0..self.next_rr)
+                .filter(|&r| {
+                    self.has_capacity(r, estimated_pages)
+                        && if balance_fresh_owned {
+                            self.active_lanes[r] <= min_active.saturating_add(1)
+                        } else {
+                            self.active_lanes[r] == min_active
+                        }
+                })
+                .min_by_key(|&r| {
+                    let over_bucket = any_below_bucket && self.active_lanes[r] >= target_bucket;
+                    let wanted_later = LOOKAHEAD && self.remaining_pins[r] > 0;
+                    let revisit = affinity.is_some_and(|a| a.is_warm(r));
+                    let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
+                    let kv_bucket = if any_kv_pressured {
+                        max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
+                            / KV_HEADROOM_SKEW_PAGES
+                    } else {
+                        0
+                    };
+                    let cold_pages = if balance_cold_pages {
+                        self.effective_prefill_pages(r)
+                    } else {
+                        0
+                    };
+                    let recent_over_slack = (balance_cold_pages || any_kv_pressured)
+                        && balance_fresh_owned
+                        && self.recent_owned[r]
+                            > min_recent.saturating_add(COLD_PREFILL_MAX_RECENT_SLACK);
+                    let cold_overloaded = balance_cold_pages
+                        && cold_pages >= min_cold_pages.saturating_add(COLD_PREFILL_SKEW_PAGES);
+                    let cp2_pair_busy = self.cp2_pair_spread
+                        && world >= 4
+                        && world.is_multiple_of(2)
+                        && self.active_lanes[r] == 0
+                        && self.active_lanes[r ^ 1] > 0;
+                    if balance_fresh_owned {
+                        (
+                            over_bucket,
+                            wanted_later,
+                            !revisit,
+                            kv_tight,
+                            recent_over_slack,
+                            cold_overloaded,
+                            cp2_pair_busy,
+                            kv_bucket,
+                            self.recent_owned[r],
+                            cold_pages,
+                            self.active_lanes[r],
+                        )
+                    } else {
+                        (
+                            false,
+                            wanted_later,
+                            !revisit,
+                            kv_tight,
+                            false,
+                            cold_overloaded,
+                            cp2_pair_busy,
+                            kv_bucket,
+                            self.active_lanes[r],
+                            cold_pages,
+                            self.recent_owned[r],
+                        )
+                    }
+                })
+        };
 
         let Some(rank) = chosen else {
             self.stats.refusals += 1;
@@ -2049,6 +2094,7 @@ impl DpRankAssigner {
         estimated_pages: usize,
         allow_slack: bool,
         batch_dup: bool,
+        interactive: bool,
     ) -> Option<usize> {
         let rank = self.assign_inner_core::<LOOKAHEAD>(
             prefix_hash,
@@ -2056,6 +2102,7 @@ impl DpRankAssigner {
             estimated_pages,
             allow_slack,
             batch_dup,
+            interactive,
         );
         if let Some(r) = rank {
             self.record_content_and_multiplex(prefix_hash, &content_prefixes, r);
@@ -2070,6 +2117,7 @@ impl DpRankAssigner {
         estimated_pages: usize,
         allow_slack: bool,
         batch_dup: bool,
+        interactive: bool,
     ) -> Option<usize> {
         let affinity = prefix_hash.and_then(|hash| self.affinity.get(&hash).copied());
         let concurrent_dup = self.is_concurrent_duplicate(prefix_hash);
@@ -2523,6 +2571,7 @@ impl DpRankAssigner {
         let balance_cold_pages = affinity.is_none()
             && min_active > 0
             && (estimated_pages >= COLD_PREFILL_BALANCE_MIN_PAGES || any_heavy_cold);
+        let interactive_skew_cap = min_active.saturating_add(self.max_skew.max(2));
         let eligible_wide_window = |r: usize| -> bool {
             if !self.has_capacity(r, estimated_pages) {
                 return false;
@@ -2530,6 +2579,9 @@ impl DpRankAssigner {
             let active = self.active_lanes[r];
             if is_binding(r, active) {
                 return false;
+            }
+            if interactive && affinity.is_none() {
+                return active <= interactive_skew_cap;
             }
             if balance_fresh_owned {
                 !(any_below_bucket && active >= target_bucket)
@@ -2636,84 +2688,115 @@ impl DpRankAssigner {
                 m
             }
         };
-        let chosen = (self.next_rr..world)
-            .chain(0..self.next_rr)
-            .filter(|&r| self.has_capacity(r, estimated_pages))
-            .min_by_key(|&r| {
-                let active = self.active_lanes[r];
-                let binding = is_binding(r, active);
-                let revisit = affinity.is_some_and(|a| a.is_warm(r));
-                let recent = self.recent_owned[r];
-                let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
-                let kv_bucket = if any_kv_pressured {
-                    max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
-                        / KV_HEADROOM_SKEW_PAGES
-                } else {
-                    0
-                };
-                let cold_pages = if balance_cold_pages {
-                    self.effective_prefill_pages(r)
-                } else {
-                    0
-                };
-                let recent_over_slack = (balance_cold_pages || any_kv_pressured)
-                    && balance_fresh_owned
-                    && recent > min_recent.saturating_add(COLD_PREFILL_MAX_RECENT_SLACK);
-                let cold_overloaded = balance_cold_pages
-                    && cold_pages >= min_cold_pages.saturating_add(COLD_PREFILL_SKEW_PAGES);
-                let cp2_pair_busy = self.cp2_pair_spread
-                    && world >= 4
-                    && world.is_multiple_of(2)
-                    && active == 0
-                    && self.active_lanes[r ^ 1] > 0;
-                if balance_fresh_owned {
+        let chosen = if interactive && affinity.is_none() {
+            (self.next_rr..world)
+                .chain(0..self.next_rr)
+                .filter(|&r| self.has_capacity(r, estimated_pages))
+                .min_by_key(|&r| {
+                    let active = self.active_lanes[r];
+                    let binding = is_binding(r, active);
+                    let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
+                    let over_skew = active > interactive_skew_cap;
+                    let prefill_bucket = self.effective_prefill_pages(r) / COLD_PREFILL_SKEW_PAGES;
                     let over_bucket = any_below_bucket && active >= target_bucket;
-                    let over_window = active > min_active.saturating_add(fresh_window);
+                    let kv_bucket = if any_kv_pressured {
+                        max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
+                            / KV_HEADROOM_SKEW_PAGES
+                    } else {
+                        0
+                    };
                     (
-                        usize::from(over_bucket),
                         binding,
-                        over_window,
                         kv_tight,
-                        recent_over_slack,
-                        cold_overloaded,
-                        cp2_pair_busy,
+                        over_skew,
+                        self.is_heavy_prefill_rank(r),
+                        prefill_bucket,
+                        over_bucket,
+                        active,
                         kv_bucket,
-                        recent,
-                        cold_pages,
-                        active,
+                        self.recent_owned[r],
                     )
-                } else if any_heavy_cold {
-                    let over_bucket = any_below_bucket && active >= target_bucket;
-                    let over_window = active > min_active.saturating_add(heavy_cold_window);
-                    (
-                        usize::from(over_bucket),
-                        binding,
-                        over_window,
-                        kv_tight,
-                        false,
-                        cold_overloaded,
-                        cp2_pair_busy,
-                        kv_bucket,
-                        active,
-                        cold_pages,
-                        recent,
-                    )
-                } else {
-                    (
-                        active,
-                        binding,
-                        !revisit,
-                        kv_tight,
-                        false,
-                        cold_overloaded,
-                        cp2_pair_busy,
-                        kv_bucket,
-                        recent,
-                        cold_pages,
-                        active,
-                    )
-                }
-            });
+                })
+        } else {
+            (self.next_rr..world)
+                .chain(0..self.next_rr)
+                .filter(|&r| self.has_capacity(r, estimated_pages))
+                .min_by_key(|&r| {
+                    let active = self.active_lanes[r];
+                    let binding = is_binding(r, active);
+                    let revisit = affinity.is_some_and(|a| a.is_warm(r));
+                    let recent = self.recent_owned[r];
+                    let kv_tight = steer_kv && any_non_tight && self.is_kv_tight(r);
+                    let kv_bucket = if any_kv_pressured {
+                        max_kv_headroom.saturating_sub(self.kv_headroom_pages[r])
+                            / KV_HEADROOM_SKEW_PAGES
+                    } else {
+                        0
+                    };
+                    let cold_pages = if balance_cold_pages {
+                        self.effective_prefill_pages(r)
+                    } else {
+                        0
+                    };
+                    let recent_over_slack = (balance_cold_pages || any_kv_pressured)
+                        && balance_fresh_owned
+                        && recent > min_recent.saturating_add(COLD_PREFILL_MAX_RECENT_SLACK);
+                    let cold_overloaded = balance_cold_pages
+                        && cold_pages >= min_cold_pages.saturating_add(COLD_PREFILL_SKEW_PAGES);
+                    let cp2_pair_busy = self.cp2_pair_spread
+                        && world >= 4
+                        && world.is_multiple_of(2)
+                        && active == 0
+                        && self.active_lanes[r ^ 1] > 0;
+                    if balance_fresh_owned {
+                        let over_bucket = any_below_bucket && active >= target_bucket;
+                        let over_window = active > min_active.saturating_add(fresh_window);
+                        (
+                            usize::from(over_bucket),
+                            binding,
+                            over_window,
+                            kv_tight,
+                            recent_over_slack,
+                            cold_overloaded,
+                            cp2_pair_busy,
+                            kv_bucket,
+                            recent,
+                            cold_pages,
+                            active,
+                        )
+                    } else if any_heavy_cold {
+                        let over_bucket = any_below_bucket && active >= target_bucket;
+                        let over_window = active > min_active.saturating_add(heavy_cold_window);
+                        (
+                            usize::from(over_bucket),
+                            binding,
+                            over_window,
+                            kv_tight,
+                            false,
+                            cold_overloaded,
+                            cp2_pair_busy,
+                            kv_bucket,
+                            active,
+                            cold_pages,
+                            recent,
+                        )
+                    } else {
+                        (
+                            active,
+                            binding,
+                            !revisit,
+                            kv_tight,
+                            false,
+                            cold_overloaded,
+                            cp2_pair_busy,
+                            kv_bucket,
+                            recent,
+                            cold_pages,
+                            active,
+                        )
+                    }
+                })
+        };
 
         let Some(rank) = chosen else {
             self.stats.refusals += 1;
@@ -3093,5 +3176,7 @@ impl DpEpStepCoordinator {
 mod multiplex_tests;
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod qos_tests;
 #[cfg(test)]
 mod tests;

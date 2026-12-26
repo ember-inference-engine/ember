@@ -18,6 +18,8 @@
 use crate::dp_ep_spec_policy::hybrid::INLINE_HYBRID_LANES;
 use crate::mtp_serve::split_depth::{fast_min_cal, sanitized_conf, SplitDepthController};
 
+pub(crate) mod high_c_burst;
+
 const HIST_BINS: usize = 256;
 /// Shift-offset extracting a monotone 256-bin logarithmic histogram index
 /// directly from positive IEEE-754 `f64` bits (`64` bins per octave across

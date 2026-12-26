@@ -10,10 +10,14 @@
 //!    `self.dual_mode_p2p_stream` with `PeerTransferSync::RecordEvent(ev)` and
 //!    return `WidePeerHydrationStep::AsyncInFlight` immediately without calling
 //!    `cuStreamSynchronize`.
-//! 2. **ReuseAsync clear ordering**: If `clear_lease_pages` enqueued async
-//!    `cuMemsetD8Async` clears onto `self.stream`, `self.dual_mode_p2p_stream`
-//!    waits on `self.stream` via `event_record` + `stream_wait_event` (GPU-only,
-//!    zero host sync) before issuing any P2P copy onto those pages.
+//! 2. **Cross-stream GPU ordering (`self.stream` -> `dual_mode_p2p_stream`)**:
+//!    Whenever `self.stream` may still have in-flight work touching the
+//!    destination buffers — either async `cuMemsetD8Async` clears from
+//!    `KvHygiene::ReuseAsync` OR an async `SnapshotOverflow` demotion
+//!    (`cuMemcpyDtoHAsync` / `cuMemcpyDtoDAsync` reading a vacated physical hot
+//!    row on `self.stream`) — `self.dual_mode_p2p_stream` waits on `self.stream`
+//!    via `event_record` + `stream_wait_event` (GPU-only, zero host sync) before
+//!    issuing any P2P copy onto those buffers.
 //! 3. **Deadlock-free owner eviction**: Each in-flight hydration registers an
 //!    [`AsyncWidePinWatcher`] on `DualModeWorldState`. If the source rank enters
 //!    `retire_parked_slot_for_eviction_blocking` while the destination rank is
@@ -45,7 +49,7 @@ use crate::dual_mode::transfer::CudaPeerBackend;
 #[cfg(test)]
 use crate::dual_mode::transfer::PeerCopyBackend;
 use crate::prefix_cache::{PackageIdentity, StateArm};
-use crate::serve::snapshot_overflow::RowAt;
+use crate::serve::snapshot_overflow::{RowAt, SnapshotOverflow};
 use crate::session_cache::BlockChain;
 
 #[cfg(test)]
@@ -102,14 +106,13 @@ impl PeerCopyBackend for TestAsyncEventBackend<'_> {
 
     fn event_record(&self, rank: usize, event: u64, stream: u64) -> Result<()> {
         self.inner.event_record(rank, event, stream)?;
-        self.events.record_event(rank, event);
+        self.events.record_event(rank, event, stream);
         Ok(())
     }
 
     fn stream_wait_event(&self, rank: usize, stream: u64, event: u64) -> Result<()> {
-        self.inner.stream_wait_event(rank, stream, event)?;
-        self.events.record_stream_wait();
-        Ok(())
+        self.events.check_stream_wait(rank, stream, event)?;
+        self.inner.stream_wait_event(rank, stream, event)
     }
 }
 
@@ -376,7 +379,7 @@ impl Serving {
         };
 
         let async_p2p_stream = (allow_async
-            && matches!(dst_target, WideHydrationDstTarget::Physical(_))
+            && matches!(dst_target, WideHydrationDstTarget::Physical { .. })
             && self.has_async_wide_hydration_capacity()
             && !self.pending_async_hydration_matches_input((
                 input.ids.as_ptr() as usize,
@@ -394,7 +397,7 @@ impl Serving {
         let (transfer_stream, transfer_sync, pinned_parent_slot, async_event) =
             if let Some((p2p_stream, event, owns_event)) = async_handles {
                 let pinned_parent = if let Some(ps) = parent_slot {
-                    let Some(idx) = self.cached.iter().position(|e| e.slot == ps && !e.poisoned)
+                    let Some(idx) = self.cached_slot_deque_index_matching(ps, |e| !e.poisoned)
                     else {
                         self.release_async_wide_event(event, owns_event);
                         drop(delta_lease);
@@ -411,10 +414,35 @@ impl Serving {
                 } else {
                     None
                 };
-                // Under `KvHygiene::ReuseAsync`, `clear_lease_pages` enqueued
-                // async `cuMemsetD8Async` onto `self.stream`; order `p2p_stream`
-                // strictly after `self.stream` on GPU before issuing P2P copies.
-                if had_dirty_pages && !self.hygiene.fences_reuse_clear() {
+                // Order `p2p_stream` strictly after `self.stream` on GPU (zero
+                // host sync) before issuing BAR1 P2P copies whenever
+                // `self.stream` may still own in-flight work touching the
+                // destination buffers:
+                // 1. Under `KvHygiene::ReuseAsync`, `clear_lease_pages` enqueued
+                //    async `cuMemsetD8Async` onto `self.stream`.
+                // 2. When `dst_target` was vacated by `demote_for_room_in` (or
+                //    an earlier async overflow demotion on `self.stream` has
+                //    not yet settled), `self.stream` may still be reading
+                //    `Pool(row)` via `cuMemcpyDtoHAsync` / `cuMemcpyDtoDAsync`;
+                //    overwriting `Pool(row)` on `p2p_stream` without this fence
+                //    causes a cross-stream WAR race that corrupts the demoted
+                //    overflow row (`restore1 status 3, error 72`).
+                let demoted_hot_row = matches!(
+                    dst_target,
+                    WideHydrationDstTarget::Physical { demoted: true, .. }
+                );
+                if !demoted_hot_row {
+                    let _ = self.poll_wide_parked_overflow_epoch();
+                }
+                let has_unsettled_overflow = demoted_hot_row
+                    || self
+                        .overflow
+                        .as_ref()
+                        .is_some_and(SnapshotOverflow::has_unsettled_writes);
+                let needs_self_stream_fence = (had_dirty_pages
+                    && !self.hygiene.fences_reuse_clear())
+                    || has_unsettled_overflow;
+                if needs_self_stream_fence {
                     let fence_res: Result<()> = {
                         #[cfg(test)]
                         {
@@ -445,9 +473,9 @@ impl Serving {
                     };
                     if let Err(err) = fence_res {
                         serve_err!(
-                            "[  warn  ] Async Wide P2P clear fence failed on rank {}: {err:#}",
-                            self.rank
-                        );
+                        "[  warn  ] Async Wide P2P self.stream fence failed on rank {}: {err:#}",
+                        self.rank
+                    );
                         self.release_async_wide_event(event, owns_event);
                         if let Some(ps) = pinned_parent {
                             self.release_cached_pins(&[ps]);
@@ -600,9 +628,7 @@ impl Serving {
 
         // `execute_pinned_wide_peer_hydration(..., StreamSync)` just synchronized
         // `self.stream`, proving every earlier async overflow write has landed.
-        if let Some(tier) = self.overflow.as_ref() {
-            tier.note_stream_synced();
-        }
+        self.note_overflow_stream_synced();
         // When hydrating through the carved physical transfer row into a virtual
         // overflow destination, move the sealed state row off `transfer_row` on
         // `self.stream` before inserting `virtual_slot` into `self.cached`.
@@ -661,8 +687,10 @@ impl Serving {
         key: PackageIdentity,
         store_chain: Arc<BlockChain>,
     ) -> bool {
-        let parent_still_valid =
-            parent_slot.is_none_or(|ps| self.cached.iter().any(|e| e.slot == ps && !e.poisoned));
+        let parent_still_valid = parent_slot.is_none_or(|ps| {
+            self.cached_entry_by_slot_matching(ps, |e| !e.poisoned)
+                .is_some()
+        });
         if !parent_still_valid {
             drop(delta_lease);
             if let Some(ps) = pinned_parent_slot {
@@ -1439,5 +1467,448 @@ mod tests {
             "poll must never commit hydration receipt when context_dead is true"
         );
         assert_eq!(dm.wide_peer_hydration_stats().rollbacks, 2);
+    }
+
+    #[test]
+    fn async_wide_p2p_hydration_fences_p2p_stream_after_overflow_demotion_even_with_clean_pages() {
+        for hygiene in [
+            ember_core::KvHygiene::Off,
+            ember_core::KvHygiene::Boot,
+            ember_core::KvHygiene::ReuseAsync,
+            ember_core::KvHygiene::Strict,
+        ] {
+            let (world, table, backend) = make_mock_world(2);
+            let dm = world.dual_mode_arc().expect("dm");
+            let events = dm.test_async_wide_events();
+            events.set_defer_recorded_events(true);
+
+            let mut r0 = make_wide_serving(0, &world, true);
+            let mut r1 = make_wide_serving(1, &world, true);
+            r1.hygiene = hygiene;
+            r1.stream = 0x0100;
+            r1.dual_mode_p2p_stream = Some(0x1006);
+            r1.dual_mode_phase1_event = Some(0x2006);
+            let (_raw_top, _transfer) = super::super::virtual_tests::attach_backed_overflow(
+                &mut r1,
+                &table,
+                &backend,
+                4,
+                8,
+                true,
+                super::super::virtual_tests::DEV_OVF_BASE_RANK1,
+                super::super::virtual_tests::HOST_OVF_BASE_RANK1,
+            );
+
+            // Saturate every physical hot snapshot row on Rank 1 (`slot_lo..=slot_hi`)
+            // with distinct idle 2-page local prefixes so async Wide P2P hydration
+            // must call `demote_for_room_in` onto `r1.stream`.
+            let hot_lo = r1.slot_lo;
+            let hot_hi = r1.slot_hi;
+            let mut expected_local_rows = Vec::new();
+            for row in hot_lo..=hot_hi {
+                let local_prefix: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+                    .map(|i| 200_000 + (row as u32) * 1_000 + i)
+                    .collect();
+                let seed = 0x20u8.wrapping_add(row as u8);
+                let _ = park_checkpoint_with_vram_pattern(
+                    &mut r1,
+                    &table,
+                    &backend,
+                    &local_prefix,
+                    row,
+                    None,
+                    seed,
+                );
+                expected_local_rows.push((row, read_state_row(&table, &backend, 1, row as usize)));
+            }
+            assert!(
+                r1.kv_pool.as_ref().unwrap().tier_stats().vram_free >= 16,
+                "clean VRAM headroom must cover peer hydration so had_dirty_pages is false"
+            );
+
+            // Park a 16-page peer prefix on Rank 0.
+            let peer_prefix: Vec<u32> =
+                (0..(16 * PAGE_TOKENS) as u32).map(|i| 11_000 + i).collect();
+            let src_slot = 5i64;
+            let _ = park_checkpoint_with_vram_pattern(
+                &mut r0,
+                &table,
+                &backend,
+                &peer_prefix,
+                src_slot,
+                None,
+                0x91,
+            );
+            let expected_peer_state = read_state_row(&table, &backend, 0, src_slot as usize);
+
+            let mut prompt = peer_prefix.clone();
+            prompt.extend((0..128u32).map(|i| 90_000 + i));
+            let lane = make_batch_lane(prompt);
+
+            let step = r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane, &[], true);
+            assert!(
+                matches!(step, WidePeerHydrationStep::AsyncInFlight),
+                "hygiene={hygiene:?}: full-ring demotion hydration must stay async"
+            );
+            assert_eq!(
+                r1.overflow.as_ref().unwrap().demotions,
+                1,
+                "hygiene={hygiene:?}: saturated hot ring must trigger demote_for_room_in"
+            );
+            assert_eq!(
+                events.stream_sync_count(),
+                0,
+                "hygiene={hygiene:?}: GPU event fence must not stall the host with stream_sync"
+            );
+            assert_eq!(
+                events.stream_wait_count(),
+                1,
+                "hygiene={hygiene:?}: p2p_stream must wait on self.stream before overwriting demoted hot row"
+            );
+            assert_eq!(
+                events.event_record_count(),
+                2,
+                "hygiene={hygiene:?}: expected self.stream fence record + p2p_stream completion record"
+            );
+            assert_eq!(
+                events.take_stream_ops(),
+                vec![
+                    ("event_record", 1, 0x0100, 0x2006),
+                    ("stream_wait_event", 1, 0x1006, 0x2006),
+                    ("event_record", 1, 0x1006, 0x2006),
+                ],
+                "hygiene={hygiene:?}: p2p_stream must strictly wait on self.stream before recording completion"
+            );
+
+            // Signal DMA completion and verify both the demoted overflow row and
+            // the newly hydrated hot row retain bit-exact state bytes.
+            events.complete_event(1, 0x2006);
+            assert!(r1.poll_async_wide_peer_hydration());
+            let hydrated_entry = r1
+                .cached
+                .iter()
+                .find(|e| e.pages.len() == 16)
+                .expect("hydrated peer checkpoint must commit into r1.cached");
+            assert!(
+                hydrated_entry.slot >= hot_lo && hydrated_entry.slot <= hot_hi,
+                "hydrated checkpoint must land in the demoted physical hot row"
+            );
+            assert_eq!(
+                read_state_row(&table, &backend, 1, hydrated_entry.slot as usize),
+                expected_peer_state,
+                "hydrated state row must match Rank 0 source bit-for-bit"
+            );
+            let demoted_entry = r1
+                .cached
+                .iter()
+                .find(|e| r1.overflow_virtual(e.slot))
+                .expect("demoted local checkpoint must live in the overflow tier");
+            let tier = r1.overflow.as_ref().unwrap();
+            let (ovf_ctx, ovf_va) = match tier
+                .peer_state_row_source(demoted_entry.slot)
+                .expect("settled demoted overflow source")
+            {
+                crate::dual_mode::p2p_transfer::PeerStateRowSource::HostOverflowVa(va) => {
+                    (0u64, va)
+                }
+                crate::dual_mode::p2p_transfer::PeerStateRowSource::DeviceOverflowVa(va) => {
+                    (table.rank_memory(1).unwrap().context, va)
+                }
+                other => panic!("expected overflow source for demoted slot, got {other:?}"),
+            };
+            let demoted_bytes =
+                backend.read_bytes(ovf_ctx, ovf_va, super::super::tests::SNAP_ROW_BYTES);
+            let original_bytes = expected_local_rows
+                .iter()
+                .find(|&&(row, _)| row == hydrated_entry.slot)
+                .map(|(_, bytes)| bytes)
+                .expect("demoted row must match the vacated hot row");
+            assert_eq!(
+                &demoted_bytes, original_bytes,
+                "demoted overflow row must retain the evicted local checkpoint bytes intact"
+            );
+        }
+    }
+
+    #[test]
+    fn async_wide_p2p_hydration_fences_free_row_while_overflow_writes_unsettled_and_skips_once_settled(
+    ) {
+        let (world, table, backend) = make_mock_world(2);
+        let dm = world.dual_mode_arc().expect("dm");
+        let events = dm.test_async_wide_events();
+        events.set_defer_recorded_events(true);
+
+        let mut r0 = make_wide_serving(0, &world, true);
+        let mut r1 = make_wide_serving(1, &world, true);
+        r1.hygiene = ember_core::KvHygiene::Off;
+        r1.stream = 0x0101;
+        r1.dual_mode_p2p_stream = Some(0x1007);
+        r1.dual_mode_phase1_event = Some(0x2007);
+        let (raw_top, _transfer) = super::super::virtual_tests::attach_backed_overflow(
+            &mut r1,
+            &table,
+            &backend,
+            4,
+            8,
+            true,
+            super::super::virtual_tests::DEV_OVF_BASE_RANK1,
+            super::super::virtual_tests::HOST_OVF_BASE_RANK1,
+        );
+
+        // Park two distinct 16-page peer prefixes on Rank 0.
+        let prefix_a: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 13_000 + i).collect();
+        let prefix_b: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 33_000 + i).collect();
+        let _ =
+            park_checkpoint_with_vram_pattern(&mut r0, &table, &backend, &prefix_a, 5, None, 0x31);
+        let _ =
+            park_checkpoint_with_vram_pattern(&mut r0, &table, &backend, &prefix_b, 6, None, 0x32);
+
+        let mut prompt_a = prefix_a.clone();
+        prompt_a.extend((0..128u32).map(|i| 91_000 + i));
+        let mut prompt_b = prefix_b.clone();
+        prompt_b.extend((0..128u32).map(|i| 92_000 + i));
+        let lane_a = make_batch_lane(prompt_a);
+        let lane_b = make_batch_lane(prompt_b);
+
+        // Simulate an earlier async overflow demotion on `r1.stream` that freed
+        // a hot row (so this call takes `free_row` with `demoted: false`), while
+        // the overflow write has not yet settled.
+        r1.overflow
+            .as_ref()
+            .unwrap()
+            .mark_slot_unsettled_for_test(raw_top + 1);
+        assert!(matches!(
+            r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_a, &[], true),
+            WidePeerHydrationStep::AsyncInFlight
+        ));
+        assert_eq!(r1.overflow.as_ref().unwrap().demotions, 0);
+        assert_eq!(events.stream_wait_count(), 1);
+        assert_eq!(events.event_record_count(), 2);
+        assert_eq!(
+            events.take_stream_ops(),
+            vec![
+                ("event_record", 1, 0x0101, 0x2007),
+                ("stream_wait_event", 1, 0x1007, 0x2007),
+                ("event_record", 1, 0x1007, 0x2007),
+            ]
+        );
+
+        // Once earlier overflow writes settle, a clean free-row async hydration
+        // must skip the extra self.stream fence (zero steady-state overhead).
+        r1.overflow.as_ref().unwrap().settle_writes_for_test();
+        assert!(matches!(
+            r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane_b, &[], true),
+            WidePeerHydrationStep::AsyncInFlight
+        ));
+        assert_eq!(
+            events.stream_wait_count(),
+            1,
+            "settled overflow tier with clean free row must not emit an extra fence"
+        );
+        assert_eq!(events.event_record_count(), 3);
+        let ops_b = events.take_stream_ops();
+        assert_eq!(ops_b.len(), 1);
+        assert_eq!(ops_b[0].0, "event_record");
+        assert_eq!(ops_b[0].1, 1);
+        assert_eq!(ops_b[0].2, 0x1007);
+    }
+
+    #[test]
+    fn async_wide_p2p_hydration_overflow_fence_failure_rolls_back_without_leaking_resources() {
+        let (world, table, backend) = make_mock_world(2);
+        let dm = world.dual_mode_arc().expect("dm");
+        let events = dm.test_async_wide_events();
+        events.set_defer_recorded_events(true);
+        events.set_fail_stream_wait(true);
+
+        let mut r0 = make_wide_serving(0, &world, true);
+        let mut r1 = make_wide_serving(1, &world, true);
+        r1.hygiene = ember_core::KvHygiene::Off;
+        r1.stream = 0x0102;
+        r1.dual_mode_p2p_stream = Some(0x1008);
+        r1.dual_mode_phase1_event = Some(0x2008);
+        let (_raw_top, transfer) = super::super::virtual_tests::attach_backed_overflow(
+            &mut r1,
+            &table,
+            &backend,
+            4,
+            8,
+            true,
+            super::super::virtual_tests::DEV_OVF_BASE_RANK1,
+            super::super::virtual_tests::HOST_OVF_BASE_RANK1,
+        );
+
+        for row in r1.slot_lo..=r1.slot_hi {
+            let local_prefix: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+                .map(|i| 300_000 + (row as u32) * 1_000 + i)
+                .collect();
+            let _ = park_checkpoint_with_vram_pattern(
+                &mut r1,
+                &table,
+                &backend,
+                &local_prefix,
+                row,
+                None,
+                0x40u8.wrapping_add(row as u8),
+            );
+        }
+
+        let peer_prefix: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 15_000 + i).collect();
+        let src_slot = 5i64;
+        let _ = park_checkpoint_with_vram_pattern(
+            &mut r0,
+            &table,
+            &backend,
+            &peer_prefix,
+            src_slot,
+            None,
+            0xA5,
+        );
+        let mut prompt = peer_prefix.clone();
+        prompt.extend((0..128u32).map(|i| 93_000 + i));
+        let lane = make_batch_lane(prompt);
+
+        let free_before = r1.kv_pool.as_ref().unwrap().tier_stats().vram_free;
+        let step = r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane, &[], true);
+        assert!(matches!(
+            step,
+            WidePeerHydrationStep::Ready {
+                hydrated: false,
+                cached_lookup: None,
+            }
+        ));
+        assert_eq!(
+            backend.peer_copy_count(),
+            0,
+            "failed self.stream fence must abort before submitting any P2P DMA"
+        );
+        assert!(
+            !r0.is_slot_p2p_pinned(src_slot),
+            "source checkpoint pin must release cleanly on fence failure"
+        );
+        assert_eq!(
+            r1.kv_pool.as_ref().unwrap().tier_stats().vram_free,
+            free_before,
+            "delta_lease VRAM pages must return to PagePool on fence failure"
+        );
+        assert!(
+            !r1.has_pending_async_wide_peer_hydration(),
+            "no async hydration slot may remain pending on fence failure"
+        );
+        assert_eq!(
+            r1.dual_mode_phase1_event,
+            Some(0x2008),
+            "reusable async event must be returned cleanly on fence failure"
+        );
+        let expected_reserved: std::collections::BTreeSet<i64> = transfer.into_iter().collect();
+        assert_eq!(
+            r1.reserved_snapshots, expected_reserved,
+            "vacated destination hot row reservation must release cleanly on fence failure"
+        );
+    }
+
+    #[test]
+    fn async_wide_p2p_hydration_fences_after_vram_reclaim_plus_overflow_demotion() {
+        let (world, table, backend) = make_mock_world(2);
+        let dm = world.dual_mode_arc().expect("dm");
+        let events = dm.test_async_wide_events();
+        events.set_defer_recorded_events(true);
+
+        let mut r0 = make_wide_serving(0, &world, true);
+        let mut r1 = make_wide_serving(1, &world, true);
+        r1.hygiene = ember_core::KvHygiene::Off;
+        r1.stream = 0x0103;
+        r1.dual_mode_p2p_stream = Some(0x1009);
+        r1.dual_mode_phase1_event = Some(0x2009);
+        let (_raw_top, _transfer) = super::super::virtual_tests::attach_backed_overflow(
+            &mut r1,
+            &table,
+            &backend,
+            4,
+            8,
+            true,
+            super::super::virtual_tests::DEV_OVF_BASE_RANK1,
+            super::super::virtual_tests::HOST_OVF_BASE_RANK1,
+        );
+
+        // Fill the physical hot ring with 10 × 11-page prefixes (110 pages),
+        // demote the oldest hot row into virtual overflow, and refill that hot
+        // row with another 11-page prefix (121/128 pages used, `vram_free = 7`).
+        // Hydrating a 16-page peer prefix then enters the `need_vram_reclaim`
+        // branch, reclaims the oldest virtual overflow entry (`vram_free = 18`)
+        // while keeping every physical hot row occupied, and runs the second
+        // `demote_for_room_in` path (`wide_p2p_hydration.rs:1738`).
+        let hot_lo = r1.slot_lo;
+        let hot_hi = r1.slot_hi;
+        for row in hot_lo..=hot_hi {
+            let local_prefix: Vec<u32> = (0..(11 * PAGE_TOKENS) as u32)
+                .map(|i| 400_000 + (row as u32) * 4_000 + i)
+                .collect();
+            let _ = park_checkpoint_with_vram_pattern(
+                &mut r1,
+                &table,
+                &backend,
+                &local_prefix,
+                row,
+                None,
+                0x50u8.wrapping_add(row as u8),
+            );
+        }
+        let freed_hot = r1
+            .demote_for_room_in(hot_lo, hot_hi, |_| true)
+            .expect("initial demotion into overflow");
+        let refill_prefix: Vec<u32> = (0..(11 * PAGE_TOKENS) as u32)
+            .map(|i| 600_000 + i)
+            .collect();
+        let _ = park_checkpoint_with_vram_pattern(
+            &mut r1,
+            &table,
+            &backend,
+            &refill_prefix,
+            freed_hot,
+            None,
+            0x77,
+        );
+        r1.overflow.as_ref().unwrap().settle_writes_for_test();
+        let demotions_before = r1.overflow.as_ref().unwrap().demotions;
+        assert!(
+            r1.kv_pool.as_ref().unwrap().tier_stats().vram_free < 16,
+            "setup must force the need_vram_reclaim branch"
+        );
+
+        let peer_prefix: Vec<u32> = (0..(16 * PAGE_TOKENS) as u32).map(|i| 19_000 + i).collect();
+        let _ = park_checkpoint_with_vram_pattern(
+            &mut r0,
+            &table,
+            &backend,
+            &peer_prefix,
+            5,
+            None,
+            0xB3,
+        );
+        let mut prompt = peer_prefix.clone();
+        prompt.extend((0..128u32).map(|i| 94_000 + i));
+        let lane = make_batch_lane(prompt);
+
+        assert!(matches!(
+            r1.try_hydrate_wide_peer_prefix_for_lane_async(&lane, &[], true),
+            WidePeerHydrationStep::AsyncInFlight
+        ));
+        assert_eq!(
+            r1.overflow.as_ref().unwrap().demotions,
+            demotions_before + 1,
+            "need_vram_reclaim branch with full hot ring must demote via demote_for_room_in"
+        );
+        assert_eq!(events.stream_sync_count(), 0);
+        assert_eq!(events.stream_wait_count(), 1);
+        assert_eq!(events.event_record_count(), 2);
+        assert_eq!(
+            events.take_stream_ops(),
+            vec![
+                ("event_record", 1, 0x0103, 0x2009),
+                ("stream_wait_event", 1, 0x1009, 0x2009),
+                ("event_record", 1, 0x1009, 0x2009),
+            ]
+        );
     }
 }

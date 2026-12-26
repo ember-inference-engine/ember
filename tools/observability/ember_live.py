@@ -260,11 +260,11 @@ class MetricsCollector:
         archive_hours: float = 24.0,
         archive_interval_s: float = 30.0,
         display_target: str | None = None,
-        hide_target: bool = False,
+        hide_target: bool | None = None,
     ) -> None:
         self.target = target.rstrip("/")
         self.display_target = display_target.strip() if (display_target and display_target.strip()) else None
-        self.hide_target = bool(hide_target)
+        self.hide_target = (self.display_target is None) if hide_target is None else bool(hide_target)
         self.interval_s = max(0.25, interval_s)
         self.max_samples = max(60, max_samples)
         self.quantile_window_s = max(5.0, quantile_window_s)
@@ -292,6 +292,7 @@ class MetricsCollector:
         self._latest_health: dict[str, Any] | None = None
         self._latest_raw: dict[str, Any] = {}
         self._latest_breakdowns: dict[str, Any] = {}
+        self._latest_gpus: list[dict[str, Any]] = []
         self._connected: bool = False
         self._last_error: str | None = None
         self._last_ok_ts: float | None = None
@@ -421,7 +422,8 @@ class MetricsCollector:
                 win_ref = self._find_window_ref(ts, self.quantile_window_s)
                 short_ref = self._find_window_ref(ts, max(self.interval_s * 3.0, 5.0))
 
-            point = self._build_point(ts, parsed, histos, short_ref, win_ref)
+            gpus = self._extract_gpus(parsed)
+            point = self._build_point(ts, parsed, histos, short_ref, win_ref, gpus)
             breakdowns = self._build_breakdowns(parsed)
             raw_flat = self._build_raw_table(parsed)
 
@@ -450,6 +452,7 @@ class MetricsCollector:
                 self._archive.append(point)
             self._latest_health = health_obj
             self._latest_breakdowns = breakdowns
+            self._latest_gpus = gpus
             self._latest_raw = raw_flat
             self._connected = True
             self._last_error = None
@@ -484,6 +487,69 @@ class MetricsCollector:
         prev = sum_metric(ref.parsed, name, label_filter)
         return safe_delta(curr, prev) / dt
 
+    @staticmethod
+    def _extract_gpus(
+        parsed: dict[str, list[tuple[dict[str, str], float]]],
+    ) -> list[dict[str, Any]]:
+        """Extract sorted per-GPU NVML hardware readings from `ember_gpu_*` gauges."""
+        cards: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _entry(labels: dict[str, str]) -> dict[str, Any]:
+            rank_s = labels.get("rank", "0")
+            gpu_s = labels.get("gpu", rank_s)
+            key = (rank_s, gpu_s)
+            row = cards.get(key)
+            if row is None:
+                try:
+                    rank_val: int | str = int(rank_s)
+                except ValueError:
+                    rank_val = rank_s
+                try:
+                    gpu_val: int | str = int(gpu_s)
+                except ValueError:
+                    gpu_val = gpu_s
+                row = {"rank": rank_val, "gpu": gpu_val}
+                cards[key] = row
+            return row
+
+        for labels, _ in parsed.get("ember_gpu_info", ()):
+            row = _entry(labels)
+            if labels.get("name"):
+                row["name"] = labels["name"]
+
+        numeric_fields = (
+            ("ember_gpu_power_watts", "power_w", 2, 1.0),
+            ("ember_gpu_power_limit_watts", "power_limit_w", 1, 1.0),
+            ("ember_gpu_temperature_celsius", "temp_c", 0, 1.0),
+            ("ember_gpu_utilization_percent", "gpu_util_pct", 0, 1.0),
+            ("ember_gpu_memory_utilization_percent", "mem_util_pct", 0, 1.0),
+            ("ember_gpu_memory_used_bytes", "mem_used_gib", 2, 1.0 / (1024.0**3)),
+            ("ember_gpu_memory_total_bytes", "mem_total_gib", 2, 1.0 / (1024.0**3)),
+            ("ember_gpu_sm_clock_mhz", "sm_mhz", 0, 1.0),
+            ("ember_gpu_sm_max_clock_mhz", "sm_max_mhz", 0, 1.0),
+            ("ember_gpu_mem_clock_mhz", "mem_mhz", 0, 1.0),
+            ("ember_gpu_mem_max_clock_mhz", "mem_max_mhz", 0, 1.0),
+            ("ember_gpu_gpc_clock_vf_offset_mhz", "gpc_vf_offset_mhz", 0, 1.0),
+            ("ember_gpu_mem_clock_vf_offset_mhz", "mem_vf_offset_mhz", 0, 1.0),
+        )
+        for metric_name, field, digits, scale in numeric_fields:
+            for labels, val in parsed.get(metric_name, ()):
+                row = _entry(labels)
+                scaled = val * scale
+                row[field] = int(round(scaled)) if digits == 0 else round(scaled, digits)
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, int | str, int, int | str]:
+            r = item["rank"]
+            g = item["gpu"]
+            return (
+                0 if isinstance(r, int) else 1,
+                r,
+                0 if isinstance(g, int) else 1,
+                g,
+            )
+
+        return sorted(cards.values(), key=_sort_key)
+
     def _build_point(
         self,
         ts: float,
@@ -491,6 +557,7 @@ class MetricsCollector:
         histos: dict[str, list[tuple[float, float]]],
         short_ref: SamplePoint | None,
         win_ref: SamplePoint | None,
+        gpus: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         dt_short = (ts - short_ref.ts) if short_ref is not None else 0.0
         dt_win = (ts - win_ref.ts) if win_ref is not None else 0.0
@@ -844,6 +911,35 @@ class MetricsCollector:
         engram_locked_bytes = sum_metric(parsed, "ember_engram_resident_locked_bytes")
         engram_major_faults = sum_metric(parsed, "ember_engram_gather_major_faults_total")
 
+        # Live per-GPU NVML hardware telemetry (optional; absent when server has no NVML).
+        gpu_rows = gpus if gpus is not None else self._extract_gpus(parsed)
+        gpu_count = len(gpu_rows)
+
+        def _gpu_vals(key: str) -> list[float]:
+            return [float(r[key]) for r in gpu_rows if r.get(key) is not None]
+
+        gpu_powers = _gpu_vals("power_w")
+        gpu_limits = _gpu_vals("power_limit_w")
+        gpu_temps = _gpu_vals("temp_c")
+        gpu_utils = _gpu_vals("gpu_util_pct")
+        gpu_mem_utils = _gpu_vals("mem_util_pct")
+        gpu_mem_useds = _gpu_vals("mem_used_gib")
+        gpu_mem_totals = _gpu_vals("mem_total_gib")
+        gpu_sms = _gpu_vals("sm_mhz")
+        gpu_sm_maxs = _gpu_vals("sm_max_mhz")
+        gpu_mems = _gpu_vals("mem_mhz")
+        gpu_mem_maxs = _gpu_vals("mem_max_mhz")
+        gpu_gpc_vfs = _gpu_vals("gpc_vf_offset_mhz")
+        gpu_mem_vfs = _gpu_vals("mem_vf_offset_mhz")
+
+        gpu_power_w = round(sum(gpu_powers), 1) if gpu_powers else None
+        gpu_power_limit_w = round(sum(gpu_limits), 1) if gpu_limits else None
+        gpu_tok_per_watt = (
+            round(decode_tps / gpu_power_w, 2)
+            if (gpu_power_w is not None and gpu_power_w > 0.0)
+            else None
+        )
+
         return {
             "ts": round(ts, 2),
             "decode_tps": round(decode_tps, 1),
@@ -963,6 +1059,26 @@ class MetricsCollector:
             "engram_locked_gb": round(engram_locked_bytes / 1024**3, 2) if engram_locked_bytes is not None else None,
             "engram_gather_p95_ms": engram_gather_p95,
             "engram_major_faults": round(engram_major_faults) if engram_major_faults is not None else None,
+            "gpu_count": gpu_count,
+            "gpu_power_w": gpu_power_w,
+            "gpu_power_limit_w": gpu_power_limit_w,
+            "gpu_tok_per_watt": gpu_tok_per_watt,
+            "gpu_temp_avg_c": round(sum(gpu_temps) / len(gpu_temps), 1) if gpu_temps else None,
+            "gpu_temp_max_c": int(round(max(gpu_temps))) if gpu_temps else None,
+            "gpu_util_avg_pct": round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None,
+            "gpu_mem_util_avg_pct": (
+                round(sum(gpu_mem_utils) / len(gpu_mem_utils), 1) if gpu_mem_utils else None
+            ),
+            "gpu_mem_used_gib": round(sum(gpu_mem_useds), 1) if gpu_mem_useds else None,
+            "gpu_mem_total_gib": round(sum(gpu_mem_totals), 1) if gpu_mem_totals else None,
+            "gpu_sm_mhz_avg": int(round(sum(gpu_sms) / len(gpu_sms))) if gpu_sms else None,
+            "gpu_sm_max_mhz": int(round(max(gpu_sm_maxs))) if gpu_sm_maxs else None,
+            "gpu_mem_mhz_avg": int(round(sum(gpu_mems) / len(gpu_mems))) if gpu_mems else None,
+            "gpu_mem_max_mhz": int(round(max(gpu_mem_maxs))) if gpu_mem_maxs else None,
+            "gpu_gpc_vf_min_mhz": int(round(min(gpu_gpc_vfs))) if gpu_gpc_vfs else None,
+            "gpu_gpc_vf_max_mhz": int(round(max(gpu_gpc_vfs))) if gpu_gpc_vfs else None,
+            "gpu_mem_vf_min_mhz": int(round(min(gpu_mem_vfs))) if gpu_mem_vfs else None,
+            "gpu_mem_vf_max_mhz": int(round(max(gpu_mem_vfs))) if gpu_mem_vfs else None,
         }
 
     def _build_breakdowns(
@@ -1042,6 +1158,8 @@ class MetricsCollector:
         pre_avg, pre_max = _avg_max("prefill_tps")
         act_avg, act_max = _avg_max("active_requests")
         cache_avg, _ = _avg_max("cached_share_pct")
+        pwr_avg, pwr_max = _avg_max("gpu_power_w")
+        tpw_avg, _ = _avg_max("gpu_tok_per_watt")
         return {
             "span_s": round(span_s, 1),
             "points": n,
@@ -1052,6 +1170,9 @@ class MetricsCollector:
             "active_requests_avg": act_avg,
             "active_requests_max": act_max,
             "cached_share_avg_pct": cache_avg,
+            "gpu_power_w_avg": pwr_avg,
+            "gpu_power_w_max": pwr_max,
+            "gpu_tok_per_watt_avg": tpw_avg,
             "requests_delta": _delta("requests_total"),
             "errors_delta": _delta("errors_total"),
             "shadow_swaps_delta": _delta("shadow_swaps"),
@@ -1125,7 +1246,7 @@ class MetricsCollector:
                 "target": self._public_target(),
                 "hide_target": self.hide_target,
                 "connected": self._connected,
-                "last_error": self._last_error,
+                "last_error": self._public_error(),
                 "last_ok_ts": self._last_ok_ts,
                 "scrape_ms": self._scrape_ms,
                 "scrape_count": self._scrape_count,
@@ -1136,6 +1257,7 @@ class MetricsCollector:
                 "kv_page_tokens": self.page_tokens if self.page_tokens is not None else self._detected_page_tokens,
                 "kv_page_bytes": self.page_bytes,
                 "latest": latest,
+                "gpus": self._latest_gpus,
                 "window_summary": window_summary,
                 "breakdowns": self._latest_breakdowns,
                 "series": series,
@@ -1147,6 +1269,18 @@ class MetricsCollector:
         if self.hide_target:
             return "hidden"
         return self.target
+
+    def _public_error(self) -> str | None:
+        err = self._last_error
+        if not err or (not self.hide_target and self.display_target is None):
+            return err
+        replacement = self.display_target or "target"
+        parsed = urllib.parse.urlsplit(self.target)
+        redacted = err
+        for needle in (self.target, parsed.netloc, parsed.hostname):
+            if needle:
+                redacted = redacted.replace(needle, replacement)
+        return redacted
 
     def raw_metrics(self) -> dict[str, Any]:
         with self._lock:
@@ -1166,6 +1300,233 @@ class MetricsCollector:
             self._stop.wait(wait)
 
 
+# Exact vector path traced from docs/assets/ember-social.png (514.3x111.5) and
+# Retina header crop of the original Ember spacecraft artwork (zero external files).
+_WORDMARK_VIEWBOX = "0 0 514.3 111.5"
+_WORDMARK_SVG_PATH = (
+    "M54.8 34.6L65.3 33.7L89.3 33.8L98.3 34.5L107.3 37.5L111.3 41.1L113.3 44.6L114.2 49.6L113.5 55.6L"
+    "109.7 64.6L102.3 78.0L28.3 78.0L27.3 79.6L27.1 84.6L28.7 87.6L32.3 89.8L36.3 90.7L95.3 91.0L96.1"
+    " 91.6L95.7 92.6L86.5 110.6L85.3 111.4L24.3 111.4L13.3 110.1L6.3 106.9L3.0 103.6L1.0 99.6L0.1 91."
+    "6L2.8 79.6L9.0 67.6L18.9 54.6L29.3 45.3L41.3 38.5ZM78.3 47.6L63.3 47.8L56.3 49.3L48.3 53.4L39.9 "
+    "60.6L40.3 61.5L43.3 61.6L89.3 61.3L92.4 54.6L91.3 50.6L87.3 48.1ZM130.9 34.6L132.3 33.8L152.3 33"
+    ".9L153.7 34.6L153.3 36.9L156.3 35.4L162.3 34.0L181.3 34.0L188.3 36.2L191.3 39.8L192.3 40.0L199.3"
+    " 35.5L208.3 33.9L227.3 34.1L232.3 35.5L235.3 37.4L237.3 39.7L238.9 43.6L239.2 47.6L238.4 52.6L21"
+    "1.9 110.6L210.3 111.2L199.3 111.3L190.3 111.3L188.8 110.6L213.7 56.6L213.9 52.6L213.0 50.6L210.3"
+    " 49.1L205.3 48.7L200.3 49.4L196.3 51.2L189.9 57.6L163.3 111.2L141.3 111.1L141.8 108.6L167.3 55.6"
+    "L167.4 52.6L166.3 50.5L164.3 49.3L160.3 48.7L154.3 49.2L150.6 50.6L146.3 53.6L142.9 57.6L115.3 1"
+    "10.8L114.3 111.3L93.3 111.3L92.6 110.6L92.9 109.6ZM271.2 0.6L272.3 0.0L292.3 0.0L293.3 0.6L277.3"
+    " 33.7L314.3 34.3L323.3 37.5L328.4 42.6L330.7 48.6L330.5 58.6L327.5 68.6L323.6 77.6L316.6 89.6L30"
+    "8.3 99.2L300.3 105.0L291.3 109.0L283.3 110.9L277.3 111.3L218.3 111.2L217.6 110.6L217.9 109.6L233"
+    ".9 75.6ZM270.3 48.5L267.9 51.6L249.3 90.7L274.3 90.9L283.3 89.0L288.3 86.8L294.3 82.3L298.3 77.6"
+    "L302.6 70.6L305.4 62.6L305.6 57.6L304.6 53.6L301.3 50.3L293.3 48.7ZM381.1 33.6L415.3 34.2L423.3 "
+    "36.4L429.0 40.6L431.4 44.6L432.2 48.6L431.6 55.6L428.6 63.6L421.4 77.6L350.3 78.0L349.0 79.6L349"
+    ".0 84.6L352.3 88.8L359.3 90.7L414.3 91.0L414.7 91.6L405.1 110.6L404.3 111.4L347.3 111.3L336.3 10"
+    "9.9L331.3 107.9L327.3 104.3L324.9 100.6L323.6 94.6L323.9 88.6L328.1 74.6L338.1 56.6L346.3 47.1L3"
+    "55.3 40.3L368.3 35.2ZM385.3 47.5L378.3 48.2L372.3 50.2L364.3 55.5L359.4 60.6L360.3 61.5L407.3 61"
+    ".4L410.4 54.6L409.9 51.6L408.3 49.3L402.3 47.7ZM449.0 34.6L450.3 33.8L472.3 34.1L469.3 42.8L478."
+    "3 37.4L484.3 35.2L491.3 34.0L513.3 33.6L514.3 34.6L512.4 38.6L504.3 54.2L478.3 54.4L473.3 55.2L4"
+    "67.3 57.3L461.4 61.6L454.9 70.6L435.7 109.6L434.3 111.3L411.3 111.0Z"
+)
+_SHIP_PNG_B64 = (
+    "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"
+    "3MtMAcm+EZLuq/7rSCDG4zK13GdmO3Fquo0FMlN7fmRDC9vvJnBuH1pGIG0g8NYQkCtZYG4joB9Y30K+uBnHp5qJsZdTNOLoeAOO"
+    "jhFrj5Rj3+Bi7OovweYV+ZjtyMPE8gysrU3FyNJ4tOQGYLA8Fr0l0egrjUZXUSTa80PQmOX3uirF41VlksevSxLcfl4S7/p7eZzz"
+    "q9JYp5dFiX5oZLLa2RFYnB5KnjkEhQl+bPVXRgRJ7SBmG6Qt4jwtEefNsLE5XUt+ifMwu+RnZ7A52t28NdLdzEdqqE5/Nt7c+vIc"
+    "mOe/LT9//ntCjhxXgSNnqMyZb6vJ42To8eRaLUS8+zJlwa/JOkIstVTFoVADfN4eiAIHPfKKhex6qZOp2q1Dq0pJbg9j12gDhhvy"
+    "sbIqE23EwHX5MVhGzFOVE4nqnHDUZAWjLsMDhRGWiHA1QbSfA9Jo0BanBqOJJPdoexlmhuqwZ7wVh6e7CWANmOljdnxVYUN3BWb6"
+    "q3CQZPFRhmknmnCcOcdrtgcHp7pxetsgjk4za77L2T3PB9fTBLN2OQGYPO+GNpycJclNvplZWjq0oYNkdivrh08S4E+RXz5HDH9p"
+    "9wDObukkKV6NDW25GKxKQHth0K9Lkly+SQ80f5rqY7In1t1wS5BM/6zMSuOGrVT9Byd7nT+kFmrfmpoofyw2UjhhbKRw3MBQ4YGh"
+    "sdJTsbHSx0aGStd1tEQbNdWFw1qaomkdbaWjWtqK+zU0RJMUazU1RRNqKvxlntYGYwTeX9PC3JEUJEOcnz1ifGzJK0vZpBf5ZES5"
+    "myHCRfxrnIf4TJTMYGOQvW5RkL2etamWourcSJ5r/9WEcvPeV5CbN4/ArEpgdtHgcSIN5bmVxkLeCIF6r40i73qguuBZtrHii1Z7"
+    "9ZdTvjo4lmmDr/pi8a/LK9EcaoVwF3M4m+u/cDIQXBitjMfqpkKsWJL+ZsklJRjZMd4s42RFumNRnBtKoh2wPNODwJ+KWQIxU0m1"
+    "b2w5u/3xOHPI3rZ+nNk+jBNb+tl6cqbsdD/5273kaXcMLsW+UWJT+vowMepp5iSS7QPs+WMMYB+d28TWY98/PY1HZ2fYdWMmm82s"
+    "IT88sQG3SZpf3MocytCJc1v62P3Nl0imH1m3DFu68tFZEv46O9zup1A3o3+52Wh/Z2Oh+S+xqfpNLT3lq/om6v8ykGj+IrHR+c7d"
+    "1/yFo7vJK2fy/CExtvALt4VPsDVMrDVh62oAB3dD2LsZwsxWG1J7ndemlho/GpmqQ9dQ5UsdA+VPtA2U72noKp3T1FU6b2qi8sLJ"
+    "SutloMzkt0Q/61+ZpJefszmCZBIGzK9pAnwZ7GR8P0wmng11Nm4KcjBMsjVWtzfSUuLNjeC/eSMmfledK/eBKpcjp83nyOvyOWIC"
+    "r7NYnhtopcBLpih1VBE0+WmKesJ0FTakm6jMLLXV3r/C3ejkaKDZlc2xNnePptg+u5Ane3Gr2O3l42W+uN8Wjq8G4/HLwUp0hFvA"
+    "RFNhm6qQ559qr7IlK8qdLYjIjvNHUrAMCX425JGtkO5ritwgS5Qne2OstRDbh6txgBj4+EwPW0d+afcqtib73OZOnJwiKbyuHgfX"
+    "1rM++Oh6Ymhi2DMz7axXZuQ2kzlnNlCw5Z13DuCbe0fYfcfMWV/fMRVjH+/Ddx/vx9fXdrIHDdw7spatS7+wtRsXyXMz0nq6NedV"
+    "VZrXT5Huxk+lEvXvJWaaL2VeZvAioHqFSuETZg3vICnEltowttCC1NmA3S1m72YMI/ra0FwDhmbqr0ykmq/Co63h5GkEOzd9WDnr"
+    "wsRK47WJJd03Vf1F21DxkZ5Y5XtdY+Vv9U1UvrOw0vjFzUUXoV6Gv8R5GyKJJolId/M/QmSSL/zsDe/GuIpXhTvqtwQ76PkbqCs4"
+    "i/hz8vpv3VQ4898iBn5HW8D9SFfA5RnIc5V0+BwVQwHHwEKBb2unLPD11FQMDtRTTkg2Vc/Is9AqqHLUL6+216tt8TRtXelt2tvn"
+    "KR7tdjOYbHLQ2dbgoLu/yFzjZI6J6pUsY5W7WQaKz0rFSi+WmSu/bLdSQa+7Lk5EGeB6tgSFNuo/aAg5nX4SUWy6p/HrCE8p4n0s"
+    "kR9hj9xQG5TEylCfG4aRpmIcm13JnpzJLHXdO76eWHcVzs8wu7r62ONwL2ztpaBr8skXyUNfIaa9vX+I3TTxjDkJ5NoufH/3TXUY"
+    "s7vq+c39+PzSNhboF2iCYMo5Hx0fx/0jTAZ8mJ0MmAw+U8LK7J0+RhPFSE0SFoTZ/Cqz037h4mbyrbOH5BcjC80/TG20CZRaBF4x"
+    "UjN9EJ3sjrhUV9h5mMLG1ZhAa/ArMfdPYqn278YW2v/SMVZ7pq2vfFdLX+ljPWOVH2xlen/oiZUfE5g/1jVS/oyA/ZuxmdpPUhvN"
+    "127uBggNlCAm2AzR/qaIZg718zA7H+5q1uPnKK5yttAPszHWECvLc96fG81zjW0ko9+2UBS8b6MsP89TU0Hgr6OgGCNW08iz0tYv"
+    "tdI0rbHTsmpw1HNqczHwbJAZBlY56kWWO+glLrLUzEw3US2I1FMq8tUQljsq8ZfYKvLriMmbTQScShO+XJtYwGk04ssNGwu4W0zk"
+    "uQfN5Xm3rETcb6yFnN88lHhwV+W/qnXS+r3SSgnWKoIZL7FwZVOM6TctKY4oDZciI8ASWaFOaCqMxprGHJaxB2oy0VwYhfIUH+RE"
+    "OCHZ3wpRbqYUEtZPhstI6joaI9ReF9GOesgLtENVgg9qUjxfDy6Jx8yKQpyYamI3bDw88eb0kWu7RzC9shJHmC2iG7uwgTkBpGsx"
+    "dg9XYc9INcn6Zdg5XMGCOjfc5qWLvfZrF29juAWaIyLOGW6+FpDY6cPWw5iAbARrmQHM6f0JzPAj5k5MdIQD3bN00AOx9O96YtVf"
+    "dI1UXmjoKp6iOKupp3BV20Dhrrm1Bkwt1P4wlai+sLfX+sHHw/B1bKglEkIsX6eEWR1JCrFaHugqTrc11YuyMNDQ09NQnTs2aK79"
+    "963KUv3dMgv1f5ZKteQI0IIMsbJStK6CRqiWSNdDRd7YSsQzsVYQWJqL+DYG8jx7XT7Xmjy2iRpPzliFK6evxeeaaNJjIrn5ihoC"
+    "rpsiR85YkTPfVJk735keM1TlyIUrcOY7qfI4qfT8FA2eXJMmT26ElMGwOnfeQrECJyRJqvAk3UbxdaabHvlws5+97cXfhXtYvsog"
+    "cOdEubGnV+bGeKEoyZ/9LxDVuZGoyY1i122X5Ub/uWkhlj1PqyhahnRvw58zPW2+X+QfhdVLanFiwwSGa5Yi39MQkTZW32f5BmFR"
+    "uC/K4jx/X1OX8ceB1cuIleuxbbAKRydacYLZm8yUca6uw0xXMRoyvP8IctD9ydRM9XuJteZrMztteASYoajEH64+ZrB01Ge3eFrY"
+    "67HsbWyu+YexhebP+ibEzgbKZ8kzf2lL4JbaaL02ITYWS9R+IVZ+aSRR/dncSuM3R2edXzzc9f8I8TP9PSbQ4uuEYKuTaWG2qxID"
+    "rWMtDDXM5kbpXPvfblIF/jsSkeA9EyH/PZLlH2nzOB9p8LgfKnM4HxAoP1Dmcj9Q4fHeE3E47wrl5N7hy8m9JZhP8d8cZ8OfN+9t"
+    "/vx5rEwUzp/3nkBuPr1eTlnEmS8Wys0Xy8vNMyDwO+opCQIjLFR7oyTCe5Fi3ki5n+HTlqI49FVnYqQhl90fPNlVjm1Dy9g17kNj"
+    "b3Z7nSPpfWPfKHto352jk7h+YAy7BsvRvSgMqSTrkz3MXi4MiEJlVCZ2dvXg6Zl9OLF+NSqiI1EeloKBRTXkyceRHRTwSqqt/Fm4"
+    "jfajxrwIrG0rxdiKxVjbUYy2xfHICLL6zcVC7WtjU9XnEmut1xb2OsTCurCkPixEwp5IambLHLWkA7GF5msDE/XnBOi7mrqKRynO"
+    "aekpXTU2VX9obaf72oYY3YFe62Jv8I23k/FPvjKT7wNcTa57OxquD3U3bwhyloRLjXXFfA6XXUvmceaOC5pr/5c3/vz5NBnM+1Be"
+    "bj6XAK5L7O6oypNLIfZeYyjiLi21Vf1mIclSBz31H4xVlQ5Y6yitXVcR+S/m7C6mkIU9EH/vCFtGypxI8tXVnfj88g422cVkspmT"
+    "Ni9s7UBfCU0KhYtwasMULmzaiKVxUcjzjsSioCS0ZxZjTXkthkqqUB4Rj+qIRCwJSyXwp6MiLhpLYl0xVJOOFRVpaClJREmCF8Id"
+    "DZ5bGCrdJXC+MLPWfs0A2sqR8dbqMJWqvfZw14WzmwHsnPRhTp6bmPpHAvYzPUOVTw2NVb83NFJ9ZiHRuuvmYPgiyEMCLyfjWwEu"
+    "4v1h7pKeQCez3HBnMy2Jtpr83AiZa3/JJpj30VsU7xFLaytz5ALVSJpr8+RazeW5Z50U+c/D1OVfZpspvx7zVMf2aCMUBjpgeUEC"
+    "4oM87qws8Hr69a39eH5jN7tn+ZPjE2yRyY29w7iwrRcnZ7pwerYHR4jNhyrCfouWmZ0vCo5HV145dveO4OS6DWhKzcSKhAWoDEpA"
+    "plsEMl0jsTgkDQlujij0l6E+NgztGRFoy49GfX4MqrIjkRHs8MpdonlaT13QqqWreMhIrPq9kUQdxmbqMJOqwcFZE15eevD0ImAT"
+    "E9vaasOJJLmvhwkCPcxe+8lMfvGyN/rWz8l4h5+j8YC3tWGMhZ6anrNE5725ETHX/rKNZPs/SHK/J5Sb9yF5bb6i3DwFJc48sQZX"
+    "zl9PwCmVCHnbrBX4p2RK/LsRGoJneYYKL4ZcNF/ujDXB0+44fDlbgZYIR/LTkfCTWZxtSbY9cWFzJ85Mt2HfaC354Eb2KGLmiJ/1"
+    "bYVYU5+FvsWxKA1zxMqyUhSGhr6sjclAIYG8MbUAzWlFSHHzQl1UGKbyC7AsJAmlflGojg1Gjr8YlQkuqGT+OXuKPxiPH+5i8pO9"
+    "WOWagYHopqGp8scmJMmlVhp/uMq0EBJgiAVx5siKs0ZalC0Sw+yRGGr/WZSP9Z0ID8vNoTLzVn9H8yhnC0MndUWh8txomGt/uUay"
+    "mikx/YcGjzNfk88VkrzW0eJztQ3kuTaGAq6niZAbZyni5UgV+WU2ivx6D1X57kAthdFUI5XNZVaa+1tkeid7fUyubAi3uLs/1e7Z"
+    "pULZi3vNoS8frozHj3sb8eOZfizzNIK9qfYvOqrCyspwy29G6heyB9S3lSSjviAOlZkR7EmZNZmBKAi1+i3ZUfpTcWAc+svqsSgy"
+    "/Nf+Bekv2+IWoDgwltRABIKluhRaWOhrgyURHqiM80ZZAnMgnxsC3azgZmPwk4u1zjWpqfpTK6n2tzKZ/m/+PmLEBlsgM9oWWZG2"
+    "9FzbR0lB1keSg2x7Qj0siwJk5jJXqZGeppLow7lRMdf+ck2Lz3mHQPuBkZAvZyDPk5eIeMpmIq6mmYhnLFOVt/RQF7qF6ikFJInV"
+    "ItNM1RIWmmtkVNhoFTQ7apcvt9Wo7XQ1aO101u1tc9QaXeFmMNkh093W5KSzv8lB62S1ldqVMnOVu9VS1Wd9jhovxj11Xo77GeBy"
+    "vh3udUYh0VLzU01l+ZVRVsotecTMGcy+4hA3pIa4shHpYYUgB4Pf3UyVfnITK7xMdjb7sS8zFZ1ZKcjxk/6R7mv+XUWsFyoS/VAc"
+    "64aCGGekhTghIdARUd7WCHSxgJeD6S9OlgY/WYm1XlkaafxiKdb80c5c9z6BfdrH3rgj1M0i2VasE2cj1ta2M9HmqCrKz/3Xx7n2"
+    "129e6sJ3g7UU/hmpoyCXYKAkyDJRUy6UqGsulWrqN9rpmLY66Fp3uxo4NTloezbaaQcskWpEphspJaQaKi+I1lHMC9EQlrgoCypk"
+    "KvI11or8JksRv9VEyGszked1Uz9pIuLPioW8XWZC7lVi+LtOSvwnfqqCX5PFKmhz0kCzm84f5hrCtf5m8uUFAeLvEwLskeRvg9QA"
+    "K8R6WSCSOSiAQMr8v+r8GDdkRTgjM9wJaSSvk4Id2EgItEesny0S/KyREkhyOlD6c5Kv9HGit/muYAeDQRcz7UE7Y80VdsbakeaG"
+    "2h5aKsqGQt5cVddc+xu0aG2Fd6O0FT6I1hZ95KEm5Lopy4vsFPkqUhFP3ULIVTMT8oxNBDw9AqyBLo8j0ebKGWlx5fTUuRwDdR7H"
+    "WI3LESnLzVdU4XIMlTlyAuo1lDhyWsqc+Srkx+UV5ObpqnDm66jIzTdR48q5q/M5TloCbr6ugFsYZ6k6vsBJ7W6Ou+rVZXHS14Xh"
+    "DsgPJTAHWrJlqZkhdkgPcaRwINDaIjXQDikBti/Sg+0vJfpJz0a5mx9P8rboTPe3qgyXGS+J9xC7hTrqmRiqiuY2Ssy1ufbvpiIn"
+    "9xaB7211rtw7CnLz3yLgvkf9O8r/h0/d0Ffmvb/ATU05x0dfFOlppWor1tIz11cjNa1l42GtZ+pjq2+YHmgjjPeUKMjMtJQdJFpC"
+    "XTXR/Lm/2Fyba/99+59WV7VX7Z3HDgAAAABJRU5ErkJggg=="
+)
+
 DASHBOARD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1174,162 +1535,596 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <title>Ember Mission Control</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --panel: #121722;
-    --panel-alt: #161d2b;
-    --border: #232d42;
-    --text: #e6edf7;
-    --muted: #8b9bb4;
-    --cyan: #22d3ee;
-    --amber: #f59e0b;
-    --green: #10b981;
-    --purple: #a78bfa;
-    --pink: #f472b6;
-    --red: #ef4444;
-    --blue: #60a5fa;
+    --void: #070709;
+    --dial: #0d0d0f;
+    --dial-well: #09090b;
+    --dial-elev: #131315;
+    --hairline: rgba(232, 224, 208, 0.085);
+    --bezel-edge: linear-gradient(135deg, rgba(235, 227, 211, 0.30) 0%, rgba(155, 148, 134, 0.14) 48%, rgba(235, 227, 211, 0.07) 100%);
+    --ivory: #efe8d8;
+    --platinum: #bfb8a8;
+    --muted: #7b756a;
+    --ember: #eb5e28;
+    --ember-bright: #ff864c;
+    --jade: #4ca372;
+    --jade-deep: #245439;
+    --chalcedony: #b794c7;
+    --chalcedony-deep: #6b4f7a;
+    --gold: #cfa35a;
+    --crimson: #df5353;
+    --oct-lg: polygon(10px 0, calc(100% - 10px) 0, 100% 10px, 100% calc(100% - 10px), calc(100% - 10px) 100%, 10px 100%, 0 calc(100% - 10px), 0 10px);
+    --oct-lg-in: polygon(9.5px 0, calc(100% - 9.5px) 0, 100% 9.5px, 100% calc(100% - 9.5px), calc(100% - 9.5px) 100%, 9.5px 100%, 0 calc(100% - 9.5px), 0 9.5px);
+    --oct-sm: polygon(7px 0, calc(100% - 7px) 0, 100% 7px, 100% calc(100% - 7px), calc(100% - 7px) 100%, 7px 100%, 0 calc(100% - 7px), 0 7px);
+    --oct-sm-in: polygon(6.5px 0, calc(100% - 6.5px) 0, 100% 6.5px, 100% calc(100% - 6.5px), calc(100% - 6.5px) 100%, 6.5px 100%, 0 calc(100% - 6.5px), 0 6.5px);
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    background: var(--bg);
-    color: var(--text);
+    background:
+      radial-gradient(ellipse 960px 320px at 50% -60px, rgba(235, 227, 211, 0.032), transparent 72%),
+      var(--void);
+    color: var(--ivory);
     font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: 13px;
     line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
   }
   header {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
-    background: #0e131d;
-    border-bottom: 1px solid var(--border);
+    gap: 10px 16px;
+    padding: 9px 22px;
+    background: rgba(10, 10, 12, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--hairline);
     position: sticky;
     top: 0;
     z-index: 20;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.02em; }
-  .flame {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--green); box-shadow: 0 0 10px var(--green);
+  header::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 1px;
+    background: linear-gradient(90deg, transparent 0%, rgba(235, 94, 40, 0.48) 14%, rgba(232, 224, 208, 0.14) 48%, rgba(76, 163, 114, 0.28) 78%, transparent 100%);
+    pointer-events: none;
   }
-  .flame.down { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .brand { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; }
+  .craft-badge { display: inline-flex; align-items: center; gap: 10px; }
+  .wordmark-svg { height: 15px; width: auto; display: block; flex-shrink: 0; }
+  .craft-img {
+    height: 22px;
+    width: auto;
+    display: block;
+    flex-shrink: 0;
+    user-select: none;
+    pointer-events: none;
+  }
+  .flame {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ember-bright);
+    box-shadow: 0 0 7px var(--ember);
+    flex-shrink: 0;
+    transition: background 0.25s, box-shadow 0.25s;
+  }
+  .flame.down {
+    background: var(--crimson);
+    box-shadow: 0 0 6px rgba(223, 83, 83, 0.6);
+  }
+  .brand h1 {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .wordmark {
+    font-size: 18px;
+    font-weight: 700;
+    font-style: italic;
+    letter-spacing: -0.025em;
+    color: var(--ivory);
+  }
+  .brand-sep {
+    width: 1px;
+    height: 11px;
+    background: var(--hairline);
+    display: inline-block;
+    align-self: center;
+  }
+  .brand-sub {
+    font-size: 9.5px;
+    font-weight: 500;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
   .target-pill {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px; color: var(--muted);
-    background: var(--panel); border: 1px solid var(--border);
-    padding: 3px 8px; border-radius: 999px;
+    font-size: 11px;
+    color: var(--platinum);
+    background: transparent;
+    border: 1px solid var(--hairline);
+    padding: 2px 8px;
+    border-radius: 2px;
   }
   .mode-pill {
-    font-weight: 700; font-size: 11px; letter-spacing: 0.06em;
-    padding: 4px 10px; border-radius: 999px; text-transform: uppercase;
-    border: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 9.5px;
+    letter-spacing: 0.14em;
+    padding: 3px 9px;
+    border-radius: 2px;
+    text-transform: uppercase;
+    border: 1px solid var(--hairline);
+    color: var(--muted);
   }
-  .mode-narrow { background: rgba(34,211,238,0.14); color: var(--cyan); border-color: rgba(34,211,238,0.45); }
-  .mode-wide   { background: rgba(245,158,11,0.14); color: var(--amber); border-color: rgba(245,158,11,0.45); }
+  .mode-narrow {
+    color: var(--ivory);
+    border-color: rgba(239, 232, 216, 0.34);
+    background: rgba(239, 232, 216, 0.05);
+  }
+  .mode-wide {
+    color: var(--ember-bright);
+    border-color: rgba(235, 94, 40, 0.45);
+    background: rgba(235, 94, 40, 0.08);
+  }
+  .gpu-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 2px;
+    color: var(--platinum);
+    border: 1px solid var(--hairline);
+  }
+  .gpu-pill-oc {
+    color: var(--gold);
+    border-color: rgba(207, 163, 90, 0.36);
+    background: rgba(207, 163, 90, 0.06);
+  }
+  .gpu-pill-stock {
+    color: var(--jade);
+    border-color: rgba(76, 163, 114, 0.36);
+    background: rgba(76, 163, 114, 0.06);
+  }
   .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .btn {
-    background: var(--panel); color: var(--text); border: 1px solid var(--border);
-    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  .win-track {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 2px;
+    background: var(--dial-well);
+    border: 1px solid var(--hairline);
+    border-radius: 2px;
   }
-  .btn:hover { border-color: var(--cyan); }
-  .btn.active { background: rgba(34,211,238,0.16); border-color: var(--cyan); color: var(--cyan); }
-  main { padding: 14px 18px 36px; max-width: 1700px; margin: 0 auto; }
+  .btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--hairline);
+    padding: 3px 9px;
+    border-radius: 2px;
+    cursor: pointer;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.02em;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+  }
+  .win-track .btn {
+    border-color: transparent;
+    padding: 2px 7px;
+  }
+  .btn:hover { color: var(--ivory); border-color: rgba(239, 232, 216, 0.28); }
+  .win-track .btn:hover { border-color: transparent; background: rgba(239, 232, 216, 0.04); }
+  .btn.active {
+    color: var(--ivory);
+    border-color: rgba(235, 94, 40, 0.55);
+    background: rgba(235, 94, 40, 0.12);
+  }
+  main { padding: 14px 22px 36px; max-width: 1740px; margin: 0 auto; }
   .banner {
-    display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px;
-    background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.4); color: #fecaca;
+    display: none;
+    margin-bottom: 12px;
+    padding: 8px 13px;
+    border-radius: 2px;
+    background: rgba(223, 83, 83, 0.08);
+    border: 1px solid rgba(223, 83, 83, 0.35);
+    color: #f0baba;
+    font-size: 12px;
   }
   .banner.show { display: block; }
+
+  /* Top Deck: Octagonal Genta-Tribute Telemetry Chronometer + Integrated 5x2 Monobloc */
+  .top-deck {
+    display: grid;
+    grid-template-columns: 286px minmax(0, 1fr);
+    gap: 14px;
+    align-items: stretch;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 1220px) {
+    .top-deck { grid-template-columns: 1fr; }
+  }
+  .chrono-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+  }
+  .ro-svg {
+    width: 284px;
+    height: 284px;
+    max-width: 100%;
+    display: block;
+    filter: drop-shadow(0 10px 26px rgba(0, 0, 0, 0.55));
+  }
+  .ro-screw {
+    fill: #171614;
+    stroke: rgba(235, 227, 211, 0.28);
+    stroke-width: 0.6;
+  }
+  .ro-slot {
+    stroke: rgba(7, 7, 9, 0.92);
+    stroke-width: 0.85;
+    stroke-linecap: round;
+  }
+  .ro-baton {
+    stroke: #efe8d8;
+    stroke-width: 1.75;
+    stroke-linecap: butt;
+  }
+  .ro-tick-maj {
+    stroke: rgba(239, 232, 216, 0.55);
+    stroke-width: 1.0;
+  }
+  .ro-tick {
+    stroke: rgba(239, 232, 216, 0.24);
+    stroke-width: 0.65;
+  }
+  .ro-stick-maj {
+    stroke: rgba(239, 232, 216, 0.5);
+    stroke-width: 0.85;
+  }
+  .ro-stick {
+    stroke: rgba(239, 232, 216, 0.2);
+    stroke-width: 0.55;
+  }
+  .ro-num {
+    fill: #8d867a;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 7.5px;
+    text-anchor: middle;
+    letter-spacing: 0.02em;
+  }
+  .ro-sublbl {
+    fill: #7b756a;
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 5.8px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-anchor: middle;
+  }
+  .ro-subval {
+    fill: #efe8d8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 7.2px;
+    font-weight: 500;
+    text-anchor: middle;
+  }
+  .ro-hand {
+    transform-box: view-box;
+    transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .ro-hand-main { transform-origin: 150px 150px; }
+  .ro-hand-pwr { transform-origin: 92px 152px; }
+  .ro-hand-cache { transform-origin: 208px 152px; }
+  .ro-hand-kv { transform-origin: 150px 210px; }
+
+  /* Integrated Octagonal Monobloc KPI Bridge (1px octagonal chamfered bezel, zero orphan tiles) */
+  .hero-shell {
+    padding: 1px;
+    background: var(--bezel-edge);
+    clip-path: var(--oct-lg);
+    height: 100%;
+  }
   .hero-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 10px;
-    margin-bottom: 14px;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--hairline);
+    clip-path: var(--oct-lg-in);
+    height: 100%;
+  }
+  @media (max-width: 1080px) {
+    .hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .kpi {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 11px 13px; min-width: 0; overflow: hidden;
+    background: linear-gradient(180deg, #101012 0%, #0c0c0e 100%);
+    padding: 11px 15px 10px;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
   }
-  .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi .val { font-size: 21px; font-weight: 700; margin-top: 3px; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .kpi .val-note { font-size: 12px; font-weight: 600; color: var(--cyan); margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  /* Slim applied horological baton index beside each label */
+  .baton {
+    width: 11px;
+    height: 1.5px;
+    flex-shrink: 0;
+    background: var(--platinum);
+    opacity: 0.7;
+  }
+  .baton-ember { background: var(--ember-bright); opacity: 1; }
+  .baton-gold { background: var(--gold); opacity: 0.95; }
+  .baton-jade { background: var(--jade); opacity: 0.95; }
+  .baton-chalcedony { background: var(--chalcedony); opacity: 0.95; }
+  .kpi .label {
+    font-size: 9.5px;
+    font-weight: 500;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.13em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi .val {
+    font-size: 21px;
+    font-weight: 500;
+    margin-top: 5px;
+    line-height: 1.15;
+    color: var(--ivory);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+  }
+  .kpi .val-note {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--jade);
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi .sub {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* Slim full-width GPU crown strip inside the monobloc when NVML metrics are active */
+  .kpi-crown {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    padding: 8px 15px;
+    background: linear-gradient(90deg, #111113 0%, #0d0d0f 100%);
+  }
+  .kpi-crown .val { font-size: 15px; margin-top: 0; }
+  .kpi-crown .val-note { margin-top: 0; }
+  .kpi-crown .sub { margin-top: 0; }
+
+  /* Slim 1px octagonal-chamfered instrument bezels */
   .charts-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 14px;
+  }
+  @media (max-width: 1320px) {
+    .charts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .charts-grid { grid-template-columns: 1fr; }
   }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-    padding: 12px 14px;
+    padding: 1px;
+    background: var(--bezel-edge);
+    clip-path: var(--oct-sm);
+    min-width: 0;
+  }
+  .card-in {
+    background: linear-gradient(180deg, #111113 0%, #0c0c0e 100%);
+    clip-path: var(--oct-sm-in);
+    padding: 11px 13px 12px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
   }
   .card-head {
-    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
-    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    min-height: 18px;
   }
-  .card-head h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text); }
-  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
-  .legend span { display: inline-flex; align-items: center; gap: 5px; }
-  .swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
-  canvas.chart { width: 100%; height: 170px; display: block; }
+  .card-head h2 {
+    margin: 0;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ivory);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .unit-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    gap: 10px;
+    margin-bottom: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--hairline);
+    font-size: 10px;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .swatch { width: 9px; height: 1.5px; display: inline-block; }
+
+  /* Recessed Petite Tapisserie dial well */
+  canvas.chart {
+    width: 100%;
+    height: 170px;
+    display: block;
+    background-color: var(--dial-well);
+    background-image:
+      linear-gradient(rgba(235, 227, 211, 0.022) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(235, 227, 211, 0.022) 1px, transparent 1px);
+    background-size: 7px 7px;
+    border: 1px solid var(--hairline);
+    cursor: crosshair;
+  }
   .detail-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 14px;
   }
+  @media (max-width: 1360px) {
+    .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .detail-grid { grid-template-columns: 1fr; }
+  }
+  .detail-card-head {
+    margin-bottom: 6px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--hairline);
+  }
   .kv-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  .kv-table tr { border-bottom: 1px solid rgba(35,45,66,0.55); }
+  .kv-table tr { border-bottom: 1px solid rgba(232, 224, 208, 0.045); }
+  .kv-table tr:hover { background: rgba(232, 224, 208, 0.022); }
   .kv-table tr:last-child { border-bottom: none; }
-  .kv-table td { padding: 5px 4px; }
-  .kv-table td:last-child { text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .bar-wrap { height: 7px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px; }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--blue)); transition: width 0.25s; }
-  .bar-fill-host { height: 100%; background: linear-gradient(90deg, var(--purple), var(--cyan)); transition: width 0.25s; }
-  .explorer { margin-top: 14px; }
+  .kv-table td { padding: 4.5px 2px; font-size: 11.5px; }
+  .kv-table td:last-child {
+    text-align: right;
+    color: var(--ivory);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+  }
+  .bar-wrap {
+    height: 3px;
+    background: rgba(232, 224, 208, 0.07);
+    overflow: hidden;
+    margin-top: 6px;
+  }
+  .bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--jade-deep), var(--jade));
+    transition: width 0.25s;
+  }
+  .bar-fill-host {
+    height: 100%;
+    background: linear-gradient(90deg, var(--chalcedony-deep), var(--chalcedony));
+    transition: width 0.25s;
+  }
+  .explorer { margin-top: 12px; }
   .explorer input {
-    width: 100%; max-width: 420px; padding: 7px 10px; border-radius: 6px;
-    border: 1px solid var(--border); background: #0d121c; color: var(--text);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    width: 100%;
+    max-width: 440px;
+    padding: 6px 10px;
+    border-radius: 2px;
+    border: 1px solid var(--hairline);
+    background: var(--dial-well);
+    color: var(--ivory);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
   }
+  .explorer input:focus { outline: none; border-color: rgba(235, 94, 40, 0.55); }
   .raw-list {
-    margin-top: 8px; max-height: 300px; overflow: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
-    background: #0d121c; border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+    margin-top: 8px;
+    max-height: 300px;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    background: var(--dial-well);
+    border: 1px solid var(--hairline);
+    padding: 8px;
   }
-  .raw-row { display: flex; justify-content: space-between; gap: 12px; padding: 2px 4px; border-bottom: 1px solid rgba(35,45,66,0.35); }
-  .raw-row:hover { background: rgba(34,211,238,0.06); }
-  .c-cyan { color: var(--cyan); }
-  .c-amber { color: var(--amber); }
-  .c-green { color: var(--green); }
-  .c-purple { color: var(--purple); }
-  .c-red { color: var(--red); }
+  .raw-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 4px;
+    border-bottom: 1px solid rgba(232, 224, 208, 0.045);
+  }
+  .raw-row:hover { background: rgba(235, 94, 40, 0.06); }
+  .c-ember { color: var(--ember-bright); }
+  .c-gold { color: var(--gold); }
+  .c-jade { color: var(--jade); }
+  .c-chalcedony { color: var(--chalcedony); }
+  .c-titanium { color: var(--platinum); }
+  .c-ivory { color: var(--ivory); }
+  .c-red { color: var(--crimson); }
   .c-muted { color: var(--muted); }
+  .c-cyan { color: var(--ember-bright); }
+  .c-amber { color: var(--gold); }
+  .c-green { color: var(--jade); }
+  .c-purple { color: var(--chalcedony); }
+  .c-blue { color: var(--platinum); }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <div id="statusDot" class="flame down"></div>
-    <h1>Ember Mission Control</h1>
-    <span id="targetPill" class="target-pill">connecting…</span>
+    <div class="craft-badge">
+      <div id="statusDot" class="flame down" title="Server link status"></div>
+      <h1 aria-label="Ember Mission Control">
+        <svg class="wordmark-svg" width="69" height="15" viewBox="__WM_VIEWBOX__" fill="none" role="img" aria-label="ember">
+          <path id="ro-wordmark-path" fill-rule="evenodd" fill="#efe8d8" d="__WM_PATH__" />
+        </svg>
+        <img class="craft-img" src="data:image/png;base64,__SHIP_B64__" alt="" />
+        <span class="brand-sep"></span><span class="brand-sub">Mission Control</span>
+      </h1>
+    </div>
+    <span id="targetPill" class="target-pill" style="display:none;"></span>
     <span id="modePill" class="mode-pill">—</span>
+    <span id="gpuPill" class="gpu-pill" style="display:none;"></span>
   </div>
   <div class="controls">
-    <span id="metaInfo" class="c-muted" style="font-size:11px;"></span>
-    <button class="btn" data-win="60">1m</button>
-    <button class="btn active" data-win="300">5m</button>
-    <button class="btn" data-win="900">15m</button>
-    <button class="btn" data-win="1800">30m</button>
-    <button class="btn" data-win="3600">1h</button>
-    <button class="btn" data-win="10800">3h</button>
-    <button class="btn" data-win="21600">6h</button>
-    <button class="btn" data-win="43200">12h</button>
-    <button class="btn" data-win="86400">24h</button>
+    <span id="metaInfo" class="c-muted" style="font-size:10.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"></span>
+    <div class="win-track" role="group" aria-label="Time window">
+      <button class="btn" data-win="60">1m</button>
+      <button class="btn active" data-win="300">5m</button>
+      <button class="btn" data-win="900">15m</button>
+      <button class="btn" data-win="1800">30m</button>
+      <button class="btn" data-win="3600">1h</button>
+      <button class="btn" data-win="10800">3h</button>
+      <button class="btn" data-win="21600">6h</button>
+      <button class="btn" data-win="43200">12h</button>
+      <button class="btn" data-win="86400">24h</button>
+    </div>
     <button id="pauseBtn" class="btn">Pause</button>
     <button id="rawToggleBtn" class="btn">Raw Metrics</button>
   </div>
@@ -1338,130 +2133,326 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <main>
   <div id="errBanner" class="banner"></div>
 
-  <section class="hero-grid">
-    <div class="kpi"><div class="label">Decode Throughput</div><div id="kDecode" class="val c-cyan">—</div><div id="kDecodeSub" class="sub">tok/s (fleet)</div></div>
-    <div class="kpi"><div class="label">Decode / Lane</div><div id="kDecodeLane" class="val c-cyan">—</div><div id="kDecodeLaneSub" class="sub">tok/s per lane</div></div>
-    <div class="kpi"><div class="label">Prefill Throughput</div><div id="kPrefill" class="val c-amber">—</div><div id="kPrefillSub" class="sub">tok/s</div></div>
-    <div class="kpi"><div class="label">Active / Queue</div><div id="kConc" class="val">—</div><div id="kConcSub" class="sub">lanes —</div></div>
-    <div class="kpi"><div class="label">TTFT p50 / p95</div><div id="kTtft" class="val c-green">—</div><div id="kTtftSub" class="sub">p99 —</div></div>
-    <div class="kpi"><div class="label">ITL p50 / p95</div><div id="kItl" class="val c-blue">—</div><div id="kItlSub" class="sub">p99 —</div></div>
-    <div class="kpi"><div class="label">MTP + SA-16</div><div id="kSpec" class="val c-purple">—</div><div id="kSpecSub" class="sub">SA acc —</div></div>
-    <div class="kpi"><div class="label">Shadow EPLB</div><div id="kShadow" class="val c-amber">—</div><div id="kShadowSub" class="sub">mode —</div></div>
-    <div class="kpi">
-      <div class="label">KV Cache (VRAM + Host)</div>
-      <div id="kKv" class="val">—</div>
-      <div id="kKvTok" class="val-note" style="display:none;"></div>
-      <div class="bar-wrap"><div id="kKvBar" class="bar-fill" style="width:0%"></div></div>
-      <div id="kKvSub" class="sub">VRAM —</div>
-      <div id="kKvHostBarWrap" class="bar-wrap" style="display:none;margin-top:4px;"><div id="kKvHostBar" class="bar-fill-host" style="width:0%"></div></div>
-      <div id="kKvHostSub" class="sub">Host offload —</div>
+  <div class="top-deck">
+    <aside class="chrono-wrap" aria-label="Ember Telemetry Chronometer">
+      <svg id="roChrono" class="ro-svg" viewBox="0 0 300 300" fill="none">
+        <defs>
+          <linearGradient id="ro-bezel-stroke" x1="30" y1="24" x2="270" y2="276" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#efe8d8" stop-opacity="0.46" />
+            <stop offset="45%" stop-color="#9e9686" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="#efe8d8" stop-opacity="0.10" />
+          </linearGradient>
+          <linearGradient id="ro-bezel-fill" x1="28" y1="22" x2="272" y2="278" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#181715" />
+            <stop offset="50%" stop-color="#111113" />
+            <stop offset="100%" stop-color="#0b0b0d" />
+          </linearGradient>
+          <radialGradient id="ro-dial-shade" cx="50%" cy="42%" r="58%">
+            <stop offset="0%" stop-color="#121215" />
+            <stop offset="100%" stop-color="#070709" />
+          </radialGradient>
+          <pattern id="ro-tapisserie" width="6" height="6" patternUnits="userSpaceOnUse">
+            <rect width="6" height="6" fill="transparent" />
+            <rect x="0.6" y="0.6" width="4.4" height="4.4" fill="rgba(239,232,216,0.026)" />
+            <path d="M0.6 5.0 L0.6 0.6 L5.0 0.6" stroke="rgba(239,232,216,0.05)" stroke-width="0.45" />
+            <path d="M5.0 0.6 L5.0 5.0 L0.6 5.0" stroke="rgba(0,0,0,0.34)" stroke-width="0.45" />
+          </pattern>
+          <clipPath id="ro-dial-clip">
+            <circle cx="150" cy="150" r="114.5" />
+          </clipPath>
+        </defs>
+
+        <!-- Octagonal bezel (Genta tribute): octagonal outer profile, perfect circular inner opening -->
+        <polygon points="283.0,205.1 205.1,283.0 94.9,283.0 17.0,205.1 17.0,94.9 94.9,17.0 205.1,17.0 283.0,94.9" fill="url(#ro-bezel-fill)" stroke="url(#ro-bezel-stroke)" stroke-width="1.15" />
+        <circle cx="150" cy="150" r="117.6" fill="#070709" stroke="rgba(239,232,216,0.22)" stroke-width="0.9" />
+
+        <!-- 8 flush tangentially aligned hexagonal bezel screws (centered at r=131) -->
+        <polygon points="275.0,201.8 271.6,204.4 267.6,202.7 267.1,198.5 270.5,195.9 274.4,197.5" class="ro-screw" /><line x1="272.0" y1="197.7" x2="270.0" y2="202.5" class="ro-slot" />
+        <polygon points="201.8,275.0 197.5,274.4 195.9,270.5 198.5,267.1 202.7,267.6 204.4,271.6" class="ro-screw" /><line x1="202.5" y1="270.0" x2="197.7" y2="272.0" class="ro-slot" />
+        <polygon points="98.2,275.0 95.6,271.6 97.3,267.6 101.5,267.1 104.1,270.5 102.5,274.4" class="ro-screw" /><line x1="102.3" y1="272.0" x2="97.5" y2="270.0" class="ro-slot" />
+        <polygon points="25.0,201.8 25.6,197.5 29.5,195.9 32.9,198.5 32.4,202.7 28.4,204.4" class="ro-screw" /><line x1="30.0" y1="202.5" x2="28.0" y2="197.7" class="ro-slot" />
+        <polygon points="25.0,98.2 28.4,95.6 32.4,97.3 32.9,101.5 29.5,104.1 25.6,102.5" class="ro-screw" /><line x1="28.0" y1="102.3" x2="30.0" y2="97.5" class="ro-slot" />
+        <polygon points="98.2,25.0 102.5,25.6 104.1,29.5 101.5,32.9 97.3,32.4 95.6,28.4" class="ro-screw" /><line x1="97.5" y1="30.0" x2="102.3" y2="28.0" class="ro-slot" />
+        <polygon points="201.8,25.0 204.4,28.4 202.7,32.4 198.5,32.9 195.9,29.5 197.5,25.6" class="ro-screw" /><line x1="197.7" y1="28.0" x2="202.5" y2="30.0" class="ro-slot" />
+        <polygon points="275.0,98.2 274.4,102.5 270.5,104.1 267.1,101.5 267.6,97.3 271.6,95.6" class="ro-screw" /><line x1="270.0" y1="97.5" x2="272.0" y2="102.3" class="ro-slot" />
+
+        <!-- Recessed Petite Tapisserie dial -->
+        <circle cx="150" cy="150" r="114.5" fill="url(#ro-dial-shade)" stroke="rgba(239,232,216,0.12)" stroke-width="0.7" />
+        <circle cx="150" cy="150" r="114.0" fill="url(#ro-tapisserie)" clip-path="url(#ro-dial-clip)" />
+
+        <!-- Outer velocity chapter ring (0 -> 16k tok/s across 240 deg) -->
+        <path d="M 53.4 205.8 A 111.5 111.5 0 1 1 246.6 205.8" stroke="rgba(239,232,216,0.14)" stroke-width="0.6" />
+        <line x1="59.5" y1="202.2" x2="50.8" y2="207.2" class="ro-baton" />
+        <text x="67.3" y="200.8" class="ro-num">0</text>
+        <line x1="47.9" y1="192.3" x2="44.2" y2="193.8" class="ro-tick" />
+        <line x1="43.3" y1="178.6" x2="39.4" y2="179.6" class="ro-tick" />
+        <line x1="40.4" y1="164.4" x2="36.5" y2="164.9" class="ro-tick" />
+        <line x1="42.5" y1="150.0" x2="35.5" y2="150.0" class="ro-tick-maj" />
+        <line x1="40.4" y1="135.6" x2="36.5" y2="135.1" class="ro-tick" />
+        <line x1="43.3" y1="121.4" x2="39.4" y2="120.4" class="ro-tick" />
+        <line x1="47.9" y1="107.7" x2="44.2" y2="106.2" class="ro-tick" />
+        <line x1="59.5" y1="97.8" x2="50.8" y2="92.8" class="ro-baton" />
+        <text x="67.3" y="105.2" class="ro-num">4k</text>
+        <line x1="62.3" y1="82.7" x2="59.2" y2="80.3" class="ro-tick" />
+        <line x1="71.9" y1="71.9" x2="69.0" y2="69.0" class="ro-tick" />
+        <line x1="82.7" y1="62.3" x2="80.3" y2="59.2" class="ro-tick" />
+        <line x1="96.3" y1="56.9" x2="92.8" y2="50.8" class="ro-tick-maj" />
+        <line x1="107.7" y1="47.9" x2="106.2" y2="44.2" class="ro-tick" />
+        <line x1="121.4" y1="43.3" x2="120.4" y2="39.4" class="ro-tick" />
+        <line x1="135.6" y1="40.4" x2="135.1" y2="36.5" class="ro-tick" />
+        <line x1="150.0" y1="45.5" x2="150.0" y2="35.5" class="ro-baton" />
+        <text x="150.0" y="57.5" class="ro-num">8k</text>
+        <line x1="164.4" y1="40.4" x2="164.9" y2="36.5" class="ro-tick" />
+        <line x1="178.6" y1="43.3" x2="179.6" y2="39.4" class="ro-tick" />
+        <line x1="192.3" y1="47.9" x2="193.8" y2="44.2" class="ro-tick" />
+        <line x1="203.8" y1="56.9" x2="207.2" y2="50.8" class="ro-tick-maj" />
+        <line x1="217.3" y1="62.3" x2="219.7" y2="59.2" class="ro-tick" />
+        <line x1="228.1" y1="71.9" x2="231.0" y2="69.0" class="ro-tick" />
+        <line x1="237.7" y1="82.7" x2="240.8" y2="80.3" class="ro-tick" />
+        <line x1="240.5" y1="97.8" x2="249.2" y2="92.8" class="ro-baton" />
+        <text x="232.7" y="105.2" class="ro-num">12k</text>
+        <line x1="252.1" y1="107.7" x2="255.8" y2="106.2" class="ro-tick" />
+        <line x1="256.7" y1="121.4" x2="260.6" y2="120.4" class="ro-tick" />
+        <line x1="259.6" y1="135.6" x2="263.5" y2="135.1" class="ro-tick" />
+        <line x1="257.5" y1="150.0" x2="264.5" y2="150.0" class="ro-tick-maj" />
+        <line x1="259.6" y1="164.4" x2="263.5" y2="164.9" class="ro-tick" />
+        <line x1="256.7" y1="178.6" x2="260.6" y2="179.6" class="ro-tick" />
+        <line x1="252.1" y1="192.3" x2="255.8" y2="193.8" class="ro-tick" />
+        <line x1="240.5" y1="202.2" x2="249.2" y2="207.2" class="ro-baton" />
+        <text x="232.7" y="200.8" class="ro-num">16k</text>
+
+        <!-- 12 o'clock applied wordmark & Dual-Mode escapement aperture -->
+        <svg x="125" y="68.5" width="50" height="10.8" viewBox="__WM_VIEWBOX__" overflow="visible">
+          <path fill-rule="evenodd" fill="#efe8d8" d="__WM_PATH__" />
+        </svg>
+        <rect x="119" y="84" width="62" height="13.5" rx="1" fill="#070709" stroke="rgba(239,232,216,0.22)" stroke-width="0.65" />
+        <text id="roModeVal" x="150" y="93.2" fill="#7b756a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="6.8" font-weight="600" letter-spacing="0.12em" text-anchor="middle">STANDBY</text>
+
+        <!-- 9 o'clock Azurage Subdial: GPU Power Envelope (or Decode/Prefill Balance) -->
+        <g>
+          <circle cx="92" cy="152" r="28" fill="#070709" stroke="rgba(239,232,216,0.18)" stroke-width="0.65" />
+          <circle cx="92" cy="152" r="22" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <circle cx="92" cy="152" r="16" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <path d="M 117.4 154.7 A 25.5 25.5 0 0 1 114.1 164.8" stroke="rgba(235,94,40,0.65)" stroke-width="1.3" />
+          <line x1="72.3" y1="163.4" x2="69.1" y2="165.2" class="ro-stick-maj" />
+          <line x1="67.5" y1="152.0" x2="65.5" y2="152.0" class="ro-stick" />
+          <line x1="72.3" y1="140.6" x2="69.1" y2="138.8" class="ro-stick-maj" />
+          <line x1="79.8" y1="130.8" x2="78.8" y2="129.1" class="ro-stick" />
+          <line x1="92.0" y1="129.2" x2="92.0" y2="125.5" class="ro-stick-maj" />
+          <line x1="104.2" y1="130.8" x2="105.2" y2="129.1" class="ro-stick" />
+          <line x1="111.7" y1="140.6" x2="114.9" y2="138.8" class="ro-stick-maj" />
+          <line x1="116.5" y1="152.0" x2="118.5" y2="152.0" class="ro-stick" />
+          <line x1="111.7" y1="163.4" x2="114.9" y2="165.2" class="ro-stick-maj" />
+          <text id="roPwrLbl" x="92" y="140.5" class="ro-sublbl">PWR</text>
+          <text id="roPwrVal" x="92" y="170.5" class="ro-subval">—</text>
+          <g id="roPwrHand" class="ro-hand ro-hand-pwr" style="transform:rotate(-120deg)">
+            <line x1="92" y1="156" x2="92" y2="130.5" stroke="#cfa35a" stroke-width="1.25" stroke-linecap="round" />
+          </g>
+          <circle cx="92" cy="152" r="2.2" fill="#cfa35a" stroke="#070709" stroke-width="0.6" />
+        </g>
+
+        <!-- 3 o'clock Azurage Subdial: Prefix Cache Warmth (0 -> 100%) -->
+        <g>
+          <circle cx="208" cy="152" r="28" fill="#070709" stroke="rgba(239,232,216,0.18)" stroke-width="0.65" />
+          <circle cx="208" cy="152" r="22" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <circle cx="208" cy="152" r="16" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <path d="M 233.4 154.7 A 25.5 25.5 0 0 1 230.1 164.8" stroke="rgba(76,163,114,0.75)" stroke-width="1.3" />
+          <line x1="188.3" y1="163.4" x2="185.1" y2="165.2" class="ro-stick-maj" />
+          <line x1="183.5" y1="152.0" x2="181.5" y2="152.0" class="ro-stick" />
+          <line x1="188.3" y1="140.6" x2="185.1" y2="138.8" class="ro-stick-maj" />
+          <line x1="195.8" y1="130.8" x2="194.8" y2="129.1" class="ro-stick" />
+          <line x1="208.0" y1="129.2" x2="208.0" y2="125.5" class="ro-stick-maj" />
+          <line x1="220.2" y1="130.8" x2="221.2" y2="129.1" class="ro-stick" />
+          <line x1="227.7" y1="140.6" x2="230.9" y2="138.8" class="ro-stick-maj" />
+          <line x1="232.5" y1="152.0" x2="234.5" y2="152.0" class="ro-stick" />
+          <line x1="227.7" y1="163.4" x2="230.9" y2="165.2" class="ro-stick-maj" />
+          <text x="208" y="140.5" class="ro-sublbl">CACHE</text>
+          <text id="roCacheVal" x="208" y="170.5" class="ro-subval">—</text>
+          <g id="roCacheHand" class="ro-hand ro-hand-cache" style="transform:rotate(-120deg)">
+            <line x1="208" y1="156" x2="208" y2="130.5" stroke="#4ca372" stroke-width="1.25" stroke-linecap="round" />
+          </g>
+          <circle cx="208" cy="152" r="2.2" fill="#4ca372" stroke="#070709" stroke-width="0.6" />
+        </g>
+
+        <!-- 6 o'clock Coaxial Dual-Time Subdial: VRAM (Jade) + Host-NUMA VMM (Chalcedony) -->
+        <g>
+          <circle cx="150" cy="210" r="29" fill="#070709" stroke="rgba(239,232,216,0.18)" stroke-width="0.65" />
+          <circle cx="150" cy="210" r="23" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <circle cx="150" cy="210" r="17" stroke="rgba(239,232,216,0.045)" stroke-width="0.5" />
+          <line x1="129.4" y1="221.9" x2="126.2" y2="223.8" class="ro-stick-maj" />
+          <line x1="124.5" y1="210.0" x2="122.5" y2="210.0" class="ro-stick" />
+          <line x1="129.4" y1="198.1" x2="126.2" y2="196.2" class="ro-stick-maj" />
+          <line x1="137.2" y1="187.9" x2="136.2" y2="186.2" class="ro-stick" />
+          <line x1="150.0" y1="186.2" x2="150.0" y2="182.5" class="ro-stick-maj" />
+          <line x1="162.8" y1="187.9" x2="163.8" y2="186.2" class="ro-stick" />
+          <line x1="170.6" y1="198.1" x2="173.8" y2="196.2" class="ro-stick-maj" />
+          <line x1="175.5" y1="210.0" x2="177.5" y2="210.0" class="ro-stick" />
+          <line x1="170.6" y1="221.9" x2="173.8" y2="223.8" class="ro-stick-maj" />
+          <text x="150" y="198.5" class="ro-sublbl">KV TIERS</text>
+          <text id="roKvVal" x="150" y="229.5" class="ro-subval">—</text>
+          <g id="roKvVramHand" class="ro-hand ro-hand-kv" style="transform:rotate(-120deg)">
+            <line x1="150" y1="214" x2="150" y2="187.5" stroke="#4ca372" stroke-width="1.3" stroke-linecap="round" />
+          </g>
+          <g id="roKvHostHand" class="ro-hand ro-hand-kv" style="transform:rotate(-120deg);opacity:0.25">
+            <line x1="150" y1="213.5" x2="150" y2="193.5" stroke="#b794c7" stroke-width="1.25" stroke-linecap="round" />
+          </g>
+          <circle cx="150" cy="210" r="2.3" fill="#efe8d8" stroke="#070709" stroke-width="0.6" />
+        </g>
+
+        <!-- 4:30 Sunken Date-Style Aperture: Active Lanes -->
+        <g>
+          <rect x="184" y="187" width="34" height="14.5" rx="1" fill="#060608" stroke="rgba(239,232,216,0.24)" stroke-width="0.65" />
+          <text id="roLanesVal" x="201" y="196.8" fill="#efe8d8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="600" text-anchor="middle">0</text>
+          <text x="201" y="208.5" class="ro-sublbl" style="font-size:5px">LANES</text>
+        </g>
+
+        <!-- Central live velocity readout beneath pinion -->
+        <text id="roDecodeVal" x="150" y="166.5" fill="#efe8d8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="500" text-anchor="middle">—</text>
+        <text x="150" y="173.5" class="ro-sublbl" style="font-size:4.8px">TOK / S</text>
+
+        <!-- Split-seconds rattrapante ghost hand (window peak decode_tps) -->
+        <g id="roPeakHand" class="ro-hand ro-hand-main" style="transform:rotate(-120deg);opacity:0">
+          <line x1="150" y1="168" x2="150" y2="52" stroke="rgba(207,163,90,0.52)" stroke-width="0.85" stroke-dasharray="2 2" />
+          <polygon points="150,48 148.4,53 151.6,53" fill="rgba(207,163,90,0.72)" />
+        </g>
+
+        <!-- Primary slim baton velocity sweep hand -->
+        <g id="roMainHand" class="ro-hand ro-hand-main" style="transform:rotate(-120deg)">
+          <polygon points="148.5,164 151.5,164 151.0,62 150,47 149.0,62" fill="#efe8d8" />
+          <line x1="150" y1="74" x2="150" y2="49" stroke="#ff864c" stroke-width="1.15" stroke-linecap="round" />
+        </g>
+
+        <!-- Brushed-titanium central cap pinion -->
+        <circle cx="150" cy="150" r="5.2" fill="#181715" stroke="#efe8d8" stroke-width="0.9" />
+        <circle cx="150" cy="150" r="2.0" fill="#ff864c" />
+      </svg>
+    </aside>
+
+    <div class="hero-shell">
+      <section class="hero-grid">
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-ember"></i><div class="label">Decode Throughput</div></div><div id="kDecode" class="val c-ember">—</div><div id="kDecodeSub" class="sub">tok/s (fleet)</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-ember"></i><div class="label">Decode / Lane</div></div><div id="kDecodeLane" class="val">—</div><div id="kDecodeLaneSub" class="sub">tok/s per lane</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-gold"></i><div class="label">Prefill Throughput</div></div><div id="kPrefill" class="val">—</div><div id="kPrefillSub" class="sub">tok/s</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton"></i><div class="label">Active / Queue</div></div><div id="kConc" class="val">—</div><div id="kConcSub" class="sub">lanes —</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-jade"></i><div class="label">TTFT p50 / p95</div></div><div id="kTtft" class="val">—</div><div id="kTtftSub" class="sub">p99 —</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton"></i><div class="label">ITL p50 / p95</div></div><div id="kItl" class="val">—</div><div id="kItlSub" class="sub">p99 —</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-chalcedony"></i><div class="label">MTP + SA-16</div></div><div id="kSpec" class="val">—</div><div id="kSpecSub" class="sub">SA acc —</div></div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-gold"></i><div class="label">Shadow EPLB</div></div><div id="kShadow" class="val">—</div><div id="kShadowSub" class="sub">mode —</div></div>
+      <div class="kpi">
+        <div class="kpi-head"><i class="baton baton-jade"></i><div class="label">KV Cache (VRAM + Host)</div></div>
+        <div id="kKv" class="val">—</div>
+        <div id="kKvTok" class="val-note" style="display:none;"></div>
+        <div class="bar-wrap"><div id="kKvBar" class="bar-fill" style="width:0%"></div></div>
+        <div id="kKvSub" class="sub">VRAM —</div>
+        <div id="kKvHostBarWrap" class="bar-wrap" style="display:none;margin-top:3px;"><div id="kKvHostBar" class="bar-fill-host" style="width:0%"></div></div>
+        <div id="kKvHostSub" class="sub">Host offload —</div>
+      </div>
+      <div class="kpi"><div class="kpi-head"><i class="baton baton-jade"></i><div class="label">Errors / Rejects</div></div><div id="kErr" class="val c-jade">—</div><div id="kErrSub" class="sub">requests —</div></div>
+      <div id="kpiGpu" class="kpi kpi-crown" style="display:none;">
+        <div class="kpi-head"><i class="baton baton-gold"></i><div class="label">GPU Power &amp; Clocks</div></div>
+        <div id="kGpuPower" class="val c-gold">—</div>
+        <div id="kGpuEff" class="val-note" style="display:none;"></div>
+        <div id="kGpuSub" class="sub">NVML —</div>
+      </div>
+      </section>
     </div>
-    <div class="kpi"><div class="label">Errors / Rejects</div><div id="kErr" class="val c-green">—</div><div id="kErrSub" class="sub">requests —</div></div>
-  </section>
+  </div>
 
   <section class="charts-grid">
-    <div class="card">
-      <div class="card-head">
-        <h2>Fleet Throughput (tok/s)</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#22d3ee"></i>Decode tok/s</span>
-          <span><i class="swatch" style="background:#f59e0b"></i>Prefill tok/s</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>Fleet Throughput</h2><span class="unit-tag">tok/s</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#ff864c"></i>Decode</span>
+        <span><i class="swatch" style="background:#cfa35a"></i>Prefill</span>
       </div>
       <canvas id="cThroughput" class="chart"></canvas>
-    </div>
+    </div></div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Concurrency &amp; Dual-Mode Activity</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#60a5fa"></i>Active Req</span>
-          <span><i class="swatch" style="background:#a78bfa"></i>Decode Lanes</span>
-          <span><i class="swatch" style="background:#f472b6"></i>Queue Depth</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>Concurrency &amp; Queue</h2><span class="unit-tag">lanes</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#efe8d8"></i>Active Req</span>
+        <span><i class="swatch" style="background:#b794c7"></i>Decode Lanes</span>
+        <span><i class="swatch" style="background:#eb5e28"></i>Queue</span>
       </div>
       <canvas id="cConc" class="chart"></canvas>
-    </div>
+    </div></div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Rolling Latency — TTFT &amp; ITL (ms)</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#10b981"></i>TTFT p50</span>
-          <span><i class="swatch" style="background:#f59e0b"></i>TTFT p95</span>
-          <span><i class="swatch" style="background:#22d3ee"></i>ITL p50</span>
-          <span><i class="swatch" style="background:#f472b6"></i>ITL p95</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>Rolling Latency</h2><span class="unit-tag">ms</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#4ca372"></i>TTFT p50</span>
+        <span><i class="swatch" style="background:#cfa35a"></i>TTFT p95</span>
+        <span><i class="swatch" style="background:#bfb8a8"></i>ITL p50</span>
+        <span><i class="swatch" style="background:#b794c7"></i>ITL p95</span>
       </div>
       <canvas id="cLatency" class="chart"></canvas>
-    </div>
+    </div></div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Speculation &amp; Shadow EPLB (%)</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#a78bfa"></i>SA-16 Accept %</span>
-          <span><i class="swatch" style="background:#f59e0b"></i>Shadow Hit %</span>
-          <span><i class="swatch" style="background:#10b981"></i>Shadow Elim %</span>
-          <span><i class="swatch" style="background:#22d3ee"></i>Cached Prompt %</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>Speculation &amp; Shadow EPLB</h2><span class="unit-tag">%</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#b794c7"></i>SA-16 Acc</span>
+        <span><i class="swatch" style="background:#cfa35a"></i>Shadow Hit</span>
+        <span><i class="swatch" style="background:#4ca372"></i>Shadow Elim</span>
+        <span><i class="swatch" style="background:#ff864c"></i>Cached</span>
       </div>
       <canvas id="cSpecShadow" class="chart"></canvas>
-    </div>
+    </div></div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>Dual-Mode Step Mix (steps/s)</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#22d3ee"></i>Narrow TP</span>
-          <span><i class="swatch" style="background:#f59e0b"></i>Wide DP</span>
-          <span><i class="swatch" style="background:#a78bfa"></i>Hetero Co-exec</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>Dual-Mode Step Mix</h2><span class="unit-tag">steps/s</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#efe8d8"></i>Narrow TP</span>
+        <span><i class="swatch" style="background:#ff864c"></i>Wide DP</span>
+        <span><i class="swatch" style="background:#b794c7"></i>Hetero</span>
       </div>
       <canvas id="cDualMode" class="chart"></canvas>
-    </div>
+    </div></div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2>KV Pool Utilization (%) &amp; Step Device Time (ms)</h2>
-        <div class="legend">
-          <span><i class="swatch" style="background:#60a5fa"></i>KV Used %</span>
-          <span><i class="swatch" style="background:#22d3ee"></i>VMM Host %</span>
-          <span><i class="swatch" style="background:#f472b6"></i>Step Dev p95 (ms)</span>
-          <span><i class="swatch" style="background:#10b981"></i>Coll Wait %</span>
-        </div>
+    <div class="card"><div class="card-in">
+      <div class="card-head"><h2>KV Pool &amp; Step Device</h2><span class="unit-tag">% · ms</span></div>
+      <div class="legend">
+        <span><i class="swatch" style="background:#4ca372"></i>KV Used</span>
+        <span><i class="swatch" style="background:#b794c7"></i>VMM Host</span>
+        <span><i class="swatch" style="background:#ff864c"></i>Step p95</span>
+        <span><i class="swatch" style="background:#cfa35a"></i>Coll Wait</span>
       </div>
       <canvas id="cKvStep" class="chart"></canvas>
-    </div>
+    </div></div>
   </section>
 
   <section class="detail-grid">
-    <div class="card">
-      <div class="card-head"><h2>Dynamic Shadow EPLB</h2></div>
+    <div class="card"><div class="card-in">
+      <div class="card-head detail-card-head"><h2>Dynamic Shadow EPLB</h2></div>
       <table class="kv-table" id="tShadow"></table>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>Dual-Mode &amp; Live Rebalance</h2></div>
+    </div></div>
+    <div class="card"><div class="card-in">
+      <div class="card-head detail-card-head"><h2>Dual-Mode &amp; Rebalance</h2></div>
       <table class="kv-table" id="tDual"></table>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>KV, BAR1 P2P Hydration &amp; Host-NUMA VMM</h2></div>
+    </div></div>
+    <div class="card"><div class="card-in">
+      <div class="card-head detail-card-head"><h2>KV, P2P &amp; Host-NUMA VMM</h2></div>
       <table class="kv-table" id="tKv"></table>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>MTP-5, SA-16, Pipeline &amp; Engram</h2></div>
+    </div></div>
+    <div class="card"><div class="card-in">
+      <div class="card-head detail-card-head"><h2>MTP-5, SA-16 &amp; Engram</h2></div>
       <table class="kv-table" id="tSpec"></table>
-    </div>
+    </div></div>
+    <div id="gpuCard" class="card" style="display:none;grid-column:1 / -1;"><div class="card-in">
+      <div class="card-head detail-card-head"><h2>GPU Hardware, Power &amp; Clocks (NVML)</h2></div>
+      <table class="kv-table" id="tGpu"></table>
+    </div></div>
   </section>
 
-  <section id="rawPanel" class="card explorer" style="display:none;">
-    <div class="card-head">
+  <section id="rawPanel" class="card explorer" style="display:none;"><div class="card-in">
+    <div class="card-head detail-card-head">
       <h2>Raw Prometheus Metric Explorer</h2>
-      <span id="rawCount" class="c-muted"></span>
+      <span id="rawCount" class="unit-tag"></span>
     </div>
     <input id="rawFilter" type="text" placeholder="Filter metrics (e.g. shadow, vmm, sa_tail, p2p, kv_pool)…" />
     <div id="rawList" class="raw-list"></div>
-  </section>
+  </div></section>
 </main>
 
 <script>
@@ -1469,6 +2460,8 @@ let windowSec = 300;
 let paused = false;
 let rawOpen = false;
 let lastRaw = {};
+const chartState = {};
+const hoverX = {};
 
 const fmtNum = (v, d=1) => (v === null || v === undefined || Number.isNaN(v)) ? "—" : Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d});
 const fmtInt = (v) => (v === null || v === undefined) ? "—" : Math.round(v).toLocaleString();
@@ -1498,11 +2491,28 @@ function setRows(id, rows) {
   }
 }
 
+function hexToRgba(hex, alpha) {
+  const h = hex.replace("#", "");
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+function fmtTickTime(ts, span) {
+  const dt = new Date(ts * 1000);
+  const pad2 = (n) => String(n).padStart(2, "0");
+  if (span >= 43200) return `${pad2(dt.getMonth() + 1)}/${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  if (span >= 7200) return `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+  return dt.toTimeString().slice(0, 8);
+}
+
 function drawChart(canvasId, series, specs, opts = {}) {
+  chartState[canvasId] = { series, specs, opts };
   const canvas = document.getElementById(canvasId);
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth || 440;
-  const h = canvas.clientHeight || 170;
+  const h = canvas.clientHeight || 174;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
@@ -1511,13 +2521,13 @@ function drawChart(canvasId, series, specs, opts = {}) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
-  const padL = 48, padR = 12, padT = 10, padB = 22;
+  const padL = 48, padR = 14, padT = 12, padB = 22;
   const pw = w - padL - padR;
   const ph = h - padT - padB;
 
   if (!series || series.length < 2) {
-    ctx.fillStyle = "#64748b";
-    ctx.font = "12px ui-monospace, monospace";
+    ctx.fillStyle = "#8b8374";
+    ctx.font = "11px ui-monospace, monospace";
     ctx.fillText("Waiting for samples…", padL + 8, padT + ph / 2);
     return;
   }
@@ -1532,10 +2542,10 @@ function drawChart(canvasId, series, specs, opts = {}) {
   if (opts.fixedMax) maxVal = Math.max(opts.fixedMax, maxVal);
   else maxVal = maxVal * 1.12;
 
-  // Grid lines
-  ctx.strokeStyle = "rgba(51,65,85,0.45)";
+  // Warm titanium dial gridlines
+  ctx.strokeStyle = "rgba(232,222,200,0.075)";
   ctx.lineWidth = 1;
-  ctx.fillStyle = "#8b9bb4";
+  ctx.fillStyle = "#8b8374";
   ctx.font = "10px ui-monospace, monospace";
   const ticks = 4;
   for (let i = 0; i <= ticks; i++) {
@@ -1546,7 +2556,7 @@ function drawChart(canvasId, series, specs, opts = {}) {
     ctx.stroke();
     const labelVal = maxVal * (1 - i / ticks);
     const lbl = labelVal >= 1000 ? `${(labelVal/1000).toFixed(1)}k` : (labelVal >= 10 ? labelVal.toFixed(0) : labelVal.toFixed(1));
-    ctx.fillText(lbl, 4, y + 3);
+    ctx.fillText(lbl, 6, y + 3);
   }
 
   // Time axis labels
@@ -1556,26 +2566,63 @@ function drawChart(canvasId, series, specs, opts = {}) {
   for (let i = 0; i <= 3; i++) {
     const ts = t0 + (span * i) / 3;
     const x = padL + (pw * i) / 3;
-    const dt = new Date(ts * 1000);
-    const pad2 = (n) => String(n).padStart(2, "0");
-    let s;
-    if (span >= 43200) {
-      s = `${pad2(dt.getMonth() + 1)}/${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-    } else if (span >= 7200) {
-      s = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-    } else {
-      s = dt.toTimeString().slice(0, 8);
-    }
+    const s = fmtTickTime(ts, span);
     const maxW = s.length * 6.2;
-    ctx.fillText(s, Math.min(w - maxW - 4, Math.max(padL, x - maxW / 2)), h - 5);
+    ctx.fillText(s, Math.min(w - maxW - 4, Math.max(padL, x - maxW / 2)), h - 6);
   }
 
-  // Lines
-  for (const sp of specs) {
+  // Subtle area fill under primary series (first spec)
+  if (specs.length > 0 && specs[0].fill !== false) {
+    const sp0 = specs[0];
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
+    grad.addColorStop(0, hexToRgba(sp0.color, 0.17));
+    grad.addColorStop(1, hexToRgba(sp0.color, 0.0));
+    ctx.fillStyle = grad;
+    let segStart = null;
+    let lastX = null;
+    const closeFill = () => {
+      if (segStart !== null && lastX !== null) {
+        ctx.lineTo(lastX, padT + ph);
+        ctx.lineTo(segStart, padT + ph);
+        ctx.closePath();
+        ctx.fill();
+      }
+      segStart = null;
+      lastX = null;
+    };
+    for (const pt of series) {
+      const v = pt[sp0.key];
+      if (v === null || v === undefined || !Number.isFinite(v)) {
+        closeFill();
+        continue;
+      }
+      const x = padL + ((pt.ts - t0) / span) * pw;
+      const y = padT + ph - (Math.max(0, v) / maxVal) * ph;
+      if (segStart === null) {
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        segStart = x;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      lastX = x;
+    }
+    closeFill();
+  }
+
+  // Instrument curves + live terminal pip
+  for (let idx = 0; idx < specs.length; idx++) {
+    const sp = specs[idx];
+    ctx.save();
     ctx.strokeStyle = sp.color;
-    ctx.lineWidth = sp.width || 1.8;
+    ctx.lineWidth = sp.width || (idx === 0 ? 2.0 : 1.6);
+    if (idx === 0) {
+      ctx.shadowColor = hexToRgba(sp.color, 0.35);
+      ctx.shadowBlur = 5;
+    }
     ctx.beginPath();
     let started = false;
+    let tipX = null, tipY = null;
     for (const pt of series) {
       const v = pt[sp.key];
       if (v === null || v === undefined || !Number.isFinite(v)) {
@@ -1586,8 +2633,76 @@ function drawChart(canvasId, series, specs, opts = {}) {
       const y = padT + ph - (Math.max(0, v) / maxVal) * ph;
       if (!started) { ctx.moveTo(x, y); started = true; }
       else ctx.lineTo(x, y);
+      tipX = x;
+      tipY = y;
     }
     ctx.stroke();
+    if (tipX !== null && tipY !== null) {
+      ctx.shadowBlur = 6;
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, idx === 0 ? 2.6 : 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Interactive hover hairline & horological HUD readout
+  const hx = hoverX[canvasId];
+  if (hx !== undefined && hx >= padL && hx <= padL + pw) {
+    const targetTs = t0 + ((hx - padL) / pw) * span;
+    let best = series[0];
+    let bestDist = Math.abs(series[0].ts - targetTs);
+    for (let i = 1; i < series.length; i++) {
+      const d = Math.abs(series[i].ts - targetTs);
+      if (d < bestDist) { best = series[i]; bestDist = d; }
+    }
+    const sx = padL + ((best.ts - t0) / span) * pw;
+    ctx.save();
+    ctx.strokeStyle = "rgba(232,222,200,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(sx, padT);
+    ctx.lineTo(sx, padT + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const lines = [fmtTickTime(best.ts, span)];
+    for (const sp of specs) {
+      const v = best[sp.key];
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        const sy = padT + ph - (Math.max(0, v) / maxVal) * ph;
+        ctx.fillStyle = sp.color;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        const fv = Math.abs(v) >= 100 ? fmtNum(v, 0) : fmtNum(v, 1);
+        lines.push(`${sp.label || sp.key}: ${fv}`);
+      }
+    }
+    ctx.font = "10px ui-monospace, monospace";
+    const boxW = Math.max(...lines.map(l => ctx.measureText(l).width)) + 16;
+    const boxH = lines.length * 14 + 10;
+    const bx = (sx + 10 + boxW <= padL + pw) ? sx + 10 : Math.max(padL + 2, sx - boxW - 10);
+    const by = padT + 4;
+    ctx.fillStyle = "rgba(18, 17, 15, 0.94)";
+    ctx.strokeStyle = "rgba(232, 222, 200, 0.28)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.fillStyle = "#e8dec8";
+    ctx.fillText(lines[0], bx + 8, by + 14);
+    let rowIdx = 1;
+    for (const sp of specs) {
+      const v = best[sp.key];
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        ctx.fillStyle = sp.color;
+        ctx.fillText(lines[rowIdx], bx + 8, by + 14 + rowIdx * 14);
+        rowIdx++;
+      }
+    }
+    ctx.restore();
   }
 }
 
@@ -1626,11 +2741,13 @@ async function refresh(force = false) {
       tp.textContent = d.target;
     }
     const spanTxt = d.history_span_s ? ` · ${fmtSpan(d.history_span_s)} buf` : "";
-    document.getElementById("metaInfo").textContent = `scrape ${d.scrape_ms} ms · ${d.samples_buffered} pts${spanTxt}`;
+    document.getElementById("metaInfo").textContent = `scrape ${fmtNum(d.scrape_ms, 1)} ms · ${d.samples_buffered} pts${spanTxt}`;
 
     const banner = document.getElementById("errBanner");
     if (!d.connected && d.last_error) {
-      banner.textContent = `Target unreachable (${d.target}): ${d.last_error}`;
+      banner.textContent = d.hide_target
+        ? `Target unreachable: ${d.last_error}`
+        : `Target unreachable (${d.target}): ${d.last_error}`;
       banner.classList.add("show");
     } else {
       banner.classList.remove("show");
@@ -1724,43 +2841,112 @@ async function refresh(force = false) {
     }
     const errEl = document.getElementById("kErr");
     errEl.textContent = `${fmtInt(L.errors_total)} / ${fmtInt(L.queue_rejects)}`;
-    errEl.className = (L.errors_total > 0 || L.queue_rejects > 0) ? "val c-red" : "val c-green";
+    errEl.className = (L.errors_total > 0 || L.queue_rejects > 0) ? "val c-red" : "val c-jade";
     document.getElementById("kErrSub").textContent = L.prefix_refused_restores > 0
       ? `${fmtInt(L.requests_total)} reqs · ${fmtInt(L.http_timeouts)} to · ${fmtInt(L.prefix_refused_restores)} ref-rst`
       : `${fmtInt(L.requests_total)} reqs · ${fmtInt(L.http_timeouts)} timeouts`;
 
+    // Update Telemetry Chronometer hands & apertures
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const toDeg = (frac) => -120 + clamp(frac, 0, 1.025) * 240;
+    const setHand = (id, deg) => {
+      const el = document.getElementById(id);
+      if (el) el.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+    };
+    const decLive = (L.decode_tps !== null && L.decode_tps !== undefined) ? L.decode_tps : 0;
+    setHand("roMainHand", toDeg(decLive / 16000));
+    document.getElementById("roDecodeVal").textContent = decLive > 0 ? fmtNum(decLive, 0) : "—";
+    const decPeak = (W.points >= 2 && W.decode_tps_max !== null && W.decode_tps_max !== undefined)
+      ? Math.max(W.decode_tps_max, decLive)
+      : decLive;
+    const peakEl = document.getElementById("roPeakHand");
+    if (peakEl) {
+      peakEl.style.opacity = decPeak > 50 ? "1" : "0";
+      setHand("roPeakHand", toDeg(decPeak / 16000));
+    }
+    const roMode = document.getElementById("roModeVal");
+    if (L.narrow_active === true) {
+      roMode.textContent = "NARROW TP";
+      roMode.setAttribute("fill", "#efe8d8");
+    } else if (L.narrow_active === false) {
+      roMode.textContent = "WIDE DP";
+      roMode.setAttribute("fill", "#ff864c");
+    } else {
+      roMode.textContent = "STANDBY";
+      roMode.setAttribute("fill", "#7b756a");
+    }
+    document.getElementById("roLanesVal").textContent = fmtInt(L.active_lanes || 0);
+
+    // 9 o'clock subdial: GPU Board Power % of cap (fallback: Decode share of total tok/s)
+    if (L.gpu_power_w !== null && L.gpu_power_w !== undefined && L.gpu_power_limit_w > 0) {
+      document.getElementById("roPwrLbl").textContent = "PWR";
+      setHand("roPwrHand", toDeg(L.gpu_power_w / L.gpu_power_limit_w));
+      document.getElementById("roPwrVal").textContent = `${fmtNum(L.gpu_power_w, 0)}W`;
+    } else {
+      const totTps = decLive + (L.prefill_tps || 0);
+      const decShare = totTps > 0 ? (decLive / totTps) : 0;
+      document.getElementById("roPwrLbl").textContent = "DEC %";
+      setHand("roPwrHand", toDeg(decShare));
+      document.getElementById("roPwrVal").textContent = totTps > 0 ? `${(decShare * 100).toFixed(0)}%` : "—";
+    }
+
+    // 3 o'clock subdial: Prefix Cache Warmth (cached_share_pct -> fallback prefix_hit_pct)
+    const cachePct = (L.cached_share_pct !== null && L.cached_share_pct !== undefined)
+      ? L.cached_share_pct
+      : L.prefix_hit_pct;
+    setHand("roCacheHand", toDeg((cachePct || 0) / 100));
+    document.getElementById("roCacheVal").textContent = (cachePct !== null && cachePct !== undefined)
+      ? `${Number(cachePct).toFixed(1)}%`
+      : "—";
+
+    // 6 o'clock coaxial subdial: VRAM (jade) + Host-NUMA VMM (chalcedony)
+    setHand("roKvVramHand", toDeg((vramPct || 0) / 100));
+    const hostHandEl = document.getElementById("roKvHostHand");
+    if (L.vmm_active && L.vmm_host_used_pct !== null && L.vmm_host_used_pct !== undefined) {
+      hostHandEl.style.opacity = "1";
+      setHand("roKvHostHand", toDeg(L.vmm_host_used_pct / 100));
+    } else {
+      hostHandEl.style.opacity = "0.22";
+      setHand("roKvHostHand", -120);
+    }
+    if (pageTok && L.kv_total_used_pages !== null && L.kv_total_used_pages !== undefined) {
+      document.getElementById("roKvVal").textContent = `${fmtNum((L.kv_total_used_pages * pageTok) / 1e6, 1)}M`;
+    } else {
+      document.getElementById("roKvVal").textContent = fmtPct(totalPct);
+    }
+
     const S = d.series;
     drawChart("cThroughput", S, [
-      { key: "decode_tps", color: "#22d3ee" },
-      { key: "prefill_tps", color: "#f59e0b" },
+      { key: "decode_tps", label: "Decode", color: "#ff864c" },
+      { key: "prefill_tps", label: "Prefill", color: "#cfa35a" },
     ], { minMax: 100 });
     drawChart("cConc", S, [
-      { key: "active_requests", color: "#60a5fa" },
-      { key: "active_lanes", color: "#a78bfa" },
-      { key: "queue_depth", color: "#f472b6" },
+      { key: "active_requests", label: "Active", color: "#efe8d8" },
+      { key: "active_lanes", label: "Lanes", color: "#b794c7" },
+      { key: "queue_depth", label: "Queue", color: "#eb5e28" },
     ], { minMax: 4 });
     drawChart("cLatency", S, [
-      { key: "ttft_p50_ms", color: "#10b981" },
-      { key: "ttft_p95_ms", color: "#f59e0b" },
-      { key: "itl_p50_ms", color: "#22d3ee" },
-      { key: "itl_p95_ms", color: "#f472b6" },
+      { key: "ttft_p50_ms", label: "TTFT p50", color: "#4ca372" },
+      { key: "ttft_p95_ms", label: "TTFT p95", color: "#cfa35a" },
+      { key: "itl_p50_ms", label: "ITL p50", color: "#bfb8a8" },
+      { key: "itl_p95_ms", label: "ITL p95", color: "#b794c7" },
     ], { minMax: 20 });
     drawChart("cSpecShadow", S, [
-      { key: "sa_accept_pct", color: "#a78bfa" },
-      { key: "shadow_hit_pct", color: "#f59e0b" },
-      { key: "shadow_elim_pct", color: "#10b981" },
-      { key: "cached_share_pct", color: "#22d3ee" },
+      { key: "sa_accept_pct", label: "SA-16 %", color: "#b794c7" },
+      { key: "shadow_hit_pct", label: "Shadow Hit %", color: "#cfa35a" },
+      { key: "shadow_elim_pct", label: "Shadow Elim %", color: "#4ca372" },
+      { key: "cached_share_pct", label: "Cached %", color: "#ff864c" },
     ], { fixedMax: 100 });
     drawChart("cDualMode", S, [
-      { key: "narrow_steps_s", color: "#22d3ee" },
-      { key: "wide_steps_s", color: "#f59e0b" },
-      { key: "hetero_steps_s", color: "#a78bfa" },
+      { key: "narrow_steps_s", label: "Narrow TP", color: "#efe8d8" },
+      { key: "wide_steps_s", label: "Wide DP", color: "#ff864c" },
+      { key: "hetero_steps_s", label: "Hetero", color: "#b794c7" },
     ], { minMax: 5 });
     drawChart("cKvStep", S, [
-      { key: "kv_used_pct", color: "#60a5fa" },
-      { key: "vmm_host_used_pct", color: "#22d3ee" },
-      { key: "step_dev_p95_ms", color: "#f472b6" },
-      { key: "coll_wait_share_pct", color: "#10b981" },
+      { key: "kv_used_pct", label: "KV Used %", color: "#4ca372" },
+      { key: "vmm_host_used_pct", label: "VMM Host %", color: "#b794c7" },
+      { key: "step_dev_p95_ms", label: "Step p95 ms", color: "#ff864c" },
+      { key: "coll_wait_share_pct", label: "Coll Wait %", color: "#cfa35a" },
     ], { minMax: 100 });
 
     setRows("tShadow", [
@@ -1832,6 +3018,101 @@ async function refresh(force = false) {
       ["Engram Resident / Locked", `${fmtPct(L.engram_res_pct)} · ${fmtNum(L.engram_locked_gb, 1)} GB (p95 ${fmtNum(L.engram_gather_p95_ms, 2)} ms, ${fmtInt(L.engram_major_faults)} faults)`],
     ]);
 
+    const fmtSigned = (v) => (v === null || v === undefined) ? "—" : (v > 0 ? `+${Math.round(v)}` : `${Math.round(v)}`);
+    const fmtVfRange = (lo, hi) => {
+      if (lo === null || lo === undefined || hi === null || hi === undefined) return "—";
+      return lo === hi ? fmtSigned(lo) : `${fmtSigned(lo)}..${fmtSigned(hi)}`;
+    };
+    const gpus = d.gpus || [];
+    const gpuPill = document.getElementById("gpuPill");
+    const kpiGpu = document.getElementById("kpiGpu");
+    const gpuCard = document.getElementById("gpuCard");
+    if (L.gpu_count > 0) {
+      const hasVf = L.gpu_gpc_vf_min_mhz !== null || L.gpu_mem_vf_min_mhz !== null;
+      const vfNonZero = (
+        (L.gpu_gpc_vf_min_mhz !== null && L.gpu_gpc_vf_min_mhz !== 0) ||
+        (L.gpu_gpc_vf_max_mhz !== null && L.gpu_gpc_vf_max_mhz !== 0) ||
+        (L.gpu_mem_vf_min_mhz !== null && L.gpu_mem_vf_min_mhz !== 0) ||
+        (L.gpu_mem_vf_max_mhz !== null && L.gpu_mem_vf_max_mhz !== 0)
+      );
+      const vfLabel = hasVf
+        ? (vfNonZero
+            ? `VF ${fmtVfRange(L.gpu_gpc_vf_min_mhz, L.gpu_gpc_vf_max_mhz)}/${fmtVfRange(L.gpu_mem_vf_min_mhz, L.gpu_mem_vf_max_mhz)} MHz`
+            : "Stock VF (0/0)")
+        : null;
+      const capPerCard = (L.gpu_power_limit_w && L.gpu_count) ? Math.round(L.gpu_power_limit_w / L.gpu_count) : null;
+      const pillParts = [capPerCard ? `${L.gpu_count}× ${capPerCard}W` : `${L.gpu_count} GPUs`];
+      if (vfLabel) pillParts.push(vfLabel);
+      gpuPill.style.display = "";
+      gpuPill.textContent = pillParts.join(" · ");
+      gpuPill.className = hasVf ? (vfNonZero ? "gpu-pill gpu-pill-oc" : "gpu-pill gpu-pill-stock") : "gpu-pill";
+
+      kpiGpu.style.display = "";
+      document.getElementById("kGpuPower").textContent = L.gpu_power_limit_w
+        ? `${fmtNum(L.gpu_power_w, 0)} / ${fmtNum(L.gpu_power_limit_w, 0)} W`
+        : `${fmtNum(L.gpu_power_w, 0)} W`;
+      const effEl = document.getElementById("kGpuEff");
+      if (L.gpu_tok_per_watt !== null && L.gpu_tok_per_watt !== undefined && L.decode_tps > 0) {
+        effEl.style.display = "block";
+        effEl.textContent = `${fmtNum(L.gpu_tok_per_watt, 2)} tok/s/W`;
+      } else {
+        effEl.style.display = "none";
+        effEl.textContent = "";
+      }
+      const subParts = [];
+      if (L.gpu_temp_max_c !== null) subParts.push(`${L.gpu_temp_max_c} °C max`);
+      if (L.gpu_sm_mhz_avg !== null) subParts.push(`SM ${fmtInt(L.gpu_sm_mhz_avg)} MHz`);
+      if (vfLabel) subParts.push(vfLabel);
+      document.getElementById("kGpuSub").textContent = subParts.join(" · ") || `${L.gpu_count} GPUs`;
+
+      gpuCard.style.display = "";
+      const modelNames = [...new Set(gpus.map(g => g.name).filter(Boolean))];
+      const modelSummary = modelNames.length === 1
+        ? `${L.gpu_count}× ${modelNames[0]}`
+        : (modelNames.length > 1 ? modelNames.join(" / ") : `${L.gpu_count} GPUs`);
+      const pwrPct = (L.gpu_power_w && L.gpu_power_limit_w) ? (100 * L.gpu_power_w / L.gpu_power_limit_w) : null;
+      const pwrStr = L.gpu_power_limit_w
+        ? `${fmtNum(L.gpu_power_w, 1)} / ${fmtNum(L.gpu_power_limit_w, 0)} W (${fmtPct(pwrPct)})${L.gpu_tok_per_watt !== null ? ` · ${fmtNum(L.gpu_tok_per_watt, 2)} tok/s/W` : ""}`
+        : `${fmtNum(L.gpu_power_w, 1)} W`;
+      const gpuRows = [
+        ["Model / Fleet", modelSummary],
+        ["Fleet Power / Cap", pwrStr],
+        ["Window Power (avg / pk)", (W.points >= 2 && W.gpu_power_w_avg !== null && W.gpu_power_w_avg !== undefined)
+          ? `${winLbl}: ${fmtNum(W.gpu_power_w_avg, 1)} W avg · ${fmtNum(W.gpu_power_w_max, 1)} W pk${W.gpu_tok_per_watt_avg !== null ? ` (${fmtNum(W.gpu_tok_per_watt_avg, 2)} tok/s/W)` : ""}`
+          : "—"],
+        ["VF Clock Offsets (Core / Mem)", hasVf
+          ? `${fmtVfRange(L.gpu_gpc_vf_min_mhz, L.gpu_gpc_vf_max_mhz)} / ${fmtVfRange(L.gpu_mem_vf_min_mhz, L.gpu_mem_vf_max_mhz)} MHz (${vfNonZero ? "offset active" : "stock"})`
+          : "unavailable"],
+        ["SM Clock (avg / max)", L.gpu_sm_mhz_avg !== null ? `${fmtInt(L.gpu_sm_mhz_avg)} / ${fmtInt(L.gpu_sm_max_mhz)} MHz` : "—"],
+        ["Mem Clock (avg / max)", L.gpu_mem_mhz_avg !== null ? `${fmtInt(L.gpu_mem_mhz_avg)} / ${fmtInt(L.gpu_mem_max_mhz)} MHz` : "—"],
+        ["Temp / Util (GPU / Mem)", `${fmtNum(L.gpu_temp_avg_c, 0)} °C avg (${fmtInt(L.gpu_temp_max_c)} °C max) · ${fmtPct(L.gpu_util_avg_pct)} / ${fmtPct(L.gpu_mem_util_avg_pct)}`],
+        ["VRAM Used / Total", (L.gpu_mem_used_gib !== null && L.gpu_mem_total_gib !== null)
+          ? `${fmtNum(L.gpu_mem_used_gib, 1)} / ${fmtNum(L.gpu_mem_total_gib, 1)} GiB (${fmtPct(100 * L.gpu_mem_used_gib / L.gpu_mem_total_gib)})`
+          : "—"],
+      ];
+      for (const g of gpus) {
+        const parts = [];
+        if (g.power_w !== undefined) {
+          parts.push(g.power_limit_w !== undefined ? `${fmtNum(g.power_w, 0)}/${fmtNum(g.power_limit_w, 0)}W` : `${fmtNum(g.power_w, 0)}W`);
+        }
+        if (g.temp_c !== undefined) parts.push(`${g.temp_c}°C`);
+        if (g.gpu_util_pct !== undefined) parts.push(`${g.gpu_util_pct}%`);
+        if (g.sm_mhz !== undefined) parts.push(`SM ${fmtInt(g.sm_mhz)}`);
+        if (g.gpc_vf_offset_mhz !== undefined || g.mem_vf_offset_mhz !== undefined) {
+          parts.push(`VF ${fmtSigned(g.gpc_vf_offset_mhz)}/${fmtSigned(g.mem_vf_offset_mhz)}`);
+        }
+        if (g.mem_used_gib !== undefined && g.mem_total_gib !== undefined) {
+          parts.push(`${fmtNum(g.mem_used_gib, 1)}/${fmtNum(g.mem_total_gib, 1)} GiB`);
+        }
+        gpuRows.push([`Rank ${g.rank} (GPU ${g.gpu})`, parts.join(" · ") || "—"]);
+      }
+      setRows("tGpu", gpuRows);
+    } else {
+      gpuPill.style.display = "none";
+      kpiGpu.style.display = "none";
+      gpuCard.style.display = "none";
+    }
+
     if (rawOpen) {
       const rr = await fetch("/api/raw");
       const rd = await rr.json();
@@ -1869,12 +3150,37 @@ document.getElementById("rawToggleBtn").addEventListener("click", (e) => {
 
 document.getElementById("rawFilter").addEventListener("input", renderRaw);
 
+document.querySelectorAll("canvas.chart").forEach(canvas => {
+  canvas.addEventListener("mousemove", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    hoverX[canvas.id] = e.clientX - rect.left;
+    const st = chartState[canvas.id];
+    if (st) drawChart(canvas.id, st.series, st.specs, st.opts);
+  });
+  canvas.addEventListener("mouseleave", () => {
+    delete hoverX[canvas.id];
+    const st = chartState[canvas.id];
+    if (st) drawChart(canvas.id, st.series, st.specs, st.opts);
+  });
+});
+
+window.addEventListener("resize", () => {
+  for (const [id, st] of Object.entries(chartState)) {
+    drawChart(id, st.series, st.specs, st.opts);
+  }
+});
+
 refresh();
 setInterval(refresh, 1000);
 </script>
 </body>
 </html>
 """
+DASHBOARD_HTML = (
+    DASHBOARD_HTML.replace("__WM_VIEWBOX__", _WORDMARK_VIEWBOX)
+    .replace("__WM_PATH__", _WORDMARK_SVG_PATH)
+    .replace("__SHIP_B64__", _SHIP_PNG_B64)
+)
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1967,9 +3273,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional display label shown in the Mission Control header instead of --target (e.g. for public captures).",
     )
     p.add_argument(
+        "--show-target",
+        action="store_true",
+        help="Show the raw --target URL pill in the Mission Control header (hidden by default so screenshots never leak internal IPs).",
+    )
+    p.add_argument(
         "--hide-target",
         action="store_true",
-        help="Hide the target URL pill in the Mission Control header.",
+        help="Force-hide the target pill in the Mission Control header (default when neither --show-target nor --display-target is set).",
     )
     p.add_argument(
         "--page-tokens",
@@ -1986,6 +3297,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_hide_target(args: argparse.Namespace) -> bool | None:
+    if args.hide_target:
+        return True
+    if args.show_target:
+        return False
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     collector = MetricsCollector(
@@ -1999,7 +3318,7 @@ def main(argv: list[str] | None = None) -> int:
         archive_hours=args.archive_hours,
         archive_interval_s=args.archive_interval,
         display_target=args.display_target,
-        hide_target=args.hide_target,
+        hide_target=resolve_hide_target(args),
     )
     collector.poll_once()
     collector.start()

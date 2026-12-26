@@ -841,7 +841,53 @@ ember_planner_launch_tokens_total{lanes="4",shape="dense"} 100
         self.assertEqual(snap["target"], "4x RTX PRO 6000 PCIe")
         self.assertTrue(snap["hide_target"])
         self.assertEqual(c.raw_metrics()["target"], "4x RTX PRO 6000 PCIe")
-        # hide_target without display_target must redact the raw target URL in API payloads.
+        # Default (no --show-target / no --display-target) hides the target pill and redacts
+        # raw target URLs / IPs from API payloads and connection error strings.
+        c_default = ember_live.MetricsCollector("http://198.51.100.42:18367")
+        self.assertTrue(c_default.hide_target)
+        self.assertTrue(c_default.snapshot()["hide_target"])
+        self.assertEqual(c_default.snapshot()["target"], "hidden")
+        self.assertEqual(c_default.raw_metrics()["target"], "hidden")
+        c_default._last_error = "URLError: failed to reach http://198.51.100.42:18367/metrics (198.51.100.42)"
+        err_default = c_default.snapshot()["last_error"]
+        self.assertIsNotNone(err_default)
+        self.assertNotIn("198.51.100.42", err_default)
+        self.assertNotIn("18367", err_default)
+
+        # --display-target shows the custom label without exposing the raw target IP.
+        c_label = ember_live.MetricsCollector(
+            "http://198.51.100.42:18367",
+            display_target="4x RTX PRO 6000 PCIe",
+        )
+        self.assertFalse(c_label.hide_target)
+        self.assertFalse(c_label.snapshot()["hide_target"])
+        self.assertEqual(c_label.snapshot()["target"], "4x RTX PRO 6000 PCIe")
+        self.assertEqual(c_label.raw_metrics()["target"], "4x RTX PRO 6000 PCIe")
+        c_label._last_error = "URLError: failed to reach http://198.51.100.42:18367/metrics"
+        self.assertNotIn("198.51.100.42", c_label.snapshot()["last_error"])
+
+        # Explicit opt-in (hide_target=False / --show-target) surfaces the raw target URL.
+        c_shown = ember_live.MetricsCollector("http://198.51.100.42:18367", hide_target=False)
+        self.assertFalse(c_shown.hide_target)
+        self.assertEqual(c_shown.snapshot()["target"], "http://198.51.100.42:18367")
+        self.assertEqual(c_shown.raw_metrics()["target"], "http://198.51.100.42:18367")
+
+        # CLI argument resolution: hidden by default, opt-in --show-target, --hide-target wins.
+        parser = ember_live.build_arg_parser()
+        self.assertIsNone(ember_live.resolve_hide_target(parser.parse_args([])))
+        self.assertFalse(ember_live.resolve_hide_target(parser.parse_args(["--show-target"])))
+        self.assertTrue(ember_live.resolve_hide_target(parser.parse_args(["--hide-target"])))
+        self.assertTrue(
+            ember_live.resolve_hide_target(parser.parse_args(["--show-target", "--hide-target"]))
+        )
+
+        # Initial HTML paint hides #targetPill so no raw URL or placeholder flashes before poll.
+        self.assertIn(
+            '<span id="targetPill" class="target-pill" style="display:none;"></span>',
+            ember_live.DASHBOARD_HTML,
+        )
+
+        # hide_target=True without display_target must redact the raw target URL in API payloads.
         c_hidden = ember_live.MetricsCollector("http://127.0.0.1:18367", hide_target=True)
         self.assertEqual(c_hidden.snapshot()["target"], "hidden")
         self.assertEqual(c_hidden.raw_metrics()["target"], "hidden")
@@ -878,6 +924,94 @@ ember_planner_launch_tokens_total{lanes="4",shape="dense"} 100
             c_mix.ingest(ts, f"ember_live_decode_tokens_per_second {tps}\n")
         mix_snap = c_mix.snapshot(window_s=1200.0, max_points=60)
         self.assertAlmostEqual(mix_snap["window_summary"]["decode_tps_avg"], 2000.0, delta=60.0)
+
+    def test_gpu_nvml_telemetry_extraction_and_ui_elements(self) -> None:
+        gpu_metrics = "\n".join(
+            [
+                "ember_live_decode_tokens_per_second 13530.0",
+                'ember_gpu_info{rank="0",gpu="0",name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition"} 1',
+                'ember_gpu_info{rank="1",gpu="1",name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition"} 1',
+                'ember_gpu_power_watts{rank="0",gpu="0"} 324.500',
+                'ember_gpu_power_watts{rank="1",gpu="1"} 315.500',
+                'ember_gpu_power_limit_watts{rank="0",gpu="0"} 325.000',
+                'ember_gpu_power_limit_watts{rank="1",gpu="1"} 325.000',
+                'ember_gpu_temperature_celsius{rank="0",gpu="0"} 61',
+                'ember_gpu_temperature_celsius{rank="1",gpu="1"} 65',
+                'ember_gpu_utilization_percent{rank="0",gpu="0"} 99',
+                'ember_gpu_utilization_percent{rank="1",gpu="1"} 95',
+                'ember_gpu_memory_utilization_percent{rank="0",gpu="0"} 84',
+                'ember_gpu_memory_utilization_percent{rank="1",gpu="1"} 80',
+                f'ember_gpu_memory_used_bytes{{rank="0",gpu="0"}} {84 * 1024**3}',
+                f'ember_gpu_memory_used_bytes{{rank="1",gpu="1"}} {83 * 1024**3}',
+                f'ember_gpu_memory_total_bytes{{rank="0",gpu="0"}} {96 * 1024**3}',
+                f'ember_gpu_memory_total_bytes{{rank="1",gpu="1"}} {96 * 1024**3}',
+                'ember_gpu_sm_clock_mhz{rank="0",gpu="0"} 2730',
+                'ember_gpu_sm_clock_mhz{rank="1",gpu="1"} 2700',
+                'ember_gpu_sm_max_clock_mhz{rank="0",gpu="0"} 3090',
+                'ember_gpu_sm_max_clock_mhz{rank="1",gpu="1"} 3090',
+                'ember_gpu_mem_clock_mhz{rank="0",gpu="0"} 17001',
+                'ember_gpu_mem_clock_mhz{rank="1",gpu="1"} 17001',
+                'ember_gpu_mem_max_clock_mhz{rank="0",gpu="0"} 17001',
+                'ember_gpu_mem_max_clock_mhz{rank="1",gpu="1"} 17001',
+                'ember_gpu_gpc_clock_vf_offset_mhz{rank="0",gpu="0"} 250',
+                'ember_gpu_gpc_clock_vf_offset_mhz{rank="1",gpu="1"} 250',
+                'ember_gpu_mem_clock_vf_offset_mhz{rank="0",gpu="0"} 6000',
+                'ember_gpu_mem_clock_vf_offset_mhz{rank="1",gpu="1"} 6000',
+            ]
+        )
+        c = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0)
+        pt = c.ingest(1000.0, gpu_metrics)
+        self.assertEqual(pt["gpu_count"], 2)
+        self.assertAlmostEqual(pt["gpu_power_w"], 640.0, places=1)
+        self.assertAlmostEqual(pt["gpu_power_limit_w"], 650.0, places=1)
+        self.assertAlmostEqual(pt["gpu_tok_per_watt"], round(13530.0 / 640.0, 2), places=2)
+        self.assertAlmostEqual(pt["gpu_temp_avg_c"], 63.0, places=1)
+        self.assertEqual(pt["gpu_temp_max_c"], 65)
+        self.assertAlmostEqual(pt["gpu_util_avg_pct"], 97.0, places=1)
+        self.assertAlmostEqual(pt["gpu_mem_util_avg_pct"], 82.0, places=1)
+        self.assertAlmostEqual(pt["gpu_mem_used_gib"], 167.0, places=1)
+        self.assertAlmostEqual(pt["gpu_mem_total_gib"], 192.0, places=1)
+        self.assertEqual(pt["gpu_sm_mhz_avg"], 2715)
+        self.assertEqual(pt["gpu_sm_max_mhz"], 3090)
+        self.assertEqual(pt["gpu_mem_mhz_avg"], 17001)
+        self.assertEqual(pt["gpu_mem_max_mhz"], 17001)
+        self.assertEqual(pt["gpu_gpc_vf_min_mhz"], 250)
+        self.assertEqual(pt["gpu_gpc_vf_max_mhz"], 250)
+        self.assertEqual(pt["gpu_mem_vf_min_mhz"], 6000)
+        self.assertEqual(pt["gpu_mem_vf_max_mhz"], 6000)
+
+        snap = c.snapshot()
+        self.assertEqual(len(snap["gpus"]), 2)
+        self.assertEqual(snap["gpus"][0]["rank"], 0)
+        self.assertEqual(snap["gpus"][0]["gpc_vf_offset_mhz"], 250)
+        self.assertEqual(snap["gpus"][0]["mem_vf_offset_mhz"], 6000)
+        self.assertEqual(snap["gpus"][1]["rank"], 1)
+        self.assertEqual(snap["gpus"][1]["temp_c"], 65)
+        self.assertAlmostEqual(snap["window_summary"]["gpu_power_w_avg"], 640.0, places=1)
+        self.assertAlmostEqual(snap["window_summary"]["gpu_power_w_max"], 640.0, places=1)
+
+        # Negative VF offsets parse cleanly too, and absent GPU series stay clean.
+        c_neg = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0)
+        p_neg = c_neg.ingest(
+            1000.0,
+            'ember_gpu_gpc_clock_vf_offset_mhz{rank="0",gpu="0"} -50\n'
+            'ember_gpu_mem_clock_vf_offset_mhz{rank="0",gpu="0"} 0\n',
+        )
+        self.assertEqual(p_neg["gpu_count"], 1)
+        self.assertEqual(p_neg["gpu_gpc_vf_min_mhz"], -50)
+        self.assertEqual(p_neg["gpu_mem_vf_min_mhz"], 0)
+        self.assertIsNone(p_neg["gpu_power_w"])
+
+        c_none = ember_live.MetricsCollector("http://127.0.0.1:0", interval_s=1.0)
+        p_none = c_none.ingest(1000.0, "ember_requests_total 1\n")
+        self.assertEqual(p_none["gpu_count"], 0)
+        self.assertIsNone(p_none["gpu_power_w"])
+        self.assertEqual(c_none.snapshot()["gpus"], [])
+
+        # UI contains GPU pill, hero KPI, and detail table without innerHTML.
+        for el_id in ('id="gpuPill"', 'id="kpiGpu"', 'id="gpuCard"', 'id="tGpu"'):
+            self.assertIn(el_id, ember_live.DASHBOARD_HTML)
+        self.assertNotIn(".innerHTML", ember_live.DASHBOARD_HTML)
 
 
 if __name__ == "__main__":

@@ -1352,7 +1352,26 @@ fn scope(name: &str) -> Option<Scope> {
         | "ember_prompt_token_cache_bytes"
         | "ember_prompt_token_cache_limit_bytes"
         | "ember_raw_prefix_cache_bytes"
-        | "ember_raw_prefix_cache_limit_bytes" => Max,
+        | "ember_raw_prefix_cache_limit_bytes"
+        // Per-GPU NVML hardware telemetry (`serve/gpu_telemetry.rs`): each
+        // series carries `{rank="...",gpu="..."}`. Local `--gpus` worlds attach
+        // all local cards on rank 0 while multi-node `--peer` worlds attach
+        // each node's local card; `Max` preserves every card's labelled series
+        // across both topologies without double-counting.
+        | "ember_gpu_info"
+        | "ember_gpu_power_watts"
+        | "ember_gpu_power_limit_watts"
+        | "ember_gpu_temperature_celsius"
+        | "ember_gpu_utilization_percent"
+        | "ember_gpu_memory_utilization_percent"
+        | "ember_gpu_memory_used_bytes"
+        | "ember_gpu_memory_total_bytes"
+        | "ember_gpu_sm_clock_mhz"
+        | "ember_gpu_sm_max_clock_mhz"
+        | "ember_gpu_mem_clock_mhz"
+        | "ember_gpu_mem_max_clock_mhz"
+        | "ember_gpu_gpc_clock_vf_offset_mhz"
+        | "ember_gpu_mem_clock_vf_offset_mhz" => Max,
         "ember_anchors_active"
         | "ember_continuations_stored_count"
         | "ember_continuations_stored_bytes"
@@ -1488,6 +1507,8 @@ fn scope(name: &str) -> Option<Scope> {
         | "ember_sa_tail_draft_tokens_total"
         | "ember_sa_tail_accepted_tokens_total"
         | "ember_sa_tail_h2d_bytes_total"
+        | "ember_sa_tail_prefix_cache_bytes"
+        | "ember_sa_tail_slot_table_bytes"
         | "ember_shadow_probe_graphs_patched"
         | "ember_shadow_probe_nodes_patched"
         | "ember_shadow_route_launches_total"

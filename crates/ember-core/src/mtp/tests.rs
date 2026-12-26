@@ -1772,3 +1772,100 @@ fn earliest_stop_fused_and_overflow_paths_match_naive_across_edge_cases() {
         }
     }
 }
+
+#[test]
+fn describe_device_error_code_decodes_base_and_high_byte_subcodes() {
+    assert_eq!(describe_device_error_code(0), None);
+    assert_eq!(describe_device_error_code(-1), None);
+    assert_eq!(describe_device_error_code(99), None);
+
+    assert_eq!(
+        describe_device_error_code(1).as_deref(),
+        Some("INVALID_DISTRIBUTION")
+    );
+    assert_eq!(
+        describe_device_error_code(2).as_deref(),
+        Some("DUPLICATE_SLOT")
+    );
+    assert_eq!(
+        describe_device_error_code(6).as_deref(),
+        Some("INVALID_SPECULATION")
+    );
+    assert_eq!(
+        describe_device_error_code(32).as_deref(),
+        Some("PAGED_BATCH")
+    );
+
+    // Every single DIST_ERR_* bit over INVALID_DISTRIBUTION (1).
+    let dist_cases = [
+        ((1 << 8) | 1, "INVALID_DISTRIBUTION: liveness"),
+        ((2 << 8) | 1, "INVALID_DISTRIBUTION: target_invalid"),
+        ((4 << 8) | 1, "INVALID_DISTRIBUTION: target_mass"),
+        ((8 << 8) | 1, "INVALID_DISTRIBUTION: draft_invalid"),
+        ((16 << 8) | 1, "INVALID_DISTRIBUTION: draft_mass"),
+        ((32 << 8) | 1, "INVALID_DISTRIBUTION: draft_prob"),
+        ((64 << 8) | 1, "INVALID_DISTRIBUTION: draft_token"),
+        ((128 << 8) | 1, "INVALID_DISTRIBUTION: no_winner"),
+        (
+            ((2 | 4) << 8) | 1,
+            "INVALID_DISTRIBUTION: target_invalid|target_mass",
+        ),
+        (
+            ((1 | 0x200) << 8) | 1,
+            "INVALID_DISTRIBUTION: liveness|extra=0x200",
+        ),
+    ];
+    for (code, expected) in dist_cases {
+        assert_eq!(
+            describe_device_error_code(code).as_deref(),
+            Some(expected),
+            "code={code}"
+        );
+    }
+
+    // PAGED_BATCH (32) sub-reasons: 288, 544, 800, plus unknown higher bit.
+    assert_eq!(
+        describe_device_error_code(288).as_deref(),
+        Some("PAGED_BATCH: validation")
+    );
+    assert_eq!(
+        describe_device_error_code(544).as_deref(),
+        Some("PAGED_BATCH: participation")
+    );
+    assert_eq!(
+        describe_device_error_code(800).as_deref(),
+        Some("PAGED_BATCH: validation|participation")
+    );
+    assert_eq!(
+        describe_device_error_code((0x5 << 8) | 32).as_deref(),
+        Some("PAGED_BATCH: validation|extra=0x4")
+    );
+
+    // Unknown high-byte details on other base codes stay informative.
+    assert_eq!(
+        describe_device_error_code((0x3 << 8) | 6).as_deref(),
+        Some("INVALID_SPECULATION: detail=0x3")
+    );
+    assert_eq!(
+        describe_device_error_code((0x2 << 8) | 99).as_deref(),
+        Some("base=99 detail=0x2")
+    );
+
+    // Display keeps the existing `"device error {code} suppressed the round"` prefix intact.
+    assert_eq!(
+        RoundFault::Device { code: 1 }.to_string(),
+        "device error 1 suppressed the round (INVALID_DISTRIBUTION)"
+    );
+    assert_eq!(
+        RoundFault::Device { code: (4 << 8) | 1 }.to_string(),
+        "device error 1025 suppressed the round (INVALID_DISTRIBUTION: target_mass)"
+    );
+    assert_eq!(
+        RoundFault::Device { code: 288 }.to_string(),
+        "device error 288 suppressed the round (PAGED_BATCH: validation)"
+    );
+    assert_eq!(
+        RoundFault::Device { code: 99 }.to_string(),
+        "device error 99 suppressed the round"
+    );
+}

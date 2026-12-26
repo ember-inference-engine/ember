@@ -303,6 +303,9 @@ impl HostTier {
                 drop(record);
             }
         }
+        let (vault_entries, vault_pages) = self.purge_vault_session(key, ctx);
+        entries += vault_entries;
+        pages = pages.saturating_add(vault_pages);
         if entries > 0 {
             self.sync_metrics();
         }

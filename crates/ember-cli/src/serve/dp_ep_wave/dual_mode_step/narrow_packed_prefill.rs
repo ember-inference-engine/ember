@@ -15,10 +15,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use super::narrow_resume::build_active_live_index;
 use super::upcast_engram;
 use super::{
-    dual_mode_lane_id, lane_device_eos_count, lane_remaining_budget, DualModeEpochState, Live,
-    Serving,
+    dual_mode_lane_id, lane_device_eos_count, lane_remaining_budget, DualModeEpochState,
+    FastU64Map, Live, Serving,
 };
 use crate::dual_mode::live::{
     DualModeOutcomeReport, NarrowPackedPrefillLane, NextNarrowPackedEngram,
@@ -341,7 +342,13 @@ impl Serving {
         let mut lane_keys = Vec::with_capacity(cohort.lanes.len());
         let mut windows = Vec::with_capacity(cohort.lanes.len());
         for item in &cohort.lanes {
-            let Some(cand) = cands.iter().find(|c| c.lane_id == item.lane_id) else {
+            let pos = cands
+                .partition_point(|c| (c.narrow_slot, c.lane_id) < (item.narrow_slot, item.lane_id));
+            let Some(cand) = cands
+                .get(pos)
+                .filter(|c| c.narrow_slot == item.narrow_slot && c.lane_id == item.lane_id)
+                .or_else(|| cands.iter().find(|c| c.lane_id == item.lane_id))
+            else {
                 return Ok(false);
             };
             if item.prompt_start >= item.prompt_end || item.prompt_end > cand.ids.len() {
@@ -385,12 +392,26 @@ impl Serving {
                 if lanes.len() < 2 || !self.engram_consumes(graph) {
                     return Ok(false);
                 }
+                let owned_count = lanes
+                    .iter()
+                    .filter(|item| item.owner_rank == self.rank)
+                    .count();
+                let owned_index_map: Option<FastU64Map<usize>> =
+                    if owned_count > 2 && lives.len() > 16 {
+                        Some(build_active_live_index(self.rank, lives))
+                    } else {
+                        None
+                    };
                 let mut lane_keys = Vec::with_capacity(lanes.len());
                 let mut windows = Vec::with_capacity(lanes.len());
                 for item in lanes {
                     if item.owner_rank == self.rank {
-                        let Some(lane) = lives.iter().find(|l| {
-                            !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == item.lane_id
+                        let Some(lane) = (if let Some(ref map) = owned_index_map {
+                            map.get(&item.lane_id).map(|&idx| &lives[idx])
+                        } else {
+                            lives.iter().find(|l| {
+                                !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == item.lane_id
+                            })
                         }) else {
                             return Ok(false);
                         };
@@ -1045,19 +1066,30 @@ impl Serving {
             heap_owner_indices.resize(lanes.len(), None);
             &mut heap_owner_indices
         };
+        let owned_count = lanes
+            .iter()
+            .filter(|item| item.owner_rank == self.rank)
+            .count();
+        let owned_index_map: Option<FastU64Map<usize>> = if owned_count > 2 && lives.len() > 16 {
+            Some(build_active_live_index(self.rank, lives))
+        } else {
+            None
+        };
         for (item, slot_out) in lanes.iter().zip(owner_indices.iter_mut()) {
             if item.owner_rank == self.rank {
-                let idx = lives
-                    .iter()
-                    .position(|l| {
+                let idx = if let Some(ref map) = owned_index_map {
+                    map.get(&item.lane_id).copied()
+                } else {
+                    lives.iter().position(|l| {
                         !l.done && dual_mode_lane_id(self.rank, l.lane_uid) == item.lane_id
                     })
-                    .with_context(|| {
-                        format!(
-                            "rank {} missing owned lane {} for narrow packed prefill {graph}",
-                            self.rank, item.lane_id
-                        )
-                    })?;
+                }
+                .with_context(|| {
+                    format!(
+                        "rank {} missing owned lane {} for narrow packed prefill {graph}",
+                        self.rank, item.lane_id
+                    )
+                })?;
                 let lane = &mut lives[idx];
                 if lane.per_request.prefill_started.is_none() {
                     lane.per_request.prefill_started = Some(now);

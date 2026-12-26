@@ -3341,7 +3341,7 @@ fn metrics_snapshot_emits_live_host_tier_gauges_and_counters() {
     // Also validate streaming JSON appends on `{}` and non-empty objects.
     let snap = tier.metrics_handle().snapshot();
     let appended_empty =
-        append_live_json_str("{}", inactive, Some(vmm.snapshot()), Some(snap), None);
+        append_live_json_str("{}", inactive, Some(vmm.snapshot()), Some(snap), None, None);
     let parsed_empty: serde_json::Value =
         serde_json::from_str(&appended_empty).expect("valid json from empty base");
     assert_eq!(parsed_empty["ember_host_tier_bound_bytes"], 65_536);
@@ -3351,9 +3351,99 @@ fn metrics_snapshot_emits_live_host_tier_gauges_and_counters() {
         None,
         Some(snap),
         None,
+        None,
     );
     let parsed_owned: serde_json::Value =
         serde_json::from_str(&appended_owned).expect("valid json from owned base");
     assert_eq!(parsed_owned["ember_requests_total"], 3);
     assert_eq!(parsed_owned["ember_host_tier_bound_bytes"], 65_536);
+}
+
+#[test]
+fn metrics_snapshot_emits_live_gpu_telemetry_gauges() {
+    use super::super::gpu_telemetry::{
+        GpuDeviceReading, GpuTelemetryHandle, GpuTelemetrySnapshot,
+    };
+
+    let snapshot = Arc::new(MetricsSnapshot::default());
+    let gpu_snap = GpuTelemetrySnapshot {
+        devices: vec![GpuDeviceReading {
+            rank: 0,
+            gpu: 0,
+            name: Some("NVIDIA RTX PRO 6000 Blackwell Workstation Edition".to_owned()),
+            power_mw: Some(324_250),
+            power_limit_mw: Some(325_000),
+            temperature_c: Some(62),
+            gpu_util_pct: Some(99),
+            mem_util_pct: Some(85),
+            mem_used_bytes: Some(90_000_000_000),
+            mem_total_bytes: Some(102_600_000_000),
+            sm_clock_mhz: Some(2715),
+            sm_max_clock_mhz: Some(3090),
+            mem_clock_mhz: Some(17001),
+            mem_max_clock_mhz: Some(17001),
+            gpc_vf_offset_mhz: Some(250),
+            mem_vf_offset_mhz: Some(6000),
+        }],
+    };
+    snapshot.attach_gpu_telemetry(GpuTelemetryHandle::from_snapshot_for_test(
+        gpu_snap.clone(),
+    ));
+    snapshot.publish(
+        "ember_requests_total 7\n".to_string(),
+        r#"{"ember_requests_total":7}"#.to_string(),
+    );
+
+    let inactive = crate::engram_resident::EngramResidentCounters::default();
+    let text = snapshot
+        .render_for_scrape(false, inactive, 0)
+        .expect("snapshot published")
+        .expect("valid text");
+    assert!(
+        text.contains("ember_gpu_power_watts{rank=\"0\",gpu=\"0\"} 324.250\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ember_gpu_power_limit_watts{rank=\"0\",gpu=\"0\"} 325.000\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"} 250\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ember_gpu_mem_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"} 6000\n"),
+        "{text}"
+    );
+
+    let json = snapshot
+        .render_for_scrape(true, inactive, 0)
+        .expect("snapshot published")
+        .expect("valid json");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid merged json");
+    assert_eq!(parsed["ember_requests_total"], 7);
+    assert_eq!(
+        parsed["ember_gpu_power_watts{rank=\"0\",gpu=\"0\"}"],
+        324.25
+    );
+    assert_eq!(
+        parsed["ember_gpu_gpc_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"}"],
+        250
+    );
+    assert_eq!(
+        parsed["ember_gpu_mem_clock_vf_offset_mhz{rank=\"0\",gpu=\"0\"}"],
+        6000
+    );
+
+    let appended = append_live_json_str("{}", inactive, None, None, None, Some(&gpu_snap));
+    let parsed_stream: serde_json::Value =
+        serde_json::from_str(&appended).expect("valid streaming gpu json");
+    assert_eq!(
+        parsed_stream["ember_gpu_power_limit_watts{rank=\"0\",gpu=\"0\"}"],
+        325.0
+    );
+    assert_eq!(
+        parsed_stream["ember_gpu_sm_clock_mhz{rank=\"0\",gpu=\"0\"}"],
+        2715
+    );
 }

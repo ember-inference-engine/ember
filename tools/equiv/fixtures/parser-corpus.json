@@ -1,0 +1,3184 @@
+{
+ "provenance": "Frozen copy for tools/equiv: the 258-row toolcall-conformance corpus plus the builder's 25 tool-frame skeletons. Facts only; no model text is generated here.",
+ "rows": [
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-001-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-001-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-001-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-001-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-002-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-002-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-002-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-002-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "4"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-003-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-003-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-003-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-003-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-004-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-004-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-004-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-004-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "ok"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-005-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-005-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-005-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-005-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-006-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-006-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\nanswer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-006-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\nanswer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-006-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\nanswer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-007-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-007-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\n<tool_call>lookup<arg_key>query</arg_key><arg_value>caf\u00e9</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-007-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\n<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-007-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<think>why</think>\n\n<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-010-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-010-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-010-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-010-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-011-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9 \u4e16\u754c</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-011-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>caf\u00e9 \u4e16\u754c</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-011-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-011-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-012-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">line1\nline2 \"q\" \\ \ud83d\ude00 e\u0301</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-012-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>line1\nline2 \"q\" \\ \ud83d\ude00 e\u0301</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-012-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nline1\nline2 \"q\" \\ \ud83d\ude00 e\u0301\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-012-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nline1\nline2 \"q\" \\ \ud83d\ude00 e\u0301\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-013-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter><\uff5cDSML\uff5cparameter name=\"data\">{\"a\":[1,true,null],\"b\":{\"c\":\"d\"}}</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-013-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value><arg_key>data</arg_key><arg_value>{\"a\":[1,true,null],\"b\":{\"c\":\"d\"}}</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-013-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<parameter=data>\n{\"a\":[1,true,null],\"b\":{\"c\":\"d\"}}\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-013-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<parameter=data>\n{\"a\":[1,true,null],\"b\":{\"c\":\"d\"}}\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-014-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\"></\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-014-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value></arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-014-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\n\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-014-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\n\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-015-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter><\uff5cDSML\uff5cparameter name=\"n\">42</\uff5cDSML\uff5cparameter><\uff5cDSML\uff5cparameter name=\"flag\">true</\uff5cDSML\uff5cparameter><\uff5cDSML\uff5cparameter name=\"nothing\">null</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-015-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value><arg_key>n</arg_key><arg_value>42</arg_value><arg_key>flag</arg_key><arg_value>true</arg_value><arg_key>nothing</arg_key><arg_value>null</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-015-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<parameter=n>\n42\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-015-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<parameter=n>\n42\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n<parameter=nothing>\nnull\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-016-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "I will check.\n\n<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-016-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "I will check.\n\n<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-016-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "I will check.\n\n<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-016-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "I will check.\n\n<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-017-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-017-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-017-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-017-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-019-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">a</\uff5cDSML\uff5cparameter>b</\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-019-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>a</arg_value>b</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-019-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na</parameter>b\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-019-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na</parameter>b\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-020-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">a</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke><\uff5cDSML\uff5cinvoke name=\"compute\"><\uff5cDSML\uff5cparameter name=\"expression\" string=\"true\">1+1</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-020-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>a</arg_value></tool_call>\n<tool_call>compute<arg_key>expression</arg_key><arg_value>1+1</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-020-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-020-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-021-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">a</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">b</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-021-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>a</arg_value></tool_call>\n<tool_call>lookup<arg_key>query</arg_key><arg_value>b</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-021-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=lookup>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-021-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=lookup>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute",
+    "echo"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-022-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">a</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke><\uff5cDSML\uff5cinvoke name=\"compute\"><\uff5cDSML\uff5cparameter name=\"expression\" string=\"true\">2+2</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke><\uff5cDSML\uff5cinvoke name=\"echo\"><\uff5cDSML\uff5cparameter name=\"text\" string=\"true\">z</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute",
+    "echo"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-022-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>a</arg_value></tool_call>\n<tool_call>compute<arg_key>expression</arg_key><arg_value>2+2</arg_value></tool_call>\n<tool_call>echo<arg_key>text</arg_key><arg_value>z</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute",
+    "echo"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-022-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=compute>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=echo>\n<parameter=text>\nz\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute",
+    "echo"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-022-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=compute>\n<parameter=expression>\n2+2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=echo>\n<parameter=text>\nz\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": false,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-023-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">a</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">b</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": false,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-023-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>a</arg_value></tool_call>\n<tool_call>lookup<arg_key>query</arg_key><arg_value>b</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": false,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-023-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=lookup>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": false,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-023-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=lookup>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-024-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-024-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-024-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-024-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-025-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-025-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-025-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-025-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-026-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": "lookup",
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"compute\"><\uff5cDSML\uff5cparameter name=\"expression\" string=\"true\">1+1</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-026-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": "lookup",
+   "stop": [],
+   "text": "<tool_call>compute<arg_key>expression</arg_key><arg_value>1+1</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-026-qwen38-27b",
+   "require_call": true,
+   "selected_tool": "lookup",
+   "stop": [],
+   "text": "<tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-026-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": "lookup",
+   "stop": [],
+   "text": "<tool_call>\n<function=compute>\n<parameter=expression>\n1+1\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-030-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-030-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-030-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-030-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-031-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"missing__lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-031-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>missing__lookup<arg_key>query</arg_key><arg_value>caf\u00e9</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-031-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-031-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-032-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"missing__lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-032-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>missing__lookup<arg_key>query</arg_key><arg_value>caf\u00e9</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-032-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-032-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=missing__lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-033-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"data\">{\"a\":</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-033-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>data</arg_key><arg_value>{\"a\":</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-033-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=data>\n{\"a\":\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-033-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=data>\n{\"a\":\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-034-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-034-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-034-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-034-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-035-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\" name=\"compute\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-035-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value>compute</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-035-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<function=compute>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-035-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n<function=compute>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-036-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<atem:recipient name=\"lookup\"><atem:parameter name=\"query\">x</atem:parameter></atem:recipient>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-036-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<atem:recipient name=\"lookup\"><atem:parameter name=\"query\">x</atem:parameter></atem:recipient>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-036-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<atem:recipient name=\"lookup\"><atem:parameter name=\"query\">x</atem:parameter></atem:recipient>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-036-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<atem:recipient name=\"lookup\"><atem:parameter name=\"query\">x</atem:parameter></atem:recipient>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-037-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-037-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-037-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-037-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-038-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-038-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-038-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-038-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "plain answer"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-039-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-039-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-039-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-039-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-040-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"data\">{\"a\":</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-040-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>data</arg_key><arg_value>{\"a\":</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-040-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=data>\n{\"a\":\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-040-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=data>\n{\"a\":\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-050-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9 \u4e16\u754c</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-050-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>caf\u00e9 \u4e16\u754c</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-050-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-050-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-051-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-051-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-051-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-051-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-052-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-052-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>caf\u00e9</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-052-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-052-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-053-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-053-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-053-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-053-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-054-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-054-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-054-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-054-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-055-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">caf\u00e9 \u4e16\u754c \ud83d\ude00</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-055-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>caf\u00e9 \u4e16\u754c \ud83d\ude00</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-055-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c \ud83d\ude00\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-055-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\ncaf\u00e9 \u4e16\u754c \ud83d\ude00\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-056-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-056-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-056-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-056-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>\n\nDone."
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-060-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-060-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-060-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-060-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-061-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-061-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-061-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-061-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-062-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>DONE"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-062-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>DONE"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-062-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>DONE"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-062-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>DONE"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-063-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">xDONEy</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-063-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>xDONEy</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-063-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nxDONEy\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-063-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nxDONEy\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-064-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-064-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-064-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-064-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-065-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-065-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-065-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-065-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-066-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-066-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-066-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-066-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-067-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-067-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-067-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-067-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-068-deepseek-v41-x4t",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-068-glm53-nvfp4",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-068-qwen38-27b",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-068-qwen38-flash-next",
+   "require_call": true,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-069-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"lookup\"><\uff5cDSML\uff5cparameter name=\"query\" string=\"true\">x</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-069-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>lookup<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-069-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-069-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": "<tool_call>\n<function=lookup>\n<parameter=query>\nx\n</parameter>\n</function>\n</tool_call>"
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-070-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-070-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-070-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-070-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-071-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-071-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-071-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-071-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-072-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-072-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-072-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-072-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [
+    "DONE"
+   ],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-073-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-073-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-073-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-073-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-074-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-074-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-074-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup",
+    "compute"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-074-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-075-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-075-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-075-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-075-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-076-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-076-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-076-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-076-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-077-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-077-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-077-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-077-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-080-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-080-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-080-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-080-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-081-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-081-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-081-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-081-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-082-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-082-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-082-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-082-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-083-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-083-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-27b",
+   "id": "EE-TC-083-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-083-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "deepseek-v41-x4t",
+   "id": "EE-TC-084-deepseek-v41-x4t",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-nvfp4",
+   "id": "EE-TC-084-glm53-nvfp4",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-27b",
+   "id": "EE-TC-084-qwen38-27b",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "qwen38-flash-next",
+   "id": "EE-TC-084-qwen38-flash-next",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "glm53-dflash2",
+   "id": "EE-TC-084-glm53-dflash2",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  },
+  {
+   "allow_parallel": true,
+   "declared_tools": [
+    "lookup"
+   ],
+   "family": "control",
+   "id": "EE-TC-090-control",
+   "require_call": false,
+   "selected_tool": null,
+   "stop": [],
+   "text": ""
+  }
+ ],
+ "skeletons": [
+  {
+   "id": 1,
+   "text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#1\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:28\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:310\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:280\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\"\u27e8unclosed-tag:55\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 2,
+   "text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#1\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:28\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:230\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:250\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\"\u27e8unclosed-tag:54\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 3,
+   "text": "\u27e8reasoning:9200\u27e9 `<\uff5cDSML\uff5c calls>`\u27e8reasoning:4400\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#1\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:59\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:54\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:38\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 4,
+   "text": "\u27e8reasoning:2700\u27e9</think>\u27e8prose:10000\u27e9 `<think>` \u27e8prose:79\u27e9 `<think>` \u27e8prose:32\u27e9 `</think>`\u27e8prose:4100\u27e9\uff5cDSML\uff5c\u27e8prose:82\u27e9 `<think>` \u27e8prose:12\u27e9 `\uff5cDSML\uff5c` \u27e8prose:2700\u27e9 `<think>`\u27e8prose:1\u27e9 `</think>` \u27e8prose:67\u27e9 `\uff5cDSML\uff5c` \u27e8prose:37\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8prose:1\u27e9 `<\uff5cDSML\uff5ccalls>` \u27e8prose:1\u27e9 `<\uff5cDSML\uff5c tool_calls>` \u27e8prose:1\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8prose:73\u27e9 `<\uff5cDSML\uff5c invoke` \u27e8prose:12\u27e9 `</\uff5cDSML\uff5c invoke>` \u27e8prose:31\u27e9 `<\uff5cDSML\uff5c parameter` \u27e8prose:2\u27e9 `</\uff5cDSML\uff5c parameter>` \u27e8prose:4500\u27e9<\uff5cDSML\uff5c\u27e8prose:1200\u27e9<think>\u27e8prose:9800\u27e9\n\n"
+  },
+  {
+   "id": 5,
+   "text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#1\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:42\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:410\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:250\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\"\u27e8unclosed-tag:62\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 6,
+   "text": "\u27e8reasoning:2500\u27e9</think>\u27e8prose:36\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#10\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:2100\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8value:1\u27e9 `<\uff5cDSML\uff5c invoke \u27e8value:64\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8value:310\u27e9</\uff5cDSML\uff5c calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8value:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8value:54\u27e9<\uff5cDSML\uff5c invoke\u27e8value:4\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:53\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:56\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:370\u27e9<\uff5cDSML\uff5c calls>\u27e8prose:8\u27e9<\uff5cDSML\uff5ccalls>\u27e8prose:8\u27e9<\uff5cDSML\uff5c tool_calls>\u27e8prose:8\u27e9<\uff5cDSML\uff5ctool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c invoke>\u27e8prose:8\u27e9</\uff5cDSML\uff5cinvoke>\u27e8prose:8\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:8\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:98\u27e9\uff5cDSML\uff5c\u27e8prose:16000\u27e9\n</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 7,
+   "text": "\u27e8reasoning:2600\u27e9</think>\u27e8prose:63\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#10\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:2200\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8value:1\u27e9 `<\uff5cDSML\uff5c invoke \u27e8value:64\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8value:310\u27e9</\uff5cDSML\uff5c calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8value:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8value:54\u27e9<\uff5cDSML\uff5c invoke\u27e8value:4\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:53\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:56\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:370\u27e9<\uff5cDSML\uff5c calls>\u27e8prose:8\u27e9<\uff5cDSML\uff5ccalls>\u27e8prose:8\u27e9<\uff5cDSML\uff5c tool_calls>\u27e8prose:8\u27e9<\uff5cDSML\uff5ctool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8prose:8\u27e9</\uff5cDSML\uff5c invoke>\u27e8prose:8\u27e9</\uff5cDSML\uff5cinvoke>\u27e8prose:8\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:8\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:98\u27e9\uff5cDSML\uff5c\u27e8prose:2\u27e9\n</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 8,
+   "text": "\u27e8reasoning:150\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#3\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:13\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:330\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8value:1\u27e9 `<\uff5cDSML\uff5c invoke \u27e8value:64\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8value:310\u27e9</\uff5cDSML\uff5c calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8value:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8value:54\u27e9<\uff5cDSML\uff5c invoke\u27e8value:4\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:53\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:56\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:3\u27e9\n</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 9,
+   "text": "\u27e8reasoning:180\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#3\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:51\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:170\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8value:1\u27e9 `<\uff5cDSML\uff5c invoke \u27e8value:64\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8value:310\u27e9</\uff5cDSML\uff5c calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8value:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8value:54\u27e9<\uff5cDSML\uff5c invoke\u27e8value:4\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:53\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:56\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:3\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 10,
+   "text": "\u27e8reasoning:55\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#3\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:53\u27e9</\uff5cDSML\uff5c calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ccalls>\u27e8value:8\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8value:8\u27e9</\uff5cDSML\uff5ctool_calls>\u27e8value:54\u27e9<\uff5cDSML\uff5c invoke\u27e8value:4\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:53\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:60\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:84\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:47\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 11,
+   "text": "</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#3\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:49\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:55\u27e9<\uff5cDSML\uff5c parameter\u27e8value:4\u27e9<\uff5cDSML\uff5cparameter\u27e8value:56\u27e9</\uff5cDSML\uff5c parameter>\u27e8prose:4\u27e9</\uff5cDSML\uff5cparameter>\u27e8prose:84\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:49\u27e9</\uff5cDSML\uff5c invoke>\u27e8value:4\u27e9</\uff5cDSML\uff5cinvoke>\u27e8value:3\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:65\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 12,
+   "text": "\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#1\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:33\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:450\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:300\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\"\u27e8unclosed-tag:82\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 13,
+   "text": "\u27e8reasoning:16\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8reasoning:110\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:42\u27e9<\uff5cDSML\uff5ccalls\u27e8value:1\u27e9<\uff5cDSML\uff5cinvoke\u27e8value:200\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:96\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 14,
+   "text": "\u27e8reasoning:31\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8reasoning:370\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:150\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:140\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 15,
+   "text": "\u27e8reasoning:1500\u27e9 `<\uff5cDSML\uff5c>` \u27e8reasoning:1800\u27e9 `<\uff5cDSML\uff5c calls>`\u27e8reasoning:940\u27e9 `</think>` \u27e8prose:640\u27e9 `<\uff5cDSML\uff5c` \u27e8prose:170\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">\u27e8value:7\u27e9</\uff5cDSML\uff5c parameter>` \u27e8prose:66\u27e9`<\uff5cDSML\uff5ctool_calls>`\u27e8prose:2700\u27e9<\uff5cDSML\uff5c calls>\u27e8prose:26\u27e9 `<\uff5cDSML\uff5c>` \u27e8prose:39\u27e9 `<\uff5cDSML\uff5c>` \u27e8prose:360\u27e9 `<\uff5cDSML\uff5c>` \u27e8prose:200\u27e9 `<\uff5cDSML\uff5c>` \u27e8prose:3800\u27e9 `<\uff5cDSML\uff5c parameter\u27e8prose:310\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:150\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 16,
+   "text": "\u27e8reasoning:4800\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8reasoning:140\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8reasoning:1800\u27e9 `<\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">` \u27e8reasoning:62\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"\u27e8attr:10\u27e9\">\u27e8value:5\u27e9</\uff5cDSML\uff5c parameter>`\u27e8reasoning:3700\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:110\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 17,
+   "text": "</think>\u27e8prose:3100\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8prose:3300\u27e9 `<\uff5cDSML\uff5ctool_calls>`\u27e8prose:400\u27e9 `\uff5cDSML\uff5c` \u27e8prose:10\u27e9 `<think>` \u27e8prose:7\u27e9 `</think>` \u27e8prose:220\u27e9 `<\uff5cDSML\uff5cparameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">` \u27e8value:140\u27e9 `\uff5cDSML\uff5c` \u27e8value:670\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">\u27e8value:7\u27e9</\uff5cDSML\uff5c parameter>` \u27e8prose:4\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\"\u27e8unclosed-tag:56\u27e9</\uff5cDSML\uff5c parameter>`\u27e8prose:4400\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8prose:20\u27e9 `<\uff5cDSML\uff5c tool_calls>` \u27e8prose:28\u27e9 `<\uff5cDSML\uff5c calls>`\u27e8prose:1\u27e9 `<\uff5cDSML\uff5ccalls>`\u27e8prose:1\u27e9 `<\uff5cDSML\uff5c tool_calls>`\u27e8prose:1\u27e9 `<\uff5cDSML\uff5ctool_calls>`\u27e8prose:39\u27e9 `<\uff5cDSML\uff5ctool_calls><\uff5cDSML\uff5cinvoke name=\"\u27e8name:undeclared\u27e9\"><\uff5cDSML\uff5cparameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">\u27e8value:7\u27e9</\uff5cDSML\uff5cparameter></\uff5cDSML\uff5cinvoke></\uff5cDSML\uff5ctool_calls>`\u27e8prose:4200\u27e9\n\n"
+  },
+  {
+   "id": 18,
+   "text": "\u27e8reasoning:300\u27e9 `<\uff5cDSML\uff5c` \u27e8reasoning:6800\u27e9 `</\uff5cDSML\uff5c parameter>` \u27e8reasoning:740\u27e9 `<\uff5cDSML\uff5c calls>` \u27e8reasoning:130\u27e9<\uff5cDSML\uff5c invoke \u27e8reasoning:13000\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">\u27e8value:7\u27e9</\uff5cDSML\uff5c parameter>` \u27e8reasoning:11\u27e9 `<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\"\u27e8unclosed-tag:56\u27e9</\uff5cDSML\uff5c parameter>`\u27e8reasoning:35\u27e9\n`<\uff5cDSML\uff5c calls>` \u27e8reasoning:16\u27e9 `<\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">` \u27e8reasoning:110\u27e9 `<\uff5cDSML\uff5c calls>\u27e8reasoning:2\u27e9<\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">\u27e8reasoning:2\u27e9<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"true\">\u27e8value:7\u27e9</\uff5cDSML\uff5c parameter>\u27e8reasoning:2\u27e9<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\"\u27e8unclosed-tag:7\u27e9</\uff5cDSML\uff5c parameter>\u27e8reasoning:2\u27e9</\uff5cDSML\uff5c invoke>\u27e8reasoning:2\u27e9</\uff5cDSML\uff5c calls>`\u27e8reasoning:1900\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:670\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 19,
+   "text": "\u27e8reasoning:5400\u27e9<\uff5cDSML\uff5c tool_calls>\u27e8reasoning:94\u27e9<\uff5cDSML\uff5c invoke \u27e8reasoning:72\u27e9<\uff5cDSML\uff5c parameter \u27e8reasoning:81\u27e9</\uff5cDSML\uff5c parameter>\u27e8reasoning:20\u27e9</\uff5cDSML\uff5c invoke>\u27e8reasoning:19\u27e9</\uff5cDSML\uff5c tool_calls>\u27e8reasoning:320\u27e9`<\uff5cDSML\uff5c calls>` \u27e8reasoning:590\u27e9 `</\uff5cDSML\uff5c tool_calls>` \u27e8reasoning:3100\u27e9 `<\uff5cDSML\uff5c invoke`\u27e8reasoning:4000\u27e9\n```\n<\uff5cDSML\uff5c tool_calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:undeclared\u27e9\" string=\"\u27e8attr:12\u27e9\">\u27e8value:7\u27e9</\uff5cDSML\uff5c parameter>\n\u27e8reasoning:3\u27e9\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c tool_calls>\n```\n\u27e8reasoning:2100\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:190\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 20,
+   "text": "\u27e8reasoning:240\u27e9 `<\uff5cDSML\uff5c calls><\uff5cDSML\uff5c invoke \u27e8reasoning:180\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:130\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 21,
+   "text": "\u27e8reasoning:170\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8reasoning:830\u27e9 `<\uff5cDSML\uff5c\u27e8reasoning:210\u27e9 `<\uff5cDSML\uff5c calls><\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">` \u27e8reasoning:230\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:110\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 22,
+   "text": "\u27e8reasoning:210\u27e9 `<\uff5cDSML\uff5c` \u27e8reasoning:1500\u27e9 `<\uff5cDSML\uff5c calls>`\u27e8reasoning:1\u27e9 `<\uff5cDSML\uff5c invoke name=\"\u27e8name:undeclared\u27e9\">`\u27e8reasoning:640\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#4\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:2\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:1900\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 23,
+   "text": "\u27e8reasoning:2500\u27e9\n```\n<\uff5cDSML\uff5ctool_calls>\n<\uff5cDSML\uff5cinvoke name=\"\u27e8name:undeclared\u27e9\">\n\u27e8reasoning:1500\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:85\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:79\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 24,
+   "text": "\u27e8reasoning:360\u27e9</think>\u27e8prose:1\u27e9\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#4\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:2\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:180\u27e9 </\uff5cDSML\uff5c parameter> \u27e8prose:260\u27e9\n</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:23\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:2\u27e9</\uff5cDSML\uff5c parameter>\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"false\">\u27e8value:json:5\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n\n"
+  },
+  {
+   "id": 25,
+   "text": "\u27e8reasoning:1800\u27e9 `<\uff5cDSML\uff5c` \u27e8reasoning:12\u27e9 `<\uff5cDSML\uff5ctool_calls>` \u27e8reasoning:10\u27e9 `<\uff5cDSML\uff5c`\u27e8reasoning:31\u27e9</think>\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"\u27e8name:declared#2\u27e9\">\n<\uff5cDSML\uff5c parameter name=\"\u27e8param:declared\u27e9\" string=\"true\">\u27e8value:2000\u27e9</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>\n"
+  }
+ ],
+ "sources": {
+  "expected_events_sha256": "318b1782f297f44018389485608471163edc784a8e984a64e7fa21cc914bd105",
+  "skeletons_sha256": "dedbecade1fc20ddf3ada5b879da71eee2efd9373b73b0154b2d8dc3b03c632e",
+  "toolcall_corpus_sha256": "49b3ecb64571e00be47461da6d447513eec7859f2d3a438195307e3777d2b3e4"
+ }
+}

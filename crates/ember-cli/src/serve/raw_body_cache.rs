@@ -956,6 +956,41 @@ impl RawChatPrefixCache {
         if shell_bytes.is_empty() || shell_bytes.len() > MAX_CONTROLS_SHELL_KEY_BYTES {
             return;
         }
+        // Reader-parallel fast exit before traversing `json_bytes`, allocating
+        // a shell entry, or taking an exclusive write lock on repeated Turn-0
+        // bursts sharing an already-hot controls shell.
+        let mut hit_needs_promote = false;
+        {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.controls_shells.iter().position(|e| {
+                e.tools_id == tools_id
+                    && e.shell_fp == shell_fp
+                    && e.shell_bytes.len() == shell_bytes.len()
+                    && e.shell_bytes.as_ref() == shell_bytes
+            }) {
+                if pos == 0
+                    || (pos < SIDE_TABLE_PROMOTE_MIN_POS
+                        && guard.controls_shells.len() < MAX_CONTROLS_SHELL_ENTRIES / 2)
+                {
+                    return;
+                }
+                hit_needs_promote = true;
+            }
+        }
+        if hit_needs_promote {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.controls_shells.iter().position(|e| {
+                e.tools_id == tools_id
+                    && e.shell_fp == shell_fp
+                    && e.shell_bytes.len() == shell_bytes.len()
+                    && e.shell_bytes.as_ref() == shell_bytes
+            }) {
+                if pos != 0 {
+                    guard.controls_shells[..=pos].rotate_right(1);
+                }
+                return;
+            }
+        }
         let bytes = shell_bytes.len() + crate::prompt_token_cache::json_bytes(&compacted_req);
         if bytes > MAX_CONTROLS_SHELL_TOTAL_BYTES {
             return;
@@ -1383,6 +1418,7 @@ impl RawChatPrefixCache {
         }
         let head_fp = head_fp64(raw_tools);
         let tail_fp = tail_fp64(raw_tools);
+        let mut hit_needs_promote = false;
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.tools.iter().position(|e| {
@@ -1392,12 +1428,15 @@ impl RawChatPrefixCache {
                     && e.raw_tools.as_ref() == raw_tools
             }) {
                 let id = guard.tools[pos].id;
-                if pos == 0 {
+                let needs_promote = pos >= SIDE_TABLE_PROMOTE_MIN_POS
+                    || (pos != 0 && guard.tools.len() >= MAX_TOOLS_ENTRIES / 2);
+                if !needs_promote {
                     return Some(id);
                 }
+                hit_needs_promote = true;
             }
         }
-        {
+        if hit_needs_promote {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = guard.tools.iter().position(|e| {
                 e.raw_tools.len() == raw_tools.len()
@@ -2744,8 +2783,15 @@ pub(crate) fn admit_chat_raw_bytes<C: ChatInputContext>(
     // `PromptTokenCache` whenever `tools_elided && native_format.is_none()`.
     debug_assert!(!(spliced.tools_elided && input.native.is_none()));
 
+    if let Err(refusal) = ember_core::grammar_schema::validate_raw_request_schema_bounds(&req, body)
+    {
+        return RawAdmit::Rejected(anyhow::Error::new(
+            crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
+        ));
+    }
+
     // Record / extend cache state after successful admission.
-    if input.grammar.is_none() && input.images.is_empty() && input.audio.is_none() {
+    if !input.has_grammar() && input.images.is_empty() && input.audio.is_none() {
         if let Some((parent_entry, raw_inner_range, had_suffix)) = parent_msg_meta {
             if had_suffix {
                 if let Some(hint) = hint.as_mut() {
@@ -2918,7 +2964,7 @@ pub(crate) fn admit_chat_raw_bytes_shared<C: ChatInputContext>(
             Ok(ChatInputRawOutcome::Fallback) => return RawAdmitShared::Fallback,
             Err(error) => return RawAdmitShared::Rejected(error),
         };
-        if input.grammar.is_some() {
+        if input.has_grammar() {
             return RawAdmitShared::Fallback;
         }
         if input.images.is_empty() && input.audio.is_none() {
@@ -3008,7 +3054,7 @@ pub(crate) fn admit_chat_raw_bytes_shared<C: ChatInputContext>(
             Ok(ChatInputRawOutcome::Fallback) => return RawAdmitShared::Fallback,
             Err(error) => return RawAdmitShared::Rejected(error),
         };
-        if input.grammar.is_some() {
+        if input.has_grammar() {
             return RawAdmitShared::Fallback;
         }
         let shell_fp = xxhash_rust::xxh3::xxh3_64(&controls_shell_bytes);
@@ -3118,8 +3164,8 @@ pub(crate) fn admit_chat_raw_bytes_shared<C: ChatInputContext>(
             crate::grammar_serve::GrammarRefusal::unsupported_schema(&refusal),
         ));
     }
-    let shared_req = super::batch::compact_shared_req(req, input.grammar.is_some());
-    if input.grammar.is_none() && input.images.is_empty() && input.audio.is_none() {
+    let shared_req = super::batch::compact_shared_req(req, input.has_grammar());
+    if !input.has_grammar() && input.images.is_empty() && input.audio.is_none() {
         let new_tools_id = match (
             spliced.unmatched_tools_range.clone(),
             hint.as_mut().and_then(|h| h.tools_draft.take()),
@@ -3185,8 +3231,7 @@ pub(crate) fn record_chat_raw_body_from_full(
     input: &ChatInput,
     keep_payload: bool,
 ) {
-    if keep_payload || input.grammar.is_some() || !input.images.is_empty() || input.audio.is_some()
-    {
+    if keep_payload || input.has_grammar() || !input.images.is_empty() || input.audio.is_some() {
         return;
     }
     if hint.render.is_none() && hint.tools_draft.is_none() {
@@ -3229,13 +3274,11 @@ pub(crate) fn record_chat_raw_body_and_compact(
     input: &ChatInput,
     keep_payload: bool,
 ) -> Arc<Value> {
-    let can_cache = !keep_payload
-        && input.grammar.is_none()
-        && input.images.is_empty()
-        && input.audio.is_none();
+    let can_cache =
+        !keep_payload && !input.has_grammar() && input.images.is_empty() && input.audio.is_none();
     let Some(hint) = hint.filter(|h| can_cache && (h.render.is_some() || h.tools_draft.is_some()))
     else {
-        return super::batch::compact_shared_req(req, keep_payload || input.grammar.is_some());
+        return super::batch::compact_shared_req(req, keep_payload || input.has_grammar());
     };
     let spans = scan_chat_raw_spans(body);
     let mut tools_id: Option<u64> = None;

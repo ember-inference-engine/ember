@@ -95,7 +95,7 @@ pub(crate) fn chat_group_request_refusal(input: &ChatInput) -> Option<ProtocolEr
             "multimodal inputs with n > 1 on /v1/chat/completions are not supported; send n = 1",
         ));
     }
-    if input.grammar.is_some() {
+    if input.has_grammar() {
         return Some(ProtocolError::bad_request(
             "grammar-constrained structured output and legacy tool calls with n > 1 on \
              /v1/chat/completions are not supported; send n = 1",
@@ -698,7 +698,8 @@ pub(crate) fn admit_chat_choice_with(
         ) {
             Ok(admission) => Some(admission),
             Err(error) => {
-                host.chat_group_abandon_admission(
+                host.chat_group_abandon_prelaunch(
+                    slot as i64,
                     prefix_ticket,
                     resume.prefix_slot,
                     resume.snapshot_slot,
@@ -718,7 +719,8 @@ pub(crate) fn admit_chat_choice_with(
         Some(pool_admit) => match host.chat_group_compose_pool_pages(&resume, pool_admit) {
             Ok((pages, lease)) => (pages, Some(lease)),
             Err(error) => {
-                host.chat_group_abandon_admission(
+                host.chat_group_abandon_prelaunch(
+                    slot as i64,
                     prefix_ticket,
                     resume.prefix_slot,
                     resume.snapshot_slot,
@@ -731,7 +733,8 @@ pub(crate) fn admit_chat_choice_with(
             if let Err(error) =
                 host.chat_group_lease_admission(lives, &input.ids, budget, &mut resume, ceiling)
             {
-                host.chat_group_abandon_admission(
+                host.chat_group_abandon_prelaunch(
+                    slot as i64,
                     prefix_ticket,
                     resume.prefix_slot,
                     resume.snapshot_slot,
@@ -762,6 +765,7 @@ pub(crate) fn admit_chat_choice_with(
         .native
         .as_ref()
         .map(|config| NativeStream::new(Arc::clone(config), format!("{id}-c{index}")));
+    let priority = priority_from_req(&req);
     Ok(Live {
         sink: LaneSink::new(conn).at_slot(slot as i64),
         lane_uid: crate::dual_mode::live::next_live_lane_uid(),
@@ -860,6 +864,7 @@ pub(crate) fn admit_chat_choice_with(
         had_images: false,
         vision_feature_lease: None,
         sharded_kv_active: false,
+        priority,
         active: host.chat_group_active(),
     })
 }
@@ -1949,7 +1954,36 @@ mod tests {
         assert!(chat_group_boot_refusal(false, Speculation::Off, true).is_none());
 
         let mut input = test_chat_input(8, false, false);
+        assert!(!input.has_grammar());
         assert!(chat_group_request_refusal(&input).is_none());
+
+        let tok = std::sync::Arc::new(
+            ember_core::Tokenizer::from_json(
+                br#"{
+                  "version":"1.0",
+                  "added_tokens":[],
+                  "model":{"vocab":{"{":1,"}":2,"\"":3,":":4,",":5,"a":6,"0":7," ":8,"<eos>":9},"merges":[]}
+                }"#,
+            )
+            .expect("tiny grammar tokenizer"),
+        );
+        let words = tok.id_bound().div_ceil(32);
+        let eng = ember_core::grammar::GrammarEngine::from_tokenizer(&tok, &[9], words)
+            .expect("grammar engine");
+        let packed = crate::grammar_serve::compile_speculative_grammar(
+            &eng,
+            serde_json::json!({"type": "object"}),
+        )
+        .expect("packed grammar");
+        input.packed_grammar = Some(packed);
+        assert!(input.has_grammar());
+        assert!(input.try_clone_without_grammar().is_none());
+        assert!(
+            chat_group_request_refusal(&input).is_some(),
+            "packed_grammar must be refused on n > 1 identically to dense grammar"
+        );
+        input.packed_grammar = None;
+
         input.logprobs = Some(ChatLogprobRequest {
             plan: ember_core::logprobs::LogprobPlan {
                 top: 1,

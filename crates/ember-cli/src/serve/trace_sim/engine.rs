@@ -729,6 +729,7 @@ fn run_phase(
                         prefix_hash: Some(tr.affinity_hash),
                         content_prefixes: crate::dp_ep_router::ContentPrefixes::EMPTY,
                         estimated_pages: est_pages,
+                        interactive: false,
                         owner: None,
                     });
                 }

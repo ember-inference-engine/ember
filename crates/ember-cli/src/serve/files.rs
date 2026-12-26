@@ -10,8 +10,10 @@
 //! rank keeps its own copy under the same content-derived id (`upload_id`), so
 //! the world front's body comparison sees one answer.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -47,9 +49,18 @@ const MAX_PARTS: usize = 32;
 /// non-generation request to all of them), so an id must not depend on what
 /// that rank happened to hold or on its clock: it is a content address
 /// ([`upload_id`]), and every rank mints the same one and stores the same bytes.
-#[derive(Default)]
 pub(super) struct FileStore {
     inner: Mutex<StoreInner>,
+    empty: AtomicBool,
+}
+
+impl Default for FileStore {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(StoreInner::default()),
+            empty: AtomicBool::new(true),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -82,7 +93,7 @@ fn upload_id(scope: &str, filename: &str, bytes: &[u8]) -> String {
 struct StoredFile {
     filename: String,
     media_type: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     scope: String,
 }
 
@@ -92,7 +103,7 @@ impl FileStore {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.lock().files.is_empty()
+        self.empty.load(Ordering::Acquire)
     }
 
     /// Store one uploaded file. A full store refuses the upload rather than
@@ -104,13 +115,15 @@ impl FileStore {
         media_type: String,
         bytes: Vec<u8>,
     ) -> Result<Value, ProtocolError> {
-        let mut inner = self.lock();
+        // Hash up to 32 MiB of upload bytes before taking the store mutex so
+        // concurrent `/v1/messages` lookups do not block behind SHA-256.
         let id = upload_id(scope, &filename, &bytes);
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or(0);
         let size = bytes.len();
+        let mut inner = self.lock();
         // The same scope, name and bytes are the same file: a retried upload
         // replaces its metadata and keeps its slot instead of failing at the
         // count bound with its own copy.
@@ -139,10 +152,11 @@ impl FileStore {
             StoredFile {
                 filename: filename.clone(),
                 media_type: media_type.clone(),
-                bytes,
+                bytes: Arc::from(bytes),
                 scope: scope.to_string(),
             },
         );
+        self.empty.store(false, Ordering::Release);
         Ok(file_json(&id, &filename, &media_type, size, created_at))
     }
 
@@ -150,6 +164,14 @@ impl FileStore {
         let inner = self.lock();
         match inner.files.get(id) {
             Some(file) if file.scope == scope => Ok(file.clone()),
+            _ => Err(missing_reference(id)),
+        }
+    }
+
+    fn check_exists(&self, id: &str, scope: &str) -> Result<(), ProtocolError> {
+        let inner = self.lock();
+        match inner.files.get(id) {
+            Some(file) if file.scope == scope => Ok(()),
             _ => Err(missing_reference(id)),
         }
     }
@@ -165,6 +187,9 @@ impl FileStore {
             .remove(id)
             .expect("the checked file is present under the same lock");
         inner.bytes = inner.bytes.saturating_sub(file.bytes.len());
+        if inner.files.is_empty() {
+            self.empty.store(true, Ordering::Release);
+        }
         Ok(json!({"id": id, "type": "file_deleted"}))
     }
 }
@@ -209,20 +234,28 @@ fn file_json(id: &str, filename: &str, media_type: &str, size: usize, created_at
     })
 }
 
+/// SHA-256 hex digest of the empty credential (`""`), shared when auth is off
+/// and neither `x-api-key` nor `Authorization` presents a key.
+const EMPTY_SCOPE_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// The scope an upload or a file reference belongs to: the SHA-256 hash of the
 /// presented credential. Messages auth reads `Authorization: Bearer <key>` and
 /// `x-api-key: <key>` as the same credential, so both spellings of one key
 /// resolve to one scope. With auth off and neither header present every client
 /// hashes the empty credential and therefore shares one scope, so the isolation
 /// exists only when a credential is present.
-pub(super) fn scope(headers: &str) -> String {
-    scope_from_values(
+pub(super) fn scope(headers: &str) -> Cow<'static, str> {
+    scope_cow_from_values(
         super::header_value(headers, "x-api-key"),
         super::header_value(headers, "authorization"),
     )
 }
 
 pub(super) fn scope_from_values(api_key: Option<&str>, authorization: Option<&str>) -> String {
+    scope_cow_from_values(api_key, authorization).into_owned()
+}
+
+fn scope_cow_from_values(api_key: Option<&str>, authorization: Option<&str>) -> Cow<'static, str> {
     let credential = api_key
         .filter(|value| !value.is_empty())
         .or_else(|| {
@@ -231,7 +264,10 @@ pub(super) fn scope_from_values(api_key: Option<&str>, authorization: Option<&st
             authorization.map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
         })
         .unwrap_or("");
-    hex::encode(Sha256::digest(credential.as_bytes()))
+    if credential.is_empty() {
+        return Cow::Borrowed(EMPTY_SCOPE_HEX);
+    }
+    Cow::Owned(hex::encode(Sha256::digest(credential.as_bytes())))
 }
 
 /// `POST /v1/files`: read the `purpose` and `file` parts of a multipart body
@@ -273,6 +309,7 @@ pub(super) fn delete(store: &FileStore, id: &str, scope: &str) -> Result<Value, 
 /// renders, and validate `image` blocks that name a file. Called after the
 /// request JSON is parsed and before the Messages parser, so the existing
 /// refusal for images and the existing text rendering stay one implementation.
+#[cfg(test)]
 pub(super) fn resolve_message_blocks(
     body: &mut Value,
     store: &FileStore,
@@ -281,34 +318,139 @@ pub(super) fn resolve_message_blocks(
     resolve_message_blocks_with_limit(body, store, scope, MAX_RESOLVED_DOCUMENTS)
 }
 
+/// Like [`resolve_message_blocks`], resolving the credential scope lazily from
+/// `headers` only when a `document` or `image` block actually names a `file`
+/// source so ordinary text/tool `/v1/messages` turns avoid header scanning and
+/// SHA-256 hashing.
+pub(super) fn resolve_message_blocks_for_headers(
+    body: &mut Value,
+    store: &FileStore,
+    headers: &str,
+) -> Result<(), ProtocolError> {
+    let mut scope_source = ScopeSource::LazyHeaders {
+        headers,
+        cached: None,
+    };
+    resolve_message_blocks_inner(body, store, &mut scope_source, MAX_RESOLVED_DOCUMENTS)
+}
+
+enum ScopeSource<'a> {
+    #[cfg(test)]
+    Fixed(&'a str),
+    LazyHeaders {
+        headers: &'a str,
+        cached: Option<Cow<'static, str>>,
+    },
+}
+
+impl ScopeSource<'_> {
+    fn resolve(&mut self) -> &str {
+        match self {
+            #[cfg(test)]
+            Self::Fixed(scope) => scope,
+            Self::LazyHeaders { headers, cached } => {
+                if cached.is_none() {
+                    *cached = Some(scope(headers));
+                }
+                cached.as_deref().expect("scope was just populated")
+            }
+        }
+    }
+}
+
+enum BlockKind {
+    Document,
+    Image,
+}
+
+struct ValidatedDocument {
+    filename: String,
+    bytes: Arc<[u8]>,
+    formatted_len: usize,
+}
+
+impl ValidatedDocument {
+    fn format_text(&self) -> String {
+        let utf8 =
+            std::str::from_utf8(&self.bytes).expect("validated document bytes remain valid UTF-8");
+        if self.filename.is_empty() {
+            utf8.to_owned()
+        } else {
+            // The model needs to know which attachment it is reading when a
+            // turn carries more than one. The marker is ordinary text, not a
+            // protocol block, so every chat template renders it.
+            let mut out = String::with_capacity(self.formatted_len);
+            out.push_str("[document: ");
+            out.push_str(&self.filename);
+            out.push_str("]\n");
+            out.push_str(utf8);
+            out
+        }
+    }
+}
+
+fn expansion_limit_error(expanded: usize, limit: usize) -> ProtocolError {
+    ProtocolError::bad_request(format!(
+        "document attachments exceed the per-request limit: this request \
+         would inline {expanded} bytes of document text and the limit is \
+         {limit}"
+    ))
+}
+
+fn validate_text_media_type(media_type: &str) -> Result<(), ProtocolError> {
+    if !is_text_media_type(media_type) {
+        if media_type.eq_ignore_ascii_case("application/pdf") {
+            return Err(ProtocolError::bad_request(
+                "PDF documents are not supported: this build links no text extractor; \
+                 upload the extracted text or a text-like file",
+            ));
+        }
+        return Err(ProtocolError::bad_request(format!(
+            "document media type {media_type} is not supported: send text, Markdown, code, \
+             CSV or JSON"
+        )));
+    }
+    Ok(())
+}
+
 /// [`resolve_message_blocks`] with the expansion bound as an argument, so a
 /// test can drive a small bound through the same code the handler runs.
+#[cfg(test)]
 fn resolve_message_blocks_with_limit(
     body: &mut Value,
     store: &FileStore,
     scope: &str,
     limit: usize,
 ) -> Result<(), ProtocolError> {
+    let mut scope_source = ScopeSource::Fixed(scope);
+    resolve_message_blocks_inner(body, store, &mut scope_source, limit)
+}
+
+fn resolve_message_blocks_inner(
+    body: &mut Value,
+    store: &FileStore,
+    scope_source: &mut ScopeSource<'_>,
+    limit: usize,
+) -> Result<(), ProtocolError> {
     let Some(turns) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    // One decode and one clone per id, however many blocks name it.
-    let mut resolved: HashMap<String, String> = HashMap::new();
+    // One lookup and UTF-8 validation per id, however many blocks name it,
+    // without cloning multi-MiB bytes into a side cache for single-use files.
+    let mut resolved: HashMap<String, ValidatedDocument> = HashMap::new();
     let mut expanded = 0usize;
     for turn in turns {
         let Some(blocks) = turn.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for block in blocks {
-            let Some(kind) = block
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            else {
-                continue;
+            let kind = match block.get("type").and_then(Value::as_str) {
+                Some("document") => BlockKind::Document,
+                Some("image") => BlockKind::Image,
+                _ => continue,
             };
-            match kind.as_str() {
-                "document" => {
+            match kind {
+                BlockKind::Document => {
                     if block
                         .get("cache_control")
                         .is_some_and(|value| !value.is_null())
@@ -320,35 +462,92 @@ fn resolve_message_blocks_with_limit(
                              prompt prefixes for clients",
                         ));
                     }
-                    let text = match block
-                        .get("source")
-                        .and_then(|source| source.get("type"))
-                        .and_then(Value::as_str)
-                    {
-                        Some("file") => {
-                            let id = file_id(block)?.to_string();
-                            match resolved.get(&id) {
-                                Some(text) => text.clone(),
-                                None => {
-                                    let text = document_text(block, store, scope)?;
-                                    resolved.insert(id, text.clone());
-                                    text
+                    let source =
+                        block
+                            .get("source")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| {
+                                ProtocolError::bad_request("a document block needs a source")
+                            })?;
+                    let source_kind =
+                        source.get("type").and_then(Value::as_str).ok_or_else(|| {
+                            ProtocolError::bad_request("a document source needs a type")
+                        })?;
+                    let text = match source_kind {
+                        "file" => {
+                            let id = file_id(block)?;
+                            if let Some(doc) = resolved.get(id) {
+                                let next_expanded = expanded.saturating_add(doc.formatted_len);
+                                if next_expanded > limit {
+                                    return Err(expansion_limit_error(next_expanded, limit));
                                 }
+                                expanded = next_expanded;
+                                doc.format_text()
+                            } else {
+                                let file = store.lookup(id, scope_source.resolve())?;
+                                validate_text_media_type(&file.media_type)?;
+                                let utf8 = std::str::from_utf8(&file.bytes).map_err(|_| {
+                                    ProtocolError::bad_request(
+                                        "document bytes are not UTF-8; only text-like documents \
+                                         can be inlined",
+                                    )
+                                })?;
+                                let formatted_len = if file.filename.is_empty() {
+                                    utf8.len()
+                                } else {
+                                    "[document: "
+                                        .len()
+                                        .saturating_add(file.filename.len())
+                                        .saturating_add("]\n".len())
+                                        .saturating_add(utf8.len())
+                                };
+                                let next_expanded = expanded.saturating_add(formatted_len);
+                                if next_expanded > limit {
+                                    return Err(expansion_limit_error(next_expanded, limit));
+                                }
+                                expanded = next_expanded;
+                                let doc = ValidatedDocument {
+                                    filename: file.filename,
+                                    bytes: file.bytes,
+                                    formatted_len,
+                                };
+                                let text = doc.format_text();
+                                resolved.insert(id.to_owned(), doc);
+                                text
                             }
                         }
-                        _ => document_text(block, store, scope)?,
+                        "text" => {
+                            let data = source
+                                .get("data")
+                                .or_else(|| source.get("text"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    ProtocolError::bad_request(
+                                        "a text document source needs its data",
+                                    )
+                                })?;
+                            let media_type = source
+                                .get("media_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("text/plain");
+                            validate_text_media_type(media_type)?;
+                            let next_expanded = expanded.saturating_add(data.len());
+                            if next_expanded > limit {
+                                return Err(expansion_limit_error(next_expanded, limit));
+                            }
+                            expanded = next_expanded;
+                            data.to_owned()
+                        }
+                        other => {
+                            return Err(ProtocolError::bad_request(format!(
+                                "document source type {other} is not supported: upload the bytes \
+                                 with POST /v1/files and send a source of type file"
+                            )));
+                        }
                     };
-                    expanded = expanded.saturating_add(text.len());
-                    if expanded > limit {
-                        return Err(ProtocolError::bad_request(format!(
-                            "document attachments exceed the per-request limit: this request \
-                             would inline {expanded} bytes of document text and the limit is \
-                             {limit}"
-                        )));
-                    }
                     *block = json!({"type": "text", "text": text});
                 }
-                "image" => {
+                BlockKind::Image => {
                     // The Messages surface refuses images (the vision lanes
                     // are the chat routes). Still resolve a file source so a
                     // stale id is reported as a missing file, not as a
@@ -360,10 +559,9 @@ fn resolve_message_blocks_with_limit(
                         == Some("file")
                     {
                         let id = file_id(block)?;
-                        store.lookup(id, scope)?;
+                        store.check_exists(id, scope_source.resolve())?;
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -381,89 +579,27 @@ fn file_id(block: &Value) -> Result<&str, ProtocolError> {
         })
 }
 
-fn document_text(block: &Value, store: &FileStore, scope: &str) -> Result<String, ProtocolError> {
-    let source = block
-        .get("source")
-        .and_then(Value::as_object)
-        .ok_or_else(|| ProtocolError::bad_request("a document block needs a source"))?;
-    let kind = source
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ProtocolError::bad_request("a document source needs a type"))?;
-    let (filename, media_type, bytes) = match kind {
-        "file" => {
-            let id = file_id(block)?;
-            let file = store.lookup(id, scope)?;
-            (file.filename, file.media_type, file.bytes)
-        }
-        "text" => {
-            let text = source
-                .get("data")
-                .or_else(|| source.get("text"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    ProtocolError::bad_request("a text document source needs its data")
-                })?;
-            let media_type = source
-                .get("media_type")
-                .and_then(Value::as_str)
-                .unwrap_or("text/plain")
-                .to_string();
-            (String::new(), media_type, text.as_bytes().to_vec())
-        }
-        other => {
-            return Err(ProtocolError::bad_request(format!(
-                "document source type {other} is not supported: upload the bytes with \
-                 POST /v1/files and send a source of type file"
-            )))
-        }
-    };
-    if !is_text_media_type(&media_type) {
-        if media_type == "application/pdf" {
-            return Err(ProtocolError::bad_request(
-                "PDF documents are not supported: this build links no text extractor; \
-                 upload the extracted text or a text-like file",
-            ));
-        }
-        return Err(ProtocolError::bad_request(format!(
-            "document media type {media_type} is not supported: send text, Markdown, code, \
-             CSV or JSON"
-        )));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| {
-        ProtocolError::bad_request(
-            "document bytes are not UTF-8; only text-like documents can be inlined",
-        )
-    })?;
-    if filename.is_empty() {
-        Ok(text)
-    } else {
-        // The model needs to know which attachment it is reading when a turn
-        // carries more than one. The marker is ordinary text, not a protocol
-        // block, so every chat template renders it.
-        Ok(format!("[document: {filename}]\n{text}"))
-    }
-}
-
 /// The media types this build can turn into one text block. Any `text/*` is
 /// accepted; the short list covers the application-typed formats a browser
 /// file picker reports for the source-code cases chat-demo attaches.
 fn is_text_media_type(media_type: &str) -> bool {
-    let media_type = media_type.to_ascii_lowercase();
-    media_type.starts_with("text/")
-        || matches!(
-            media_type.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/yaml"
-                | "application/x-yaml"
-                | "application/toml"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/x-sh"
-                | "application/x-python"
-                | "application/sql"
-        )
+    media_type
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("text/"))
+        || [
+            "application/json",
+            "application/xml",
+            "application/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "application/javascript",
+            "application/x-javascript",
+            "application/x-sh",
+            "application/x-python",
+            "application/sql",
+        ]
+        .iter()
+        .any(|allowed| media_type.eq_ignore_ascii_case(allowed))
 }
 
 /// A declared part type wins unless it is empty or the generic
@@ -885,7 +1021,7 @@ mod tests {
         );
         assert_eq!(delete(&store, &id, "beta").unwrap_err().status, 404);
         assert_eq!(
-            store.lookup(&id, "alpha").expect("own file").bytes,
+            store.lookup(&id, "alpha").expect("own file").bytes.as_ref(),
             b"hello"
         );
         assert_eq!(
@@ -1225,5 +1361,202 @@ mod tests {
         let form = multipart_form(&body, boundary).expect("multipart");
         assert_eq!(form.filename, "crlf.txt");
         assert_eq!(form.bytes, payload);
+    }
+
+    #[test]
+    fn empty_scope_fast_path_matches_sha256_and_borrows_statically() {
+        assert_eq!(EMPTY_SCOPE_HEX, hex::encode(Sha256::digest(b"")));
+        assert!(matches!(scope(""), Cow::Borrowed(EMPTY_SCOPE_HEX)));
+        assert!(matches!(
+            scope("x-api-key: \r\n"),
+            Cow::Borrowed(EMPTY_SCOPE_HEX)
+        ));
+        assert!(matches!(
+            scope("Authorization: \r\n"),
+            Cow::Borrowed(EMPTY_SCOPE_HEX)
+        ));
+        assert!(matches!(
+            scope_cow_from_values(None, Some("Bearer ")),
+            Cow::Borrowed(EMPTY_SCOPE_HEX)
+        ));
+        let owned = scope("Authorization: Bearer top-secret\r\n");
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(
+            owned.as_ref(),
+            scope_from_values(None, Some("Bearer top-secret"))
+        );
+    }
+
+    #[test]
+    fn file_store_atomic_is_empty_and_zero_copy_lookup_stay_exact() {
+        let store = FileStore::default();
+        assert!(store.is_empty());
+
+        let first = upload(
+            &store,
+            &multipart("B", "one.txt", "text/plain", b"first"),
+            &headers("B"),
+            "alpha",
+        )
+        .expect("upload first");
+        let id1 = first["id"].as_str().expect("id1").to_string();
+        assert!(!store.is_empty());
+
+        // Lookup clones the Arc<[u8]> handle without duplicating payload bytes.
+        let a = store.lookup(&id1, "alpha").expect("lookup a");
+        let b = store.lookup(&id1, "alpha").expect("lookup b");
+        assert!(Arc::ptr_eq(&a.bytes, &b.bytes));
+        assert!(store.check_exists(&id1, "alpha").is_ok());
+        assert_eq!(store.check_exists(&id1, "beta").unwrap_err().status, 400);
+
+        let second = upload(
+            &store,
+            &multipart("B", "two.txt", "text/plain", b"second"),
+            &headers("B"),
+            "alpha",
+        )
+        .expect("upload second");
+        let id2 = second["id"].as_str().expect("id2").to_string();
+        assert!(!store.is_empty());
+
+        assert_eq!(delete(&store, &id1, "beta").unwrap_err().status, 404);
+        assert!(!store.is_empty());
+
+        delete(&store, &id1, "alpha").expect("delete first");
+        assert!(!store.is_empty());
+
+        delete(&store, &id2, "alpha").expect("delete second");
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn resolve_message_blocks_for_headers_handles_lazy_scope_inline_text_and_limits() {
+        let store = FileStore::default();
+        let auth_hdr = "Authorization: Bearer team-key\r\n";
+        let alt_hdr = "x-api-key: team-key\r\n";
+        let wrong_hdr = "x-api-key: other-key\r\n";
+        let owner_scope = scope(auth_hdr);
+
+        // Ordinary text/tool blocks pass untouched without needing any files.
+        let mut plain = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+                ]
+            }]
+        });
+        resolve_message_blocks_for_headers(&mut plain, &store, wrong_hdr).expect("plain ok");
+        assert_eq!(plain["messages"][0]["content"][0]["text"], "hello");
+
+        // Inline text documents support case-insensitive text/JSON media types
+        // and refuse uppercase PDF or over-limit expansions before allocating.
+        let mut inline_ok = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "text", "media_type": "TEXT/PLAIN", "data": "abc"}},
+                    {"type": "document", "source": {"type": "text", "media_type": "APPLICATION/JSON", "data": "{}"}}
+                ]
+            }]
+        });
+        resolve_message_blocks_for_headers(&mut inline_ok, &store, "").expect("inline ok");
+        assert_eq!(inline_ok["messages"][0]["content"][0]["text"], "abc");
+        assert_eq!(inline_ok["messages"][0]["content"][1]["text"], "{}");
+
+        let mut inline_pdf = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "text", "media_type": "APPLICATION/PDF", "data": "x"}}
+                ]
+            }]
+        });
+        let pdf_err =
+            resolve_message_blocks_for_headers(&mut inline_pdf, &store, "").expect_err("pdf");
+        assert!(pdf_err.message.contains("PDF documents are not supported"));
+
+        let mut inline_too_big = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "0123456789"}}
+                ]
+            }]
+        });
+        let big_err =
+            resolve_message_blocks_with_limit(&mut inline_too_big, &store, &owner_scope, 5)
+                .expect_err("inline over limit");
+        assert!(big_err.message.contains("would inline 10 bytes"));
+
+        // Uploaded document & image sources resolve lazily via equivalent auth
+        // header spellings and refuse mismatched scopes or single-file over-limit.
+        let doc_id = upload(
+            &store,
+            &multipart("B", "note.txt", "text/plain", b"payload-123"),
+            &headers("B"),
+            &owner_scope,
+        )
+        .expect("upload doc")["id"]
+            .as_str()
+            .expect("doc id")
+            .to_string();
+        let img_id = upload(
+            &store,
+            &multipart("B", "pic.png", "image/png", b"\x89PNG"),
+            &headers("B"),
+            &owner_scope,
+        )
+        .expect("upload img")["id"]
+            .as_str()
+            .expect("img id")
+            .to_string();
+
+        let mut by_alt_header = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "file", "file_id": doc_id}},
+                    {"type": "image", "source": {"type": "file", "file_id": img_id}}
+                ]
+            }]
+        });
+        resolve_message_blocks_for_headers(&mut by_alt_header, &store, alt_hdr)
+            .expect("equivalent x-api-key scope resolves both blocks");
+        assert_eq!(
+            by_alt_header["messages"][0]["content"][0]["text"],
+            "[document: note.txt]\npayload-123"
+        );
+        assert_eq!(by_alt_header["messages"][0]["content"][1]["type"], "image");
+
+        let mut wrong_scope_req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "document", "source": {"type": "file", "file_id": doc_id}}]
+            }]
+        });
+        assert_eq!(
+            resolve_message_blocks_for_headers(&mut wrong_scope_req, &store, wrong_hdr)
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let mut single_over_limit = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "document", "source": {"type": "file", "file_id": doc_id}}]
+            }]
+        });
+        let single_err =
+            resolve_message_blocks_with_limit(&mut single_over_limit, &store, &owner_scope, 10)
+                .expect_err("single file exceeds limit");
+        assert!(single_err.message.contains("would inline 32 bytes"));
+        // Block was not rewritten when refused.
+        assert_eq!(
+            single_over_limit["messages"][0]["content"][0]["type"],
+            "document"
+        );
     }
 }

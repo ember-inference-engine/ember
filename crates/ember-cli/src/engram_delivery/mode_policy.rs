@@ -553,9 +553,13 @@ mod tests {
                 "expected single-pass 4->1 DRAM read across rank + helper workers at rows={rows}, got {total_row_reads} ({st:?})"
             );
             assert_eq!(
+                st.rows_read_once, rows as u64,
+                "expected exact single-pass coalesced rows_read_once across rank + helper workers at rows={rows}: {st:?}"
+            );
+            assert_eq!(
                 st.rows_fanned_out,
-                st.rows_read_once * RANKS as u64,
-                "every rank-stolen chunk must fan out to all {RANKS} ranks at rows={rows}: {st:?}"
+                rows as u64 * RANKS as u64,
+                "every coalesced chunk must fan out to all {RANKS} ranks at rows={rows}: {st:?}"
             );
             drop(regs);
         }
@@ -751,9 +755,14 @@ mod tests {
             ROWS as u64 + 512,
             "skewed follower must backfill only the 512-row chunk 0: total_row_reads={total_row_reads}, {st:?}"
         );
-        // Every rank-stolen chunk after solo chunk 0 (512) and rank 1's
-        // chunk-0 backfill (512) fans out to both ranks (invariant to helper
-        // steals on chunks 1..8).
+        // Every coalesced chunk after solo chunk 0 (512) and rank 1's
+        // chunk-0 backfill (512) fans out to both ranks across rank + helper
+        // workers.
+        assert_eq!(
+            st.rows_read_once,
+            ROWS as u64 + 512,
+            "expected exact rows_read_once across rank + helper workers: {st:?}"
+        );
         assert_eq!(
             st.rows_fanned_out,
             st.rows_read_once * 2 - 1_024,
@@ -1204,14 +1213,14 @@ mod tests {
             "expected 3 follower joins: {st_p:?}"
         );
         assert_eq!(st_p.direct_bypasses, 0, "expected 0 bypasses: {st_p:?}");
-        assert!(
-            st_p.rows_read_once > 0,
-            "expected cooperative rank reads: {st_p:?}"
+        assert_eq!(
+            st_p.rows_read_once, ROWS as u64,
+            "expected exact cooperative rows_read_once across rank + helper workers: {st_p:?}"
         );
         assert_eq!(
             st_p.rows_fanned_out,
-            st_p.rows_read_once * RANKS as u64,
-            "expected 4x fanout on every rank-stolen chunk: {st_p:?}"
+            ROWS as u64 * RANKS as u64,
+            "expected exact 4x fanout across rank + helper workers: {st_p:?}"
         );
         assert_eq!(
             prefetch_reads, ROWS as u64,
@@ -1315,8 +1324,15 @@ mod tests {
         );
         assert_eq!(st_s.follower_joins, (RANKS - 1) as u64);
         assert_eq!(st_s.direct_bypasses, 0);
-        assert!(st_s.rows_read_once > 0);
-        assert_eq!(st_s.rows_fanned_out, st_s.rows_read_once * RANKS as u64);
+        assert_eq!(
+            st_s.rows_read_once, ROWS as u64,
+            "expected exact cooperative sync rows_read_once across rank + helper workers: {st_s:?}"
+        );
+        assert_eq!(
+            st_s.rows_fanned_out,
+            ROWS as u64 * RANKS as u64,
+            "expected exact 4x sync fanout across rank + helper workers: {st_s:?}"
+        );
         assert_eq!(sync_reads, ROWS as u64);
         drop(regs_s);
 

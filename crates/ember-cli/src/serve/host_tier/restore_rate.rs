@@ -32,6 +32,14 @@ const MIN_RATE_SAMPLE_BYTES: u64 = 64 * 1024;
 /// real multi-MiB GPU images (`image_bytes >= MIN_RATE_SAMPLE_BYTES`).
 const HOST_RESTORE_OVERHEAD_US: u64 = 250;
 
+/// Conservative sustained Tier-3 NVMe read + XXH3-128 verification throughput
+/// (`4 GB/s = 4,000 B/us`) for cold-disk prefetch profitability pricing.
+const DEFAULT_NVME_READ_BYTES_PER_US: u64 = 4_000;
+
+/// Fixed NVMe file open/stat/header-verify/fadvise overhead (`500 us`) charged
+/// on real multi-MiB vaulted images (`image_bytes >= MIN_RATE_SAMPLE_BYTES`).
+const NVME_READ_OVERHEAD_US: u64 = 500;
+
 /// Conservative GPU prefill time floor (`1,500 us`) saved when a host restore
 /// eliminates the initial cold prefill launch (`floor == 0`) or achieves an
 /// exact full-prompt hit (`span == prompt_len`).
@@ -170,6 +178,45 @@ impl ActiveRestoreRate {
         }
     }
 
+    /// Estimate total cold Tier-3 NVMe restore duration in microseconds:
+    /// sequential NVMe read + XXH3-128 integrity verify plus subsequent
+    /// RAM->VRAM active H2D upload.
+    #[inline]
+    #[must_use]
+    pub(super) fn estimated_nvme_restore_us(&self, image_bytes: u64) -> u64 {
+        let read_us = image_bytes.div_ceil(DEFAULT_NVME_READ_BYTES_PER_US);
+        let nvme_us = if image_bytes >= MIN_RATE_SAMPLE_BYTES {
+            read_us.saturating_add(NVME_READ_OVERHEAD_US)
+        } else {
+            read_us
+        };
+        nvme_us.saturating_add(self.estimated_restore_us(image_bytes))
+    }
+
+    /// Return `true` when prefetching a cold Tier-3 NVMe image and uploading it
+    /// to GPU beats prefilling `span - floor` tokens directly on GPU.
+    #[inline]
+    #[must_use]
+    pub(super) fn worth_nvme_restore(
+        &self,
+        span: usize,
+        floor: usize,
+        prompt_len: usize,
+        image_bytes: u64,
+    ) -> bool {
+        if span <= floor {
+            return false;
+        }
+        let restore_us = self.estimated_nvme_restore_us(image_bytes);
+        let prefill_saved_us = Self::estimated_prefill_saved_us(span, floor, prompt_len);
+        let redundant_full = floor > 0 && span < prompt_len;
+        if redundant_full {
+            restore_us.saturating_mul(2) <= prefill_saved_us
+        } else {
+            restore_us < prefill_saved_us
+        }
+    }
+
     #[inline]
     pub(super) fn note_cost_rejected(&self) {
         self.cost_rejected.fetch_add(1, Ordering::Relaxed);
@@ -242,5 +289,22 @@ mod tests {
         let mut fast = ActiveRestoreRate::new();
         fast.record_active_transfer(24_000_000, 1_000);
         assert!(fast.worth_host_restore(64_048, 62_000, 66_000, 60_000_000, false));
+    }
+
+    #[test]
+    fn worth_nvme_restore_prices_nvme_read_verify_plus_h2d_stricter_than_ram() {
+        let rate = ActiveRestoreRate::new();
+        // Marginal 1,024-token extension over a 16k resident floor with a 32 MiB Full image:
+        // - prefill saved: 1,024 * 20 us * 1.16 = 23,756 us
+        // - RAM H2D only: 32 MB / 16 GB/s + 250 us = 2,250 us -> 2x = 4,500 us <= 23,756 -> RAM ACCEPT
+        // - Cold NVMe + verify + H2D: 32 MB / 4 GB/s + 500 + 2,250 = 10,750 us -> 2x = 21,500 <= 23,756
+        // With a 48 MiB Full image for the same 1,024-token extension:
+        // - RAM H2D only: 3,250 us -> 2x = 6,500 us <= 23,756 -> RAM ACCEPT
+        // - Cold NVMe + verify + H2D: 12,500 + 3,250 = 15,750 us -> 2x = 31,500 > 23,756 -> NVMe REJECT!
+        assert!(rate.worth_host_restore(17_024, 16_000, 20_000, 48_000_000, false));
+        assert!(!rate.worth_nvme_restore(17_024, 16_000, 20_000, 48_000_000));
+
+        // Deep cold miss (floor = 0, 64k tokens saved, 60 MiB Full): ~2,100 ms saved >> 19.5 ms -> ACCEPT!
+        assert!(rate.worth_nvme_restore(65_536, 0, 70_000, 60_000_000));
     }
 }

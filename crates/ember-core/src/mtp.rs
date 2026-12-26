@@ -36,6 +36,7 @@
 pub mod abi4;
 pub mod metrics;
 pub mod round;
+pub mod tree_composer;
 
 /// A captured speculative graph's four declared extents
 /// (`helios/model-contract.md`, "Complete speculative generation").
@@ -1019,6 +1020,91 @@ pub enum RoundFault {
     NoTransition,
 }
 
+/// Decode a positive device error word (`(detail << 8) | base`) into a
+/// human-readable diagnostic summary matching the recipe ABI (`INVALID_DISTRIBUTION = 1`,
+/// `DUPLICATE_SLOT = 2`, `INVALID_SPECULATION = 6`, `PAGED_BATCH = 32`, and high-byte
+/// `DIST_ERR_*` / `PAGED_BATCH_ERR_*` sub-reason bitmasks).
+///
+/// Returns `None` for non-positive words or unknown flat codes without a high-byte detail.
+pub fn describe_device_error_code(code: i64) -> Option<String> {
+    if code <= 0 {
+        return None;
+    }
+    let raw = code as u64;
+    let base = (raw & 0xff) as u8;
+    let detail = raw >> 8;
+
+    let append_flags = |flags: &[(u64, &str)], known_mask: u64, out: &mut String| {
+        let mut first = true;
+        for &(bit, name) in flags {
+            if detail & bit != 0 {
+                if !first {
+                    out.push('|');
+                }
+                out.push_str(name);
+                first = false;
+            }
+        }
+        let extra = detail & !known_mask;
+        if extra != 0 {
+            if !first {
+                out.push('|');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, "extra=0x{extra:x}");
+        }
+    };
+
+    const DIST_FLAGS: &[(u64, &str)] = &[
+        (1, "liveness"),
+        (2, "target_invalid"),
+        (4, "target_mass"),
+        (8, "draft_invalid"),
+        (16, "draft_mass"),
+        (32, "draft_prob"),
+        (64, "draft_token"),
+        (128, "no_winner"),
+    ];
+    const PAGED_BATCH_FLAGS: &[(u64, &str)] = &[(1, "validation"), (2, "participation")];
+
+    match base {
+        1 => {
+            let mut out = String::from("INVALID_DISTRIBUTION");
+            if detail != 0 {
+                out.push_str(": ");
+                append_flags(DIST_FLAGS, 0xff, &mut out);
+            }
+            Some(out)
+        }
+        2 => {
+            let mut out = String::from("DUPLICATE_SLOT");
+            if detail != 0 {
+                use std::fmt::Write as _;
+                let _ = write!(out, ": detail=0x{detail:x}");
+            }
+            Some(out)
+        }
+        6 => {
+            let mut out = String::from("INVALID_SPECULATION");
+            if detail != 0 {
+                use std::fmt::Write as _;
+                let _ = write!(out, ": detail=0x{detail:x}");
+            }
+            Some(out)
+        }
+        32 => {
+            let mut out = String::from("PAGED_BATCH");
+            if detail != 0 {
+                out.push_str(": ");
+                append_flags(PAGED_BATCH_FLAGS, 0x03, &mut out);
+            }
+            Some(out)
+        }
+        _ if detail != 0 => Some(format!("base={base} detail=0x{detail:x}")),
+        _ => None,
+    }
+}
+
 impl std::fmt::Display for RoundFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1030,9 +1116,10 @@ impl std::fmt::Display for RoundFault {
                 write!(f, "submission sequence {record} did not advance past {last}")
             }
             RoundFault::Inactive => write!(f, "lane answered inactive but was submitted live"),
-            RoundFault::Device { code } => {
-                write!(f, "device error {code} suppressed the round")
-            }
+            RoundFault::Device { code } => match describe_device_error_code(*code) {
+                Some(desc) => write!(f, "device error {code} suppressed the round ({desc})"),
+                None => write!(f, "device error {code} suppressed the round"),
+            },
             RoundFault::Suppressed { status, emitted } => write!(
                 f,
                 "the device suppressed the round without an error code \

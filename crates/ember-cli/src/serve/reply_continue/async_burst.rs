@@ -368,18 +368,30 @@ impl Serving {
         #[cfg(test)]
         let mut synth_iter = synthetic_headers.into_iter();
         for (item, ahead) in prepared.into_iter().zip(aheads) {
-            let pinned_parent = self
-                .cached
-                .iter()
-                .position(|e| e.slot == item.plan.parent && !e.poisoned)
-                .map(|idx| {
-                    self.cached.mutate_metadata_at(
-                        idx,
-                        &mut self.resident_chain_index,
-                        CachedPrefix::claim_reader,
-                    );
-                    item.plan.parent
-                });
+            let parent_slot = item.plan.parent;
+            // Use the O(1) slot index when already synced without forcing an
+            // O(|cached|) `ResidentChainIndex::rebuild` on stale reply rings
+            // (where bursts typically hold M = 1..3 lanes).
+            let parent_idx = match self
+                .resident_chain_index
+                .try_find_slot_deque_index(&self.cached, parent_slot)
+            {
+                Some(Some(idx)) if !self.cached[idx].poisoned => Some(idx),
+                Some(Some(_)) | Some(None) => None,
+                None => self.cached.iter().position(|e| {
+                    #[cfg(test)]
+                    note_async_reply_parent_probe();
+                    e.slot == parent_slot && !e.poisoned
+                }),
+            };
+            let pinned_parent = parent_idx.map(|idx| {
+                self.cached.mutate_metadata_at(
+                    idx,
+                    &mut self.resident_chain_index,
+                    CachedPrefix::claim_reader,
+                );
+                parent_slot
+            });
             items.push(PendingAsyncReplyItem {
                 lane_idx: item.lane_idx,
                 consumed: item.consumed,
@@ -816,6 +828,26 @@ impl Serving {
 }
 
 #[cfg(test)]
+thread_local! {
+    static ASYNC_REPLY_PARENT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_async_reply_parent_probe() {
+    ASYNC_REPLY_PARENT_PROBES.with(|p| p.set(p.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_async_reply_parent_probes() {
+    ASYNC_REPLY_PARENT_PROBES.with(|p| p.set(0));
+}
+
+#[cfg(test)]
+fn async_reply_parent_probes() -> usize {
+    ASYNC_REPLY_PARENT_PROBES.with(|p| p.get())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::prefix_cache::{StateArm, StoreOutcome};
@@ -1018,6 +1050,165 @@ mod tests {
             serving.kv_pool.as_ref().unwrap().tier_stats().vram_free,
             free_before_lane - 1
         );
+    }
+
+    #[test]
+    fn async_reply_burst_parent_pin_uses_indexed_slot_lookup_on_large_resident_ring() {
+        let (mut serving, ctrl) = make_async_reply_serving();
+        let prompt: Vec<u32> = (1000..1000 + (2 * PAGE) as u32).collect();
+        let (parent, parent_pages) = park_exact_parent(&mut serving, &prompt);
+        // Zero-page empty-prefix fixtures are valid under CachedPrefix::pages
+        // (stored_pages == span/page_tokens == 0), keep capacity unchanged,
+        // and place the parent at the back of a 4,097-entry unique-slot ring.
+        let fillers: Vec<_> = {
+            let boot = serving.prefix_boot.as_ref().expect("prefix boot");
+            (0..4_096i64)
+                .map(|i| crate::serve::tests::cached_for(boot, &[], 10_000 + i, 0, 0))
+                .collect()
+        };
+        for entry in fillers {
+            serving.cached.push_front(entry);
+        }
+        assert!(serving.cached.len() >= 4_097);
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, serving.page_tokens);
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+        let (lane, client) =
+            make_finished_reply_lane(&serving, 0, prompt, &parent_pages, vec![77; PAGE + 20]);
+        let mut lives = Vec::new();
+        let mut first_error = None;
+        reset_async_reply_parent_probes();
+        serving.settle_finished_lanes(vec![lane], &mut lives, &mut first_error);
+        assert!(first_error.is_none());
+        let http = crate::serve::tests::read_reply(client);
+        assert!(http.starts_with("HTTP/1.1 200 OK\r\n"), "{http}");
+        assert!(serving.has_pending_async_reply_snapshots());
+        assert_eq!(
+            async_reply_parent_probes(),
+            0,
+            "synced unique parent pin must use the O(1) slot index, not scan the ring"
+        );
+        assert!(
+            serving
+                .resident_chain_index
+                .is_synced_to_ring(&serving.cached),
+            "pinning via mutate_metadata_at must keep the synced slot index valid"
+        );
+        let parent_entry = serving
+            .cached
+            .iter()
+            .find(|e| e.slot == parent)
+            .expect("parent resident");
+        assert!(
+            parent_entry.in_use,
+            "parent must be pinned for the pending async burst"
+        );
+        ctrl.complete_event();
+        assert!(serving.poll_async_reply_snapshots());
+    }
+
+    #[test]
+    fn async_reply_burst_parent_pin_skips_rebuild_on_stale_ring_and_falls_back_cleanly() {
+        let (mut serving, ctrl) = make_async_reply_serving();
+        let prompt: Vec<u32> = (2000..2000 + (2 * PAGE) as u32).collect();
+        let (_parent, parent_pages) = park_exact_parent(&mut serving, &prompt);
+        let filler = {
+            let boot = serving.prefix_boot.as_ref().expect("prefix boot");
+            crate::serve::tests::cached_for(boot, &[], 20_000, 0, 0)
+        };
+        // Untracked `push_front` (mirroring an index-staling reply store) leaves
+        // `resident_chain_index` unsynced to `self.cached`.
+        serving.cached.push_front(filler);
+        assert!(
+            !serving
+                .resident_chain_index
+                .is_synced_to_ring(&serving.cached),
+            "precondition: index must be stale before burst install"
+        );
+
+        let (lane, client) =
+            make_finished_reply_lane(&serving, 0, prompt, &parent_pages, vec![66; PAGE + 20]);
+        let mut lives = Vec::new();
+        let mut first_error = None;
+        reset_async_reply_parent_probes();
+        serving.settle_finished_lanes(vec![lane], &mut lives, &mut first_error);
+        assert!(first_error.is_none());
+        let http = crate::serve::tests::read_reply(client);
+        assert!(http.starts_with("HTTP/1.1 200 OK\r\n"), "{http}");
+        assert!(serving.has_pending_async_reply_snapshots());
+        assert!(
+            !serving
+                .resident_chain_index
+                .is_synced_to_ring(&serving.cached),
+            "stale ring must fall back without triggering a full ResidentChainIndex::rebuild"
+        );
+        assert_eq!(
+            async_reply_parent_probes(),
+            2,
+            "stale ring must fall back to the exact linear scan over [filler, parent]"
+        );
+        assert!(
+            serving.cached[1].in_use,
+            "parent must still be pinned cleanly on the stale-ring fallback"
+        );
+        ctrl.complete_event();
+        assert!(serving.poll_async_reply_snapshots());
+    }
+
+    #[test]
+    fn async_reply_burst_parent_pin_falls_back_cleanly_on_poisoned_duplicate_alias() {
+        let (mut serving, ctrl) = make_async_reply_serving();
+        let prompt: Vec<u32> = (3000..3000 + (2 * PAGE) as u32).collect();
+        let (parent, parent_pages) = park_exact_parent(&mut serving, &prompt);
+        // Push a poisoned duplicate alias with the same `parent` slot in front
+        // of the real unpoisoned parent and sync the index so `has_duplicate_slots`
+        // is `true`, exercising the duplicate-slot guard even on a synced index.
+        let mut poisoned_alias = {
+            let boot = serving.prefix_boot.as_ref().expect("prefix boot");
+            crate::serve::tests::cached_for(boot, &[], parent, 0, 0)
+        };
+        poisoned_alias.poisoned = true;
+        serving.cached.push_front(poisoned_alias);
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, serving.page_tokens);
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring(&serving.cached));
+        assert!(serving.resident_chain_index.has_duplicate_slots());
+        assert_eq!(serving.cached[0].slot, parent);
+        assert!(serving.cached[0].poisoned);
+        assert_eq!(serving.cached[1].slot, parent);
+        assert!(!serving.cached[1].poisoned);
+
+        let (lane, client) =
+            make_finished_reply_lane(&serving, 0, prompt, &parent_pages, vec![88; PAGE + 20]);
+        let mut lives = Vec::new();
+        let mut first_error = None;
+        reset_async_reply_parent_probes();
+        serving.settle_finished_lanes(vec![lane], &mut lives, &mut first_error);
+        assert!(first_error.is_none());
+        let http = crate::serve::tests::read_reply(client);
+        assert!(http.starts_with("HTTP/1.1 200 OK\r\n"), "{http}");
+        assert!(serving.has_pending_async_reply_snapshots());
+        assert_eq!(
+            async_reply_parent_probes(),
+            2,
+            "duplicate-slot fallback must skip poisoned index 0 and match unpoisoned index 1"
+        );
+        assert!(
+            !serving.cached[0].in_use,
+            "poisoned alias must never be pinned"
+        );
+        assert!(
+            serving.cached[1].in_use,
+            "real unpoisoned parent must be pinned by the duplicate-slot fallback"
+        );
+        ctrl.complete_event();
+        assert!(serving.poll_async_reply_snapshots());
     }
 
     #[test]

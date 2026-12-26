@@ -149,7 +149,7 @@ impl Serving {
             // the end of `restore_warm_restart`). The unpinned null-stream
             // fallback still fences `self.stream` before and stream `0` after.
             if staging.is_none() && self.overflow.is_some() {
-                self.s.cuda.stream_sync(self.stream)?;
+                self.sync_serving_stream()?;
             }
             {
                 let io = CudaParkIo {
@@ -412,9 +412,7 @@ impl Serving {
             return;
         }
         if let Err(error) = self
-            .s
-            .cuda
-            .stream_sync(self.stream)
+            .sync_serving_stream()
             .and_then(|()| self.s.cuda.stream_sync(0))
         {
             serve_err!("[  warn  ] Warm restart. could not fence the model stream: {error:#}");

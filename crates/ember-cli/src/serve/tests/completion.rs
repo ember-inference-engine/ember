@@ -556,6 +556,7 @@ pub(crate) fn completion_test_lane(
         had_images: false,
         vision_feature_lease: None,
         sharded_kv_active: false,
+        priority: RequestPriority::Normal,
     }
 }
 

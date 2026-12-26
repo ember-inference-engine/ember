@@ -556,6 +556,9 @@ impl Serving {
             .then_some(chain.as_ref())
         });
         let has_resident_prefix = |span: usize| -> bool {
+            if self.cached.is_empty() {
+                return false;
+            }
             let head = &input.ids[..span];
             let last = head[span - 1];
             let mid = span >> 1;
@@ -565,7 +568,7 @@ impl Serving {
             let expected_block_hash = local_chain
                 .filter(|lc| full_blocks > 0 && lc.blocks() >= full_blocks)
                 .map(|lc| lc.hashes()[full_blocks - 1]);
-            self.cached.iter().any(|entry| {
+            let matches_entry = |entry: &crate::serve::cache::CachedPrefix| {
                 if entry.poisoned
                     || entry.lease.is_none()
                     || (requires_spec && entry.arm == StateArm::Dense)
@@ -592,7 +595,18 @@ impl Serving {
                     }
                 }
                 entry.key.prefix.tokens.starts_with(head)
-            })
+            };
+            if let Some(hit) = self.resident_chain_index.try_has_resident_prefix(
+                &self.cached,
+                page,
+                span,
+                local_domain,
+                expected_block_hash.as_ref(),
+                matches_entry,
+            ) {
+                return hit;
+            }
+            self.cached.iter().any(matches_entry)
         };
         let boundary = if input.shared_head {
             if input.session_boundary == 0 {
@@ -1009,7 +1023,12 @@ impl Serving {
             ) {
                 Ok(admission) => Some(admission),
                 Err(e) => {
-                    self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        slot as i64,
+                        prefix_ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     reject_kv_pool_exhausted(&mut conn, &mut self.metrics, protocol, &e);
                     return Ok(PreparedInnerOutcome::Refused { conn });
                 }
@@ -1023,7 +1042,12 @@ impl Serving {
             Some(admission) => match self.compose_pool_pages(&resume, admission) {
                 Ok((pages, lease)) => (pages, Some(lease)),
                 Err(e) => {
-                    self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        slot as i64,
+                        prefix_ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     serve_err!("[  warn  ] restore composition failed: {e:#}");
                     reply_generation_error(
                         &mut conn,
@@ -1049,7 +1073,12 @@ impl Serving {
                 &mut resume,
                 self.lane_page_ceiling(slot),
             ) {
-                self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                self.prefix_abandon_prelaunch_lane(
+                    slot as i64,
+                    prefix_ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
                 crate::serve_log::log_request_rejected(format_args!("{e:#}"));
                 reply_capacity_error(
                     &mut conn,
@@ -1068,12 +1097,23 @@ impl Serving {
                 .self_test
                 .as_ref()
                 .is_some_and(|state| state.window_active());
-        let mut packed_mask = self.build_admission_mask_lane(
+        let mut packed_mask = match self.build_admission_mask_lane(
             input.native.as_deref(),
             input.packed_grammar,
             input.reasoning_expected,
             &input.token_stops,
-        )?;
+        ) {
+            Ok(mask) => mask,
+            Err(error) => {
+                self.prefix_abandon_prelaunch_lane(
+                    slot as i64,
+                    prefix_ticket,
+                    resume.prefix_slot,
+                    resume.snapshot_slot,
+                );
+                return Err(error);
+            }
+        };
         let native = input.native.map(|config| {
             let mut stream = NativeStream::new(config, &chunk.id);
             stream.mask = packed_mask.take();
@@ -1104,6 +1144,7 @@ impl Serving {
                 input.cache_salt,
                 had_images || !input.media.is_empty(),
             );
+        let priority = priority_from_req(&req);
         Ok(PreparedInnerOutcome::Lane(Live {
             sink: LaneSink::new(conn).at_slot(slot as i64),
             lane_uid: crate::dual_mode::live::next_live_lane_uid(),
@@ -1198,6 +1239,7 @@ impl Serving {
             had_images,
             vision_feature_lease,
             sharded_kv_active: false,
+            priority,
             failure_bundle: None,
         }))
     }
@@ -1396,7 +1438,12 @@ impl Serving {
                     &mut resume,
                     ceiling,
                 ) {
-                    self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        lives.len() as i64,
+                        prefix_ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     let mut unadmitted = Vec::with_capacity(pending.len() + 1);
                     unadmitted.push(candidate);
                     unadmitted.extend(pending);
@@ -1416,7 +1463,12 @@ impl Serving {
             ) {
                 Ok(mask) => mask,
                 Err(error) => {
-                    self.prefix_abandon(prefix_ticket, resume.prefix_slot, resume.snapshot_slot);
+                    self.prefix_abandon_prelaunch_lane(
+                        lives.len() as i64,
+                        prefix_ticket,
+                        resume.prefix_slot,
+                        resume.snapshot_slot,
+                    );
                     let mut unadmitted = Vec::with_capacity(pending.len() + 1);
                     unadmitted.push(candidate);
                     unadmitted.extend(pending);
@@ -1472,6 +1524,7 @@ impl Serving {
                     input.cache_salt,
                     had_images || !input.media.is_empty(),
                 );
+            let priority = priority_from_req(&req);
             lives.push(Live {
                 sink: LaneSink::new(conn),
                 lane_uid: crate::dual_mode::live::next_live_lane_uid(),
@@ -1569,6 +1622,7 @@ impl Serving {
                 had_images,
                 vision_feature_lease,
                 sharded_kv_active: false,
+                priority,
                 failure_bundle: None,
             });
         }
@@ -2285,5 +2339,425 @@ mod cold_pioneer_tests {
             serving.cold_shared_head_key_with_chain(&hit_input, 1, Some(&wrong_domain_chain)),
             serving.cold_shared_head_key(&hit_input, 1)
         );
+
+        // Sync `resident_chain_index` and verify bit-identical results across
+        // O(1) exact-block hit, O(1) `span > max_span` miss, diverging block,
+        // and wrong-domain chain fallback.
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, 128);
+        assert_eq!(
+            serving.cold_shared_head_key_with_chain(&hit_input, 1, Some(&hit_chain)),
+            serving.cold_shared_head_key(&hit_input, 1),
+            "synced resident_chain_index hit must match raw scan identically"
+        );
+        assert_eq!(
+            serving.cold_shared_head_key_with_chain(&div_input, 1, Some(&div_chain)),
+            serving.cold_shared_head_key(&div_input, 1),
+            "synced resident_chain_index divergence must match raw scan identically"
+        );
+        assert_eq!(
+            serving.cold_shared_head_key_with_chain(&hit_input, 1, Some(&wrong_domain_chain)),
+            serving.cold_shared_head_key(&hit_input, 1),
+            "synced resident_chain_index wrong-domain fallback must match raw scan"
+        );
+    }
+
+    /// Pre-launch `kv_pool_exhausted` in `admit_prepared_inner` runs before any
+    /// GPU split snapshot touches the destination row, so an in-place reused
+    /// prefix entry must stay healthy, unpinned, and reusable on retry instead
+    /// of being poisoned and invalidated.
+    #[test]
+    fn admit_prepared_inner_kv_pool_exhausted_preserves_in_place_reused_prefix() {
+        const PAGE: usize = 16;
+        let mut serving = crate::serve::tests::pooled_hit_serving(PAGE, 8);
+        let prefix: Vec<u32> = (0..64u32).collect();
+        let _entry_tail = crate::serve::tests::store_pooled_entry(
+            &mut serving,
+            prefix,
+            1,
+            64,
+            4,
+            StateArm::Dense,
+        );
+        let pool = serving.kv_pool.clone().expect("kv pool");
+        let drain = pool
+            .lease(pool.free_pages())
+            .expect("drain remaining pool pages");
+        assert_eq!(pool.free_pages(), 0);
+
+        let continuation: Vec<u32> = (0..96u32).collect();
+        let make_prepared = || {
+            let (conn, client) = crate::serve::tests::pair();
+            let prepared = PreparedBatchJoin {
+                conn,
+                lane: BatchLane {
+                    input: chat_input_with_shared_head(continuation.clone(), 0, false, false, 8),
+                    session: None,
+                    req: std::sync::Arc::new(
+                        serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+                    ),
+                    reply: LaneReply::Chat,
+                    stamp: RequestStamp { fixed: None },
+                    precomputed_local_chain: None,
+                    precomputed_dm_chain: None,
+                },
+                internal_self_test_lane: false,
+                enqueued_at: Some(std::time::Instant::now()),
+            };
+            (prepared, client)
+        };
+
+        let (prepared, client) = make_prepared();
+        match serving
+            .admit_prepared_inner(prepared, 0, &mut [], true, false)
+            .expect("kv_pool_exhausted returns typed Refused")
+        {
+            PreparedInnerOutcome::Refused { .. } => {}
+            other => panic!(
+                "expected Refused on kv_pool_exhausted, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        let reply = crate::serve::tests::read_reply(client);
+        assert!(
+            reply.contains("503") && reply.contains("kv_pool_exhausted"),
+            "unexpected reply: {reply}"
+        );
+        assert_eq!(serving.cached.len(), 1, "healthy cached entry must survive");
+        assert!(!serving.cached[0].poisoned);
+        assert!(!serving.cached[0].in_use);
+        assert!(!serving.cached[0].row_reuse_inflight);
+        assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+        assert_eq!(serving.prefix_hook.metrics().invalidations, 0);
+        assert_eq!(serving.prefix_hook.open_tickets(), 0);
+        assert!(serving.reserved_snapshots.is_empty());
+
+        // Once pool pages free up, retrying the same continuation hits the
+        // preserved prefix entry instead of suffering a cold prefill.
+        drop(drain);
+        let (retry_prepared, _retry_client) = make_prepared();
+        let lane = match serving
+            .admit_prepared_inner(retry_prepared, 0, &mut [], true, false)
+            .expect("retry admits cleanly")
+        {
+            PreparedInnerOutcome::Lane(lane) => lane,
+            other => panic!(
+                "expected Lane after pool freed, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        };
+        assert_eq!(lane.resume.prefix_len, 64);
+        assert_eq!(lane.resume.prefix_slot, 1);
+    }
+
+    /// Pre-launch `build_admission_mask_lane` failure in `admit_prepared_inner`
+    /// must abandon the prefix admission cleanly (no leaked open ticket,
+    /// reader pin, or `reserved_snapshots`) and preserve an untouched in-place
+    /// reused cached entry.
+    #[test]
+    fn admit_prepared_inner_mask_build_failure_releases_prefix_and_preserves_reused_entry() {
+        const PAGE: usize = 16;
+        let mut serving = crate::serve::tests::pooled_hit_serving(PAGE, 16);
+        serving.eos = vec![1];
+        let words = serving.tokenizer.id_bound().div_ceil(32).max(1);
+        let layout = crate::packed_mask_contract::Layout {
+            batch: 4,
+            depth: 7,
+            width: 8,
+            words,
+            drafts_va: 1024,
+            mask_va: 4096,
+        };
+        serving.packed_masks = Some(
+            crate::serve::mtp::packed_mask::PackedMasks::new(
+                layout,
+                std::sync::Arc::clone(&serving.tokenizer),
+            )
+            .expect("packed masks"),
+        );
+        let prefix: Vec<u32> = (0..64u32).collect();
+        let _entry_tail = crate::serve::tests::store_pooled_entry(
+            &mut serving,
+            prefix,
+            1,
+            64,
+            4,
+            StateArm::Dense,
+        );
+        let engine = ember_core::grammar::GrammarEngine::from_tokenizer(
+            &serving.tokenizer,
+            &serving.eos,
+            words,
+        )
+        .expect("grammar engine");
+        // Advance `{"const": 1}` to completion so `MaskLane::new_structured`
+        // fails deterministically at admission (`is_complete_initial`).
+        let mut exhausted = engine
+            .request(serde_json::json!({"const": 1}))
+            .expect("schema compiles");
+        for id in serving.tokenizer.encode("1").expect("encode 1") {
+            exhausted.consume(id).expect("consume 1");
+        }
+        assert!(exhausted.is_complete());
+
+        let continuation: Vec<u32> = (0..96u32).collect();
+        let mut input = chat_input_with_shared_head(continuation, 0, false, false, 8);
+        input.packed_grammar = Some(exhausted);
+        let (conn, _client) = crate::serve::tests::pair();
+        let prepared = PreparedBatchJoin {
+            conn,
+            lane: BatchLane {
+                input,
+                session: None,
+                req: std::sync::Arc::new(
+                    serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+                ),
+                reply: LaneReply::Chat,
+                stamp: RequestStamp { fixed: None },
+                precomputed_local_chain: None,
+                precomputed_dm_chain: None,
+            },
+            internal_self_test_lane: false,
+            enqueued_at: Some(std::time::Instant::now()),
+        };
+
+        assert!(
+            serving
+                .admit_prepared_inner(prepared, 0, &mut [], true, false)
+                .is_err(),
+            "unsatisfiable packed_grammar must fail build_admission_mask_lane"
+        );
+        assert_eq!(
+            serving.prefix_hook.open_tickets(),
+            0,
+            "failed mask build must not leak the admitted prefix ticket"
+        );
+        assert!(serving.reserved_snapshots.is_empty());
+        assert_eq!(serving.cached.len(), 1);
+        assert!(!serving.cached[0].poisoned);
+        assert!(!serving.cached[0].in_use);
+        assert!(!serving.cached[0].row_reuse_inflight);
+        assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+        assert_eq!(serving.prefix_hook.metrics().invalidations, 0);
+    }
+
+    /// Pre-launch `build_admission_mask_lane` failure in `admit_wave_with_defer`
+    /// must preserve an untouched in-place reused entry AND, when the failing
+    /// lane has a deferred host restore (`HOST_RETURN_PENDING_SLOT`), abort only
+    /// that lane's pending restore rather than calling `host_restore_abort_all`
+    /// and clobbering already-admitted sibling lanes.
+    #[test]
+    fn admit_wave_mask_build_failure_preserves_reused_entry_and_sibling_host_restore() {
+        const PAGE: usize = 16;
+        let mut serving = crate::serve::tests::pooled_hit_serving(PAGE, 32);
+        serving.eos = vec![1];
+        let words = serving.tokenizer.id_bound().div_ceil(32).max(1);
+        let layout = crate::packed_mask_contract::Layout {
+            batch: 4,
+            depth: 7,
+            width: 8,
+            words,
+            drafts_va: 1024,
+            mask_va: 4096,
+        };
+        serving.packed_masks = Some(
+            crate::serve::mtp::packed_mask::PackedMasks::new(
+                layout,
+                std::sync::Arc::clone(&serving.tokenizer),
+            )
+            .expect("packed masks"),
+        );
+        let engine = ember_core::grammar::GrammarEngine::from_tokenizer(
+            &serving.tokenizer,
+            &serving.eos,
+            words,
+        )
+        .expect("grammar engine");
+        let one_ids = serving.tokenizer.encode("1").expect("encode 1");
+        let make_exhausted = || {
+            let mut req = engine
+                .request(serde_json::json!({"const": 1}))
+                .expect("schema compiles");
+            for &id in &one_ids {
+                req.consume(id).expect("consume 1");
+            }
+            assert!(req.is_complete());
+            req
+        };
+
+        // Part A: in-place reused resident prefix survives wave mask-build failure.
+        let prefix: Vec<u32> = (0..64u32).collect();
+        let _entry_tail = crate::serve::tests::store_pooled_entry(
+            &mut serving,
+            prefix,
+            1,
+            64,
+            4,
+            StateArm::Dense,
+        );
+        let mut bad_input = chat_input_with_shared_head((0..96u32).collect(), 0, false, false, 8);
+        bad_input.packed_grammar = Some(make_exhausted());
+        let (conn, _client) = crate::serve::tests::pair();
+        let candidate = WaveCandidate {
+            stamp: RequestStamp { fixed: None },
+            session: None,
+            conn,
+            req: std::sync::Arc::new(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            reply: LaneReply::Chat,
+            input: bad_input,
+            ownership: PrefixOwnership::Batch {
+                lane: 0,
+                max_batch: 4,
+                page_rebinding_measured: true,
+            },
+            page_base: 0,
+            enqueued_at: std::time::Instant::now(),
+        };
+        assert!(serving
+            .admit_wave_with_defer(vec![candidate], false)
+            .is_err());
+        assert_eq!(serving.cached.len(), 1);
+        assert!(!serving.cached[0].poisoned);
+        assert!(!serving.cached[0].in_use);
+        assert!(!serving.cached[0].row_reuse_inflight);
+        assert_eq!(serving.metrics.session_row_reuse_invalidations, 0);
+        assert_eq!(serving.prefix_hook.open_tickets(), 0);
+        assert!(serving.reserved_snapshots.is_empty());
+
+        // Part B: lane 0 holds a deferred host restore (`HOST_RETURN_PENDING_SLOT`),
+        // and lane 1 also hits a deferred host restore then fails mask build.
+        // Only lane 1's pending ticket may abort; lane 0's must stay intact.
+        let boot = serving.prefix_boot.clone().expect("prefix boot");
+        let p0: Vec<u32> = (1000..1064u32).collect();
+        let p1: Vec<u32> = (2000..2064u32).collect();
+        let mut tier = crate::serve::host_tier::HostTier::test_with_bound(1 << 20);
+        let meta = |toks: &[u32], origin: [u8; 32]| {
+            let pages = toks.len() / PAGE;
+            CachedPrefix {
+                key: boot.key(toks.to_vec(), prefix_render(false, &serving.render)),
+                slot: 0,
+                page_base: 0,
+                pages: Vec::new(),
+                lease: None,
+                stored_pages: pages,
+                page_count: pages,
+                snapshot_pages: 0..0,
+                in_use: false,
+                shared_readers: 0,
+                row_reuse_inflight: false,
+                poisoned: false,
+                host_origin: Some(origin),
+                seq: 1,
+                last_used: 1,
+                last_active_ms: 0,
+                arm: StateArm::Dense,
+                chain: None,
+                link: Some(ChainLink {
+                    parent: None,
+                    reply: false,
+                    stored_alloc: 0,
+                    stored_turns: 0,
+                    had_child: false,
+                    shared_or_forked: false,
+                    reused: false,
+                }),
+                writer: Some((1, 1)),
+            }
+        };
+        let id0 = tier.test_insert(
+            [0xA1; 32],
+            meta(&p0, [0xA1; 32]),
+            crate::session::host_transfer::HostImage::test_payload(
+                vec![0u8; 3],
+                vec![1],
+                PAGE as u32,
+                1,
+            )
+            .expect("img0"),
+        );
+        let id1 = tier.test_insert(
+            [0xB2; 32],
+            meta(&p1, [0xB2; 32]),
+            crate::session::host_transfer::HostImage::test_payload(
+                vec![0u8; 3],
+                vec![1],
+                PAGE as u32,
+                1,
+            )
+            .expect("img1"),
+        );
+        serving.host_tier = tier;
+        // Seed lane 0's pending ticket directly and leave p1 parked so
+        // admitting lane 1 with `defer_host_restore = true` creates a queued
+        // `HOST_RETURN_PENDING_SLOT` restore at lane_slot = 1, then fails mask build.
+        serving.test_seed_queued_host_restore(id0, 0);
+        assert!(id1 != id0);
+        assert!(serving.host_restore_pending_for(0).is_some());
+
+        let (c0, _cl0) = crate::serve::tests::pair();
+        let (c1, _cl1) = crate::serve::tests::pair();
+        let cand0 = WaveCandidate {
+            stamp: RequestStamp { fixed: None },
+            session: None,
+            conn: c0,
+            req: std::sync::Arc::new(serde_json::json!({})),
+            reply: LaneReply::Chat,
+            input: chat_input_with_shared_head((3000..3096u32).collect(), 0, false, false, 8),
+            ownership: PrefixOwnership::Batch {
+                lane: 0,
+                max_batch: 4,
+                page_rebinding_measured: true,
+            },
+            page_base: 0,
+            enqueued_at: std::time::Instant::now(),
+        };
+        let mut bad_host_input =
+            chat_input_with_shared_head((2000..2096u32).collect(), 0, false, false, 8);
+        bad_host_input.packed_grammar = Some(make_exhausted());
+        let cand1 = WaveCandidate {
+            stamp: RequestStamp { fixed: None },
+            session: None,
+            conn: c1,
+            req: std::sync::Arc::new(serde_json::json!({})),
+            reply: LaneReply::Chat,
+            input: bad_host_input,
+            ownership: PrefixOwnership::Batch {
+                lane: 1,
+                max_batch: 4,
+                page_rebinding_measured: true,
+            },
+            page_base: 0,
+            enqueued_at: std::time::Instant::now(),
+        };
+        let err = match serving.admit_wave_with_defer(vec![cand0, cand1], true) {
+            Ok(_) => panic!("lane 1 mask build must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.lives.len(), 1, "lane 0 was already admitted");
+        assert!(
+            serving.host_restore_pending_for(0).is_some(),
+            "lane 1 prelaunch abandon must not abort lane 0's pending host restore"
+        );
+        assert!(
+            serving.host_restore_pending_for(1).is_none(),
+            "lane 1's own pending host restore must be rolled back"
+        );
+        assert_eq!(
+            serving.host_tier.test_pending_count(),
+            1,
+            "only lane 0's pending host restore should remain after lane 1 rolls back"
+        );
+        for lane in err.lives {
+            serving.prefix_abandon_lane(
+                lane.slot,
+                lane.prefix_ticket,
+                lane.resume.prefix_slot,
+                lane.resume.snapshot_slot,
+            );
+        }
+        serving.host_restore_abort_for(0);
     }
 }

@@ -17,6 +17,14 @@ mod eviction;
 mod gdsf;
 mod index;
 mod reclaim;
+mod reply_insert;
+pub(crate) use reply_insert::{
+    insert_checkpoint_releasing_with_victims_and_chain_fold_probe,
+    insert_reply_checkpoint_releasing_with_victims_chain_and_share, merge_idle_interior_slot,
+    precheck_checkpoint_insert_at,
+};
+#[cfg(test)]
+pub(crate) use reply_insert::{prefix_pages_visits, reset_prefix_pages_visits};
 pub(crate) mod trailing_anchor;
 pub(crate) use chain_index::{CachedRing, ResidentChainIndex};
 pub(crate) use eviction::{
@@ -37,8 +45,9 @@ use eviction::{chain_root_in, slot_parents, ChildIndices};
 pub(crate) use gdsf::gdsf_value_band;
 pub(crate) use gdsf::{EvictionContext, PrefixHitCounts};
 pub(crate) use index::{
-    advance_dense_gen, dense_grown_len, reclaim_slot_presence, SlotBuildHasher, SlotMap,
-    SlotPresence, SlotSet, DENSE_RETAIN_SLOTS, DENSE_SHRINK_STREAK, DENSE_SLOT_LIMIT, DENSE_WORDS,
+    advance_dense_gen, dense_grown_len, reclaim_slot_presence, InsertPrecheck, SlotBuildHasher,
+    SlotMap, SlotPresence, SlotSet, DENSE_RETAIN_SLOTS, DENSE_SHRINK_STREAK, DENSE_SLOT_LIMIT,
+    DENSE_WORDS,
 };
 use reclaim::retire_linear_branch_interior;
 pub(super) use reclaim::{branch_fits_budget, enforce_branch_budget};
@@ -409,6 +418,8 @@ impl CachedPrefix {
     /// its advertised span) is the cost: summing this over entries is the
     /// number of distinct KV pages the cache holds, never a page twice.
     pub(crate) fn pages(&self, page_tokens: usize) -> u64 {
+        #[cfg(test)]
+        reply_insert::note_prefix_pages_visit();
         debug_assert_eq!(
             self.stored_pages as u64,
             (self.key.span() / page_tokens.max(1)) as u64,
@@ -781,6 +792,18 @@ impl PrefixBoot {
             key = key.with_weights(weights);
         }
         key
+    }
+
+    /// Whether `entry_namespace` belongs to this boot's serving namespace
+    /// (exact base match or valid `#salt:<64hex>` child), without allocating a
+    /// [`PackageIdentity`]. Equivalent to
+    /// `self.domain_key_for_namespace(render, entry_namespace).is_some()`.
+    #[inline]
+    pub(crate) fn accepts_entry_namespace(
+        &self,
+        entry_namespace: Option<&crate::prefix_cache::CacheNamespace>,
+    ) -> bool {
+        entry_namespace.is_some_and(|ns| ns.belongs_to_base(&self.namespace))
     }
 
     /// Build this boot's domain key matching `entry_namespace` when it belongs
@@ -2200,7 +2223,7 @@ pub(crate) fn chain_ancestors(
 /// first is being read now, the second is the join point of two forks.
 /// Merge the interior at deque index `index` into its sole child at
 /// `child_index`, moving ownership and releasing the interior row.
-fn merge_interior_indices(
+pub(crate) fn merge_interior_indices(
     cached: &mut std::collections::VecDeque<CachedPrefix>,
     index: usize,
     child_index: usize,
@@ -2519,6 +2542,59 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
     prebuilt_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
     dropped_prefix_share: Option<&mut Option<ember_core::PageLease>>,
 ) -> StoreOutcome {
+    insert_checkpoint_releasing_with_victims_chain_and_share_impl(
+        cached,
+        page_tokens,
+        capacity_pages,
+        continuations,
+        now_ms,
+        key,
+        slot,
+        parent_slot,
+        page_base,
+        page_ids,
+        lease,
+        lease_offset,
+        page_count,
+        arm,
+        budget,
+        next_seq,
+        hook,
+        released,
+        victims,
+        prebuilt_chain,
+        dropped_prefix_share,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_checkpoint_releasing_with_victims_chain_and_share_impl(
+    cached: &mut std::collections::VecDeque<CachedPrefix>,
+    page_tokens: usize,
+    capacity_pages: Option<u64>,
+    continuations: Option<&super::continuations::ContinuationStore>,
+    now_ms: u64,
+    key: PackageIdentity,
+    slot: i64,
+    parent_slot: Option<i64>,
+    page_base: i64,
+    page_ids: Vec<i32>,
+    lease: Option<&mut ember_core::PageLease>,
+    lease_offset: usize,
+    page_count: usize,
+    arm: crate::prefix_cache::StateArm,
+    budget: usize,
+    next_seq: &mut u64,
+    hook: &mut ServingPrefixHook,
+    released: &mut Vec<CachedPrefix>,
+    victims: &mut Vec<CachedPrefix>,
+    prebuilt_chain: Option<std::sync::Arc<crate::session_cache::BlockChain>>,
+    dropped_prefix_share: Option<&mut Option<ember_core::PageLease>>,
+    precheck: Option<InsertPrecheck>,
+    fold_probe: Option<&mut bool>,
+) -> StoreOutcome {
     let span = key.span();
     let page = page_tokens.max(1);
     if span == 0 {
@@ -2540,14 +2616,19 @@ pub(crate) fn insert_checkpoint_releasing_with_victims_chain_and_share(
     // so this is the defensive path). A live reader anywhere in that subtree
     // still refuses: its restore or decode may read the pages. Done first so
     // index arithmetic below sees the post-replacement deque.
-    let precheck = index::precheck_checkpoint_insert(
-        cached,
-        slot,
-        parent_slot,
-        capacity_pages.is_some(),
-        page,
-        budget,
-    );
+    let precheck = precheck.unwrap_or_else(|| {
+        index::precheck_checkpoint_insert(
+            cached,
+            slot,
+            parent_slot,
+            capacity_pages.is_some(),
+            page,
+            budget,
+        )
+    });
+    if let Some(out) = fold_probe {
+        *out = precheck.parent_child_count > 0 || precheck.parent_slot_count > 1;
+    }
     let mut parent = precheck.parent;
     let mut resident_pages = precheck.resident_pages;
     let mut linear_parent_branch = precheck.linear_parent_branch;
@@ -3284,7 +3365,7 @@ pub(crate) fn extend_prefix_in_place_with_dense(
     // Drop unpinned predecessor copies after the extension commits. The long
     // entry keeps its new snapshot slot; every predecessor slot is distinct.
     if !predecessors.is_empty() {
-        let pred_set: Option<std::collections::HashSet<i64>> =
+        let pred_set: Option<index::SlotSet> =
             (predecessors.len() > 4).then(|| predecessors.iter().copied().collect());
         let mut kept = std::collections::VecDeque::with_capacity(
             cached.len().saturating_sub(predecessors.len()),

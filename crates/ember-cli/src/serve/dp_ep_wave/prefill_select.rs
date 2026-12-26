@@ -18,7 +18,7 @@ use super::graph_index::IndexedGraph;
 use super::{is_ep_collective_graph, next_prefill_report, Live, PackedPrefillOffers, Serving};
 use crate::dp_ep_schedule::DP_EP_PREFILL_STARVE_STEPS;
 use crate::rank_group::{DpEpPrefillCandidate, DpEpRankAction, DpEpRankStepReport};
-use crate::serve::PrefillBatch;
+use crate::serve::{PrefillBatch, RequestPriority};
 use anyhow::Result;
 
 mod coexec_subchunk;
@@ -84,7 +84,7 @@ fn terminal_coexec_eligible(
 /// Zero-`unsafe` SplitMix64 hasher for private `u64` lane-UID scratch sets
 /// (process-internal monotonic `lane_uid`s, never attacker-controlled keys).
 #[derive(Default)]
-struct FastU64Hasher(u64);
+pub(super) struct FastU64Hasher(u64);
 
 impl Hasher for FastU64Hasher {
     #[inline]
@@ -109,6 +109,7 @@ impl Hasher for FastU64Hasher {
 }
 
 type FastU64Set = HashSet<u64, BuildHasherDefault<FastU64Hasher>>;
+pub(super) type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FastU64Hasher>>;
 
 /// Upper bound in entries on retained capacity for [`ACTIVE_PREFILL_UIDS`]:
 /// steady-state queues up to `4,096` live lanes stay allocation-free once warmed,
@@ -131,7 +132,7 @@ fn reset_active_prefill_uids_scratch() {
 
 /// Remove retired lane UIDs from `prefill_first_seen` in `O(|lives| + |prefill_first_seen|)`
 /// using a recycled TLS SplitMix64 set instead of an `O(|prefill_first_seen| * |lives|)` scan.
-fn prune_prefill_first_seen(lives: &[Live], prefill_first_seen: &mut HashMap<u64, u64>) {
+fn prune_prefill_first_seen(lives: &[Live], prefill_first_seen: &mut FastU64Map<u64>) {
     if prefill_first_seen.len() <= lives.len().saturating_add(64) {
         return;
     }
@@ -197,7 +198,7 @@ fn lane_prefill_cursor(lane: &Live) -> Option<(usize, usize)> {
 /// right before executing a continuous prefill step.
 pub(super) fn snapshot_aged_prefill_cursors(
     lives: &[Live],
-    prefill_first_seen: &HashMap<u64, u64>,
+    prefill_first_seen: &FastU64Map<u64>,
     offer_epoch_step: u64,
     out: &mut Vec<(u64, (usize, usize))>,
 ) {
@@ -226,7 +227,7 @@ pub(super) fn snapshot_aged_prefill_cursors(
 pub(super) fn credit_progressed_prefill_lanes(
     lives: &[Live],
     aged_before: &[(u64, (usize, usize))],
-    prefill_first_seen: &mut HashMap<u64, u64>,
+    prefill_first_seen: &mut FastU64Map<u64>,
     new_epoch_step: u64,
 ) {
     if aged_before.is_empty() {
@@ -265,7 +266,7 @@ pub(super) fn credit_progressed_prefill_lanes(
 #[derive(Clone, Copy)]
 pub(super) struct PrefillSelectContext<'a> {
     pub(super) continuous: bool,
-    pub(super) first_seen: Option<&'a HashMap<u64, u64>>,
+    pub(super) first_seen: Option<&'a FastU64Map<u64>>,
     pub(super) epoch_step: u64,
 }
 
@@ -280,7 +281,7 @@ impl<'a> PrefillSelectContext<'a> {
     }
 
     #[inline]
-    pub(super) fn continuous_with(first_seen: &'a HashMap<u64, u64>, epoch_step: u64) -> Self {
+    pub(super) fn continuous_with(first_seen: &'a FastU64Map<u64>, epoch_step: u64) -> Self {
         Self {
             continuous: true,
             first_seen: Some(first_seen),
@@ -392,7 +393,10 @@ fn lane_prefill_progress(
 type NativeLaneRank = (
     bool,
     bool,
+    bool,
     u32,
+    bool,
+    bool,
     bool,
     Reverse<usize>,
     bool,
@@ -401,21 +405,25 @@ type NativeLaneRank = (
     Reverse<usize>,
 );
 
-/// Leading 4-tuple of [`NativeLaneRank`] (`in_progress`, `starved`,
-/// `starved_wait`, `is_pioneer`) used to short-circuit `lane_remaining_tokens`
-/// scans when a lane is already strictly dominated on priority tier.
+/// Leading 7-tuple of [`NativeLaneRank`] (`interactive_jump`,
+/// `finishing_in_progress`, `starved`, `starved_wait`, `is_interactive`,
+/// `is_not_background`, `is_pioneer`) used to short-circuit
+/// `lane_remaining_tokens` scans when a lane is already strictly dominated on
+/// priority tier.
 #[inline]
-fn rank_prefix(rank: &NativeLaneRank) -> (bool, bool, u32, bool) {
-    (rank.0, rank.1, rank.2, rank.3)
+fn rank_prefix(rank: &NativeLaneRank) -> (bool, bool, bool, u32, bool, bool, bool) {
+    (rank.0, rank.1, rank.2, rank.3, rank.4, rank.5, rank.6)
 }
 
 #[derive(Default)]
 struct FusedWavePrefillOffers {
     single: Vec<DpEpPrefillCandidate>,
     single_waits: Vec<u32>,
+    single_interactive_mask: u64,
     coexec: Vec<DpEpPrefillCandidate>,
     coexec_waits: Vec<u32>,
     coexec_kv_contexts: Vec<usize>,
+    coexec_interactive_mask: u64,
     cp4: Vec<DpEpPrefillCandidate>,
     cp2: Vec<DpEpPrefillCandidate>,
 }
@@ -464,6 +472,7 @@ fn resolve_graph_mru<'a>(
 ///   order unstarved lanes shortest-remaining-processing-time (SRPT) first
 ///   (breaking equal-size ties by `in_progress` continuity so equal giants
 ///   never ping-pong).
+#[allow(dead_code)]
 #[inline]
 fn native_prefill_lane_rank(
     in_progress: bool,
@@ -474,11 +483,65 @@ fn native_prefill_lane_rank(
     idx: usize,
     continuous: bool,
 ) -> NativeLaneRank {
+    native_prefill_lane_rank_with_priority(
+        RequestPriority::Normal,
+        in_progress,
+        lane_wait,
+        is_pioneer,
+        remaining_tokens,
+        lane_uid,
+        idx,
+        continuous,
+    )
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn native_prefill_lane_rank_with_priority(
+    priority: RequestPriority,
+    in_progress: bool,
+    lane_wait: u32,
+    is_pioneer: bool,
+    remaining_tokens: usize,
+    lane_uid: u64,
+    idx: usize,
+    continuous: bool,
+) -> NativeLaneRank {
+    native_prefill_lane_rank_with_qos(
+        priority,
+        in_progress,
+        lane_wait,
+        is_pioneer,
+        remaining_tokens,
+        lane_uid,
+        idx,
+        continuous,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn native_prefill_lane_rank_with_qos(
+    priority: RequestPriority,
+    in_progress: bool,
+    lane_wait: u32,
+    is_pioneer: bool,
+    remaining_tokens: usize,
+    lane_uid: u64,
+    idx: usize,
+    continuous: bool,
+    allow_interactive_jump: bool,
+) -> NativeLaneRank {
     if !continuous {
         return (
             false,
             false,
+            false,
             0,
+            false,
+            false,
             false,
             Reverse(0),
             false,
@@ -487,14 +550,20 @@ fn native_prefill_lane_rank(
             Reverse(idx),
         );
     }
+    let is_interactive = priority == RequestPriority::Interactive;
+    let interactive_jump = allow_interactive_jump && is_interactive;
     let finishing_in_progress =
         in_progress && remaining_tokens <= DP_EP_PREFILL_FINISH_THROUGH_MAX_TOKENS;
     let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
     let starved_wait = if starved { lane_wait } else { 0 };
+    let is_not_background = priority != RequestPriority::Background;
     (
+        interactive_jump,
         finishing_in_progress,
         starved,
         starved_wait,
+        is_interactive,
+        is_not_background,
         is_pioneer,
         Reverse(remaining_tokens),
         in_progress,
@@ -524,6 +593,8 @@ pub(super) fn select_best_native_prefill_lane(
         }
         return None;
     }
+    let allow_interactive_jump =
+        crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(ctx.epoch_step);
     let mut best: Option<(NativeLaneRank, usize)> = None;
     for (idx, lane) in lives.iter().enumerate() {
         if lane.done {
@@ -535,23 +606,42 @@ pub(super) fn select_best_native_prefill_lane(
         if report.graph != graph {
             continue;
         }
-        let in_progress = lane_in_progress(lane);
+        let priority = lane.request_priority();
+        let is_interactive = priority == RequestPriority::Interactive;
+        let interactive_jump = allow_interactive_jump && is_interactive;
         if let Some((cur, _)) = best {
-            if !in_progress && cur.0 {
+            if !interactive_jump && cur.0 {
                 continue;
             }
         }
+        let in_progress = lane_in_progress(lane);
+        if let Some((cur, _)) = best {
+            if !interactive_jump && !in_progress && cur.1 {
+                continue;
+            }
+        }
+        let is_not_background = priority != RequestPriority::Background;
         let lane_wait = ctx.lane_wait(lane.lane_uid);
         let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
         let starved_wait = if starved { lane_wait } else { 0 };
         let is_pioneer = lane.active_shared_head_pioneer().is_some();
         if let Some((cur, _)) = best {
-            if (in_progress, starved, starved_wait, is_pioneer) < rank_prefix(&cur) {
+            if (
+                interactive_jump,
+                in_progress,
+                starved,
+                starved_wait,
+                is_interactive,
+                is_not_background,
+                is_pioneer,
+            ) < rank_prefix(&cur)
+            {
                 continue;
             }
         }
         let remaining_tokens = lane_remaining_tokens(lane, report);
-        let rank = native_prefill_lane_rank(
+        let rank = native_prefill_lane_rank_with_qos(
+            priority,
             in_progress,
             lane_wait,
             is_pioneer,
@@ -559,6 +649,7 @@ pub(super) fn select_best_native_prefill_lane(
             lane.lane_uid,
             idx,
             true,
+            allow_interactive_jump,
         );
         if best.is_none_or(|(cur, _)| rank > cur) {
             best = Some((rank, idx));
@@ -606,7 +697,7 @@ impl Serving {
         refused_upcasts: &BTreeSet<String>,
         continuous: bool,
         hetero_cap: usize,
-        prefill_first_seen: &mut HashMap<u64, u64>,
+        prefill_first_seen: &mut FastU64Map<u64>,
         prefill_epoch_step: u64,
         report: &mut DpEpRankStepReport,
     ) -> PackedPrefillOffers {
@@ -625,6 +716,9 @@ impl Serving {
             if !prefill_first_seen.is_empty() {
                 prefill_first_seen.clear();
             }
+            report.prefill_candidate_interactive_mask = 0;
+            report.packed_prefill_interactive_mask = 0;
+            report.coexec_prefill_candidate_interactive_mask = 0;
             PackedPrefillOffers::default()
         }
     }
@@ -637,7 +731,7 @@ impl Serving {
         refused_upcasts: &BTreeSet<String>,
         continuous: bool,
         hetero_cap: usize,
-        prefill_first_seen: &mut HashMap<u64, u64>,
+        prefill_first_seen: &mut FastU64Map<u64>,
         prefill_epoch_step: u64,
         report: &mut DpEpRankStepReport,
     ) -> PackedPrefillOffers {
@@ -653,7 +747,23 @@ impl Serving {
             continuous,
             packed_ctx,
         );
-        let want_single = packed.trigger.is_none() || (continuous && hetero_cap > 0);
+        let packed_trigger_has_interactive = packed.trigger.as_ref().is_some_and(|cohort| {
+            cohort.lane_indices.iter().any(|&idx| {
+                lives
+                    .get(idx)
+                    .is_some_and(|l| l.request_priority() == RequestPriority::Interactive)
+            })
+        });
+        let has_unpacked_interactive = continuous
+            && packed.trigger.is_some()
+            && !packed_trigger_has_interactive
+            && lives.iter().any(|l| {
+                !l.done
+                    && l.request_priority() == RequestPriority::Interactive
+                    && next_prefill_report(l).is_some()
+            });
+        let want_single =
+            packed.trigger.is_none() || (continuous && hetero_cap > 0) || has_unpacked_interactive;
         if !want_single && continuous {
             // A packed trigger suppresses single offers, not the wait of lanes
             // outside the selected cohorts. Age those lanes even when the
@@ -734,11 +844,17 @@ impl Serving {
         if want_single {
             report.prefill_candidates = fused.single;
             report.prefill_candidate_waits = fused.single_waits;
+            report.prefill_candidate_interactive_mask = fused.single_interactive_mask;
+        } else {
+            report.prefill_candidate_interactive_mask = 0;
         }
         if coexec_max > 0 {
             report.coexec_prefill_candidates = fused.coexec;
             report.coexec_prefill_candidate_waits = fused.coexec_waits;
             report.coexec_prefill_candidate_kv_contexts = fused.coexec_kv_contexts;
+            report.coexec_prefill_candidate_interactive_mask = fused.coexec_interactive_mask;
+        } else {
+            report.coexec_prefill_candidate_interactive_mask = 0;
         }
         if want_cp4 {
             report.cp4_prefill_candidates = fused.cp4;
@@ -747,10 +863,28 @@ impl Serving {
             report.cp2_prefill_candidates = fused.cp2;
         }
 
-        // Track oldest wait across both triggered and piggyback packed cohorts
-        // so an aged piggyback cohort cannot be preempted by a younger single.
+        // Track oldest wait and per-cohort `Interactive` membership across both
+        // triggered and piggyback packed cohorts so an aged piggyback cohort
+        // cannot be preempted by a younger single and interactive cohorts jump
+        // ahead cleanly.
         let mut max_packed_wait = 0u32;
-        for cohort in packed.trigger.iter().chain(packed.piggybacks.iter()) {
+        let mut packed_interactive_mask = 0u64;
+        if let Some(trigger) = packed.trigger.as_ref() {
+            for &idx in &trigger.lane_indices {
+                if let Some(lane) = lives.get(idx) {
+                    let seen = *prefill_first_seen
+                        .entry(lane.lane_uid)
+                        .or_insert(prefill_epoch_step);
+                    let wait =
+                        u32::try_from(prefill_epoch_step.saturating_sub(seen)).unwrap_or(u32::MAX);
+                    max_packed_wait = max_packed_wait.max(wait);
+                    if lane.request_priority() == RequestPriority::Interactive {
+                        packed_interactive_mask |= 1u64;
+                    }
+                }
+            }
+        }
+        for (piggy_idx, cohort) in packed.piggybacks.iter().enumerate() {
             for &idx in &cohort.lane_indices {
                 if let Some(lane) = lives.get(idx) {
                     let seen = *prefill_first_seen
@@ -759,10 +893,14 @@ impl Serving {
                     let wait =
                         u32::try_from(prefill_epoch_step.saturating_sub(seen)).unwrap_or(u32::MAX);
                     max_packed_wait = max_packed_wait.max(wait);
+                    if piggy_idx < 63 && lane.request_priority() == RequestPriority::Interactive {
+                        packed_interactive_mask |= 1u64 << (piggy_idx + 1);
+                    }
                 }
             }
         }
         report.packed_prefill_max_wait = max_packed_wait;
+        report.packed_prefill_interactive_mask = packed_interactive_mask;
         packed.write_report(report);
         packed
     }
@@ -783,6 +921,8 @@ impl Serving {
             2 => graph_index.has_wide_cp2_prefills(),
             _ => false,
         };
+        let allow_interactive_jump = ctx.continuous
+            && crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(ctx.epoch_step);
         let mut best: Option<(NativeLaneRank, usize)> = None;
         let mut graph_cache: [Option<(&str, IndexedGraph)>; 4] = [None; 4];
         let mut graph_cache_len = 0usize;
@@ -826,18 +966,36 @@ impl Serving {
                 }
                 return Some(idx);
             }
-            let in_progress = lane_in_progress(lane);
+            let priority = lane.request_priority();
+            let is_interactive = priority == RequestPriority::Interactive;
+            let interactive_jump = allow_interactive_jump && is_interactive;
             if let Some((cur, _)) = best {
-                if !in_progress && cur.0 {
+                if !interactive_jump && cur.0 {
                     continue;
                 }
             }
+            let in_progress = lane_in_progress(lane);
+            if let Some((cur, _)) = best {
+                if !interactive_jump && !in_progress && cur.1 {
+                    continue;
+                }
+            }
+            let is_not_background = priority != RequestPriority::Background;
             let lane_wait = ctx.lane_wait(lane.lane_uid);
             let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
             let starved_wait = if starved { lane_wait } else { 0 };
             let is_pioneer = lane.active_shared_head_pioneer().is_some();
             if let Some((cur, _)) = best {
-                if (in_progress, starved, starved_wait, is_pioneer) < rank_prefix(&cur) {
+                if (
+                    interactive_jump,
+                    in_progress,
+                    starved,
+                    starved_wait,
+                    is_interactive,
+                    is_not_background,
+                    is_pioneer,
+                ) < rank_prefix(&cur)
+                {
                     continue;
                 }
             }
@@ -857,7 +1015,8 @@ impl Serving {
             {
                 continue;
             }
-            let rank = native_prefill_lane_rank(
+            let rank = native_prefill_lane_rank_with_qos(
+                priority,
                 in_progress,
                 lane_wait,
                 is_pioneer,
@@ -865,6 +1024,7 @@ impl Serving {
                 lane.lane_uid,
                 idx,
                 true,
+                allow_interactive_jump,
             );
             if best.is_none_or(|(cur, _)| rank > cur) {
                 best = Some((rank, idx));
@@ -894,7 +1054,7 @@ impl Serving {
         lives: &[Live],
         refused_upcast: &BTreeSet<String>,
         continuous: bool,
-        wait_tracker: Option<(&mut HashMap<u64, u64>, u64)>,
+        wait_tracker: Option<(&mut FastU64Map<u64>, u64)>,
     ) -> (Vec<DpEpPrefillCandidate>, Vec<u32>) {
         let fused = self.collect_dp_ep_wave_prefill_offers_fused(
             lives,
@@ -928,7 +1088,7 @@ impl Serving {
         want_cp4: bool,
         want_cp2: bool,
         cp_max: usize,
-        mut wait_tracker: Option<(&mut HashMap<u64, u64>, u64)>,
+        mut wait_tracker: Option<(&mut FastU64Map<u64>, u64)>,
     ) -> FusedWavePrefillOffers {
         let mut out_offers = FusedWavePrefillOffers::default();
         let graph_index = self.dp_ep_graph_index();
@@ -940,6 +1100,10 @@ impl Serving {
             return out_offers;
         }
 
+        let allow_interactive_jump = continuous
+            && crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(
+                wait_tracker.as_ref().map_or(0, |(_, step)| *step),
+            );
         let mut single_best_ranks: Vec<Option<NativeLaneRank>> = Vec::new();
         let mut single_expanded_max: Vec<usize> = Vec::new();
         let mut single_expanded_best_rank: Vec<Option<NativeLaneRank>> = Vec::new();
@@ -1064,16 +1228,28 @@ impl Serving {
             let mut pioneer_cache: Option<bool> = None;
             let mut remaining_cache: Option<usize> = None;
             let mut cont_rank_cache: Option<NativeLaneRank> = None;
+            let priority = lane.request_priority();
+            let is_interactive = priority == RequestPriority::Interactive;
+            let interactive_jump = allow_interactive_jump && is_interactive;
+            let is_not_background = priority != RequestPriority::Background;
             let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
             let starved_wait = if starved { lane_wait } else { 0 };
 
             let get_prefix = |in_prog: &mut Option<bool>,
                               pioneer: &mut Option<bool>|
-             -> (bool, bool, u32, bool) {
+             -> (bool, bool, bool, u32, bool, bool, bool) {
                 let ip = *in_prog.get_or_insert_with(|| lane_in_progress(lane));
                 let pio =
                     *pioneer.get_or_insert_with(|| lane.active_shared_head_pioneer().is_some());
-                (ip, starved, starved_wait, pio)
+                (
+                    interactive_jump,
+                    ip,
+                    starved,
+                    starved_wait,
+                    is_interactive,
+                    is_not_background,
+                    pio,
+                )
             };
             let get_cont_rank = |in_prog: &mut Option<bool>,
                                  pioneer: &mut Option<bool>,
@@ -1087,7 +1263,17 @@ impl Serving {
                 let pio =
                     *pioneer.get_or_insert_with(|| lane.active_shared_head_pioneer().is_some());
                 let rem = *rem_cache.get_or_insert_with(|| lane_remaining_tokens(lane, report));
-                let r = native_prefill_lane_rank(ip, lane_wait, pio, rem, lane.lane_uid, idx, true);
+                let r = native_prefill_lane_rank_with_qos(
+                    priority,
+                    ip,
+                    lane_wait,
+                    pio,
+                    rem,
+                    lane.lane_uid,
+                    idx,
+                    true,
+                    allow_interactive_jump,
+                );
                 *rank_cache = Some(r);
                 r
             };
@@ -1101,6 +1287,9 @@ impl Serving {
                     if continuous && out_offers.single[pos].native {
                         handled_existing_native = true;
                         out_offers.single_waits[pos] = out_offers.single_waits[pos].max(lane_wait);
+                        if is_interactive && pos < 64 {
+                            out_offers.single_interactive_mask |= 1u64 << pos;
+                        }
                         let prefix = get_prefix(&mut in_progress_cache, &mut pioneer_cache);
                         let can_beat_native =
                             single_best_ranks[pos].is_none_or(|cur| prefix >= rank_prefix(&cur));
@@ -1231,6 +1420,9 @@ impl Serving {
                         single_expanded_best_rank.push(None);
                         out_offers.single.len() - 1
                     };
+                    if is_interactive && native_pos < 64 {
+                        out_offers.single_interactive_mask |= 1u64 << native_pos;
+                    }
                     if cached_slot.is_none() {
                         let insert_at = graph_cache_len.min(graph_cache.len() - 1);
                         graph_cache[..=insert_at].rotate_right(1);
@@ -1327,6 +1519,9 @@ impl Serving {
                         if let Some(pos) = existing {
                             out_offers.coexec_waits[pos] =
                                 out_offers.coexec_waits[pos].max(lane_wait);
+                            if is_interactive && pos < 64 {
+                                out_offers.coexec_interactive_mask |= 1u64 << pos;
+                            }
                             if prefix >= rank_prefix(&coexec_best_ranks[pos]) {
                                 let rank = get_cont_rank(
                                     &mut in_progress_cache,
@@ -1357,6 +1552,9 @@ impl Serving {
                             });
                             out_offers.coexec_waits.push(lane_wait);
                             out_offers.coexec_kv_contexts.push(kv_ctx);
+                            if is_interactive && pos < 64 {
+                                out_offers.coexec_interactive_mask |= 1u64 << pos;
+                            }
                             coexec_best_ranks.push(rank);
                             if tidx < coexec_pos[nm].len() && pos < u16::MAX as usize {
                                 coexec_pos[nm][tidx] = pos as u16;
@@ -1518,6 +1716,8 @@ impl Serving {
         let tbo_min = self
             .rank_world_ref()
             .map_or(0, |w| w.parallelism().ep_prefill_tbo_min_tokens);
+        let allow_interactive_jump = ctx.continuous
+            && crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(ctx.epoch_step);
         let mut best: Option<(NativeLaneRank, usize)> = None;
         let mut graph_cache: [Option<(&str, IndexedGraph)>; 4] = [None; 4];
         let mut graph_cache_len = 0usize;
@@ -1568,18 +1768,36 @@ impl Serving {
                 }
                 return Some(idx);
             }
-            let in_progress = lane_in_progress(lane);
+            let priority = lane.request_priority();
+            let is_interactive = priority == RequestPriority::Interactive;
+            let interactive_jump = allow_interactive_jump && is_interactive;
             if let Some((cur, _)) = best {
-                if !in_progress && cur.0 {
+                if !interactive_jump && cur.0 {
                     continue;
                 }
             }
+            let in_progress = lane_in_progress(lane);
+            if let Some((cur, _)) = best {
+                if !interactive_jump && !in_progress && cur.1 {
+                    continue;
+                }
+            }
+            let is_not_background = priority != RequestPriority::Background;
             let lane_wait = ctx.lane_wait(lane.lane_uid);
             let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
             let starved_wait = if starved { lane_wait } else { 0 };
             let is_pioneer = lane.active_shared_head_pioneer().is_some();
             if let Some((cur, _)) = best {
-                if (in_progress, starved, starved_wait, is_pioneer) < rank_prefix(&cur) {
+                if (
+                    interactive_jump,
+                    in_progress,
+                    starved,
+                    starved_wait,
+                    is_interactive,
+                    is_not_background,
+                    is_pioneer,
+                ) < rank_prefix(&cur)
+                {
                     continue;
                 }
             }
@@ -1597,7 +1815,8 @@ impl Serving {
                 continue;
             }
             let remaining = lane_remaining_tokens(lane, report);
-            let rank = native_prefill_lane_rank(
+            let rank = native_prefill_lane_rank_with_qos(
+                priority,
                 in_progress,
                 lane_wait,
                 is_pioneer,
@@ -1605,6 +1824,7 @@ impl Serving {
                 lane.lane_uid,
                 idx,
                 true,
+                allow_interactive_jump,
             );
             if best.is_none_or(|(cur, _)| rank > cur) {
                 best = Some((rank, idx));
@@ -1679,6 +1899,8 @@ impl Serving {
         let target_cap = target_meta.capacity;
         let target_complete = target_meta.is_complete_prefill;
         let target_no_mtp = target_meta.no_mtp;
+        let allow_interactive_jump = ctx.continuous
+            && crate::dp_ep_schedule::interactive_prefill_jump_ahead_slot(ctx.epoch_step);
         let mut best_continuous: Option<(NativeLaneRank, usize)> = None;
         let mut best_closed: Option<(usize, Reverse<usize>, usize)> = None;
         let mut graph_cache: [Option<(&str, IndexedGraph)>; 4] = [None; 4];
@@ -1713,23 +1935,42 @@ impl Serving {
                 continue;
             }
             if ctx.continuous {
-                let in_progress = lane_in_progress(lane);
+                let priority = lane.request_priority();
+                let is_interactive = priority == RequestPriority::Interactive;
+                let interactive_jump = allow_interactive_jump && is_interactive;
                 if let Some((cur, _)) = best_continuous {
-                    if !in_progress && cur.0 {
+                    if !interactive_jump && cur.0 {
                         continue;
                     }
                 }
+                let in_progress = lane_in_progress(lane);
+                if let Some((cur, _)) = best_continuous {
+                    if !interactive_jump && !in_progress && cur.1 {
+                        continue;
+                    }
+                }
+                let is_not_background = priority != RequestPriority::Background;
                 let lane_wait = ctx.lane_wait(lane.lane_uid);
                 let starved = lane_wait >= DP_EP_PREFILL_STARVE_STEPS;
                 let starved_wait = if starved { lane_wait } else { 0 };
                 let is_pioneer = lane.active_shared_head_pioneer().is_some();
                 if let Some((cur, _)) = best_continuous {
-                    if (in_progress, starved, starved_wait, is_pioneer) < rank_prefix(&cur) {
+                    if (
+                        interactive_jump,
+                        in_progress,
+                        starved,
+                        starved_wait,
+                        is_interactive,
+                        is_not_background,
+                        is_pioneer,
+                    ) < rank_prefix(&cur)
+                    {
                         continue;
                     }
                 }
                 let remaining_tokens = lane_remaining_tokens(lane, report);
-                let rank = native_prefill_lane_rank(
+                let rank = native_prefill_lane_rank_with_qos(
+                    priority,
                     in_progress,
                     lane_wait,
                     is_pioneer,
@@ -1737,6 +1978,7 @@ impl Serving {
                     lane.lane_uid,
                     idx,
                     true,
+                    allow_interactive_jump,
                 );
                 if best_continuous.is_none_or(|(cur, _)| rank > cur) {
                     best_continuous = Some((rank, idx));

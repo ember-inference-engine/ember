@@ -575,12 +575,7 @@ impl Serving {
                     lineage_positions = positions;
                 }
             }
-            let parent_entry = parent.and_then(|slot| {
-                self.resident_chain_index
-                    .slot_deque_index(slot)
-                    .and_then(|idx| self.cached.get(idx).filter(|e| e.slot == slot))
-                    .or_else(|| self.cached.iter().find(|entry| entry.slot == slot))
-            });
+            let parent_entry = parent.and_then(|slot| self.cached_entry_by_slot(slot));
             if let Some(entry) = parent_entry.filter(|entry| entry.is_reply()) {
                 parent_was_reply = Some((entry.slot, entry.parent_slot()));
             }
@@ -949,6 +944,11 @@ impl Serving {
             }
         };
         let mut extended = false;
+        // Fail closed: `extend_prefix_in_place_with_dense` mutates in place
+        // without running `precheck_checkpoint_insert` or pushing the child to
+        // index 0; only the chain-extension probe branch proves no prior child
+        // or duplicate parent slot existed before insertion.
+        let mut fold_extra_child = true;
         if attempted {
             let store_span = session_store_span_at(
                 ids.len(),
@@ -1019,6 +1019,15 @@ impl Serving {
                             let stored_pages = span / page;
                             let tail_tokens = span.saturating_sub(prefix_len);
                             let meta_key = boot.key_with_salt(Vec::new(), render, cache_salt);
+                            // Admission already hashed the exact prompt for
+                            // this rank. Fetch the prebuilt chain once so both
+                            // the equal-span probe below and the exact-prompt
+                            // checkpoint insert reuse it without re-locking or
+                            // re-hashing.
+                            let prompt_chain =
+                                self.prompt_tokens.try_lock().ok().and_then(|cache| {
+                                    cache.exact_chain(ids, page, meta_key.domain_digest())
+                                });
                             // A replay can reach a boundary this cache already
                             // advertises (its first play stored it, or a sibling
                             // session sent the same tokens). Inserting a second
@@ -1027,14 +1036,45 @@ impl Serving {
                             // replay needs; the existing checkpoint already serves
                             // every later turn, so keep it and release this
                             // request's destination row.
-                            let duplicate = self.cached.iter().any(|entry| {
+                            let matches_duplicate = |entry: &CachedPrefix| {
                                 entry.slot != prefix_slot
                                     && entry.slot != snapshot_slot
                                     && !entry.poisoned
                                     && entry.key.span() == span
                                     && (entry.arm == arm || arm == StateArm::Dense)
-                                    && same_session_lineage(entry, &meta_key, &ids[..span])
-                            });
+                                    && crate::serve::cache::same_session_lineage_with_chain(
+                                        entry,
+                                        &meta_key,
+                                        &ids[..span],
+                                        prompt_chain.as_deref(),
+                                    )
+                            };
+                            let mut duplicate = false;
+                            let mut indexed_dup_check = false;
+                            if stored_pages > 0 {
+                                if let Some(target_digest) = prompt_chain
+                                    .as_deref()
+                                    .filter(|chain| chain.blocks() >= stored_pages)
+                                    .map(|chain| &chain.hashes()[stored_pages - 1])
+                                {
+                                    indexed_dup_check =
+                                        self.resident_chain_index.for_each_endpoint_match(
+                                            &self.cached,
+                                            page,
+                                            target_digest,
+                                            |idx| {
+                                                if !duplicate
+                                                    && matches_duplicate(&self.cached[idx])
+                                                {
+                                                    duplicate = true;
+                                                }
+                                            },
+                                        );
+                                }
+                            }
+                            if !indexed_dup_check {
+                                duplicate = self.cached.iter().any(matches_duplicate);
+                            }
                             if duplicate {
                                 ExtensionOutcome::refused("equal_span")
                             } else {
@@ -1058,42 +1098,36 @@ impl Serving {
                                         );
                                         let key =
                                             boot.key_with_salt_tokens(tokens, render, cache_salt);
-                                        // Admission already hashed the exact prompt for
-                                        // this rank. If the render is gone or busy, or
-                                        // this is a floor checkpoint, extend the parent
-                                        // instead, without waiting on the shared cache.
-                                        let prebuilt_chain = if span == ids.len() {
-                                            self.prompt_tokens.try_lock().ok().and_then(|cache| {
-                                                cache.exact_chain(ids, page, key.domain_digest())
-                                            })
-                                        } else {
-                                            None
-                                        };
-                                        match insert_checkpoint_releasing_with_victims_and_chain(
-                                            &mut self.cached,
-                                            self.page_tokens,
-                                            boot.capacity_pages,
-                                            Some(&self.continuations),
-                                            now_ms,
-                                            key,
-                                            snapshot_slot,
-                                            Some(prefix_slot),
-                                            // A pooled source's window is an id list,
-                                            // and the hit's own suffix lease starts at
-                                            // the parent's span (`compose_pool_window`).
-                                            pages.first().map_or(0, |first| i64::from(*first)),
-                                            span_pages.to_vec(),
-                                            lease,
-                                            0,
-                                            pages.len(),
-                                            arm,
-                                            CHECKPOINTS_PER_CONVERSATION,
-                                            &mut self.prefix_seq,
-                                            &mut self.prefix_hook,
-                                            &mut released,
-                                            &mut victims,
-                                            prebuilt_chain,
-                                        ) {
+                                        let prebuilt_chain =
+                                            (span == ids.len()).then_some(prompt_chain).flatten();
+                                        let (store_outcome, fold_probe) =
+                                            insert_checkpoint_releasing_with_victims_and_chain_fold_probe(
+                                                &mut self.cached,
+                                                self.page_tokens,
+                                                boot.capacity_pages,
+                                                Some(&self.continuations),
+                                                now_ms,
+                                                key,
+                                                snapshot_slot,
+                                                Some(prefix_slot),
+                                                // A pooled source's window is an id list,
+                                                // and the hit's own suffix lease starts at
+                                                // the parent's span (`compose_pool_window`).
+                                                pages.first().map_or(0, |first| i64::from(*first)),
+                                                span_pages.to_vec(),
+                                                lease,
+                                                0,
+                                                pages.len(),
+                                                arm,
+                                                CHECKPOINTS_PER_CONVERSATION,
+                                                &mut self.prefix_seq,
+                                                &mut self.prefix_hook,
+                                                &mut released,
+                                                &mut victims,
+                                                prebuilt_chain,
+                                            );
+                                        fold_extra_child = fold_probe;
+                                        match store_outcome {
                                             StoreOutcome::Stored => ExtensionOutcome {
                                                 extended: true,
                                                 pages: stored_pages.saturating_sub(parent_pages),
@@ -1177,7 +1211,8 @@ impl Serving {
             );
         }
         self.prefix_finish_hit(ticket, prefix_len, prefix_slot, snapshot_slot);
-        if continued_reply && extended && !self.fold_continued_reply(prefix_slot) {
+        if continued_reply && extended && !self.fold_continued_reply(prefix_slot, fold_extra_child)
+        {
             // `insert_checkpoint_releasing_with_victims_and_chain` granted `+1`
             // budget expecting `fold_continued_reply` to merge `prefix_slot`
             // into `snapshot_slot` immediately. When `prefix_slot` stayed
@@ -2364,5 +2399,226 @@ mod row5_visibility_tests {
             !slack_entry.key.prefix.tokens.shares_arc(&slack_ids),
             "slack > 2x must copy into a tight buffer rather than pinning an oversized Arc"
         );
+    }
+
+    #[test]
+    fn chain_hit_equal_span_duplicate_uses_endpoint_index_and_reuses_prompt_chain() {
+        use std::sync::Arc;
+
+        let mut serving = crate::serve::tests::pooled_hit_serving(4, 32);
+        serving.session_cache = true;
+        serving.exact_resume = true;
+        crate::serve::tests::declare_restore_graph(&mut serving);
+        serving
+            .contracts
+            .model
+            .graphs
+            .push(ember_core::GraphContract {
+                pending_token: Some("request_pending_token".to_string()),
+                name: "resume1".to_string(),
+                kind: crate::contract_stage::kind::RESUME,
+                state_rows_per_request: 1,
+                draft_cursor_lag: None,
+                inputs: Vec::new(),
+            });
+        let pool = serving.kv_pool.as_ref().expect("kv pool").clone();
+        let boot = serving.prefix_boot.as_ref().expect("boot").clone();
+        let render = prefix_render(false, &serving.render);
+        let domain = boot.key_with_salt(Vec::new(), render, None).domain_digest();
+
+        // Encode 16 tokens ("abcdefghijklmnop") into `prompt_tokens` and attach
+        // its exact BlockChain so `exact_chain` hits on both exact and prefix spans.
+        let ids16 = crate::prompt_token_cache::PromptTokenCache::encode_plain_shared(
+            &serving.prompt_tokens,
+            &serving.tokenizer,
+            "abcdefghijklmnop".to_string(),
+        )
+        .expect("encode 16 tokens");
+        assert_eq!(ids16.len(), 16);
+        let ids12 = crate::prompt_token_cache::PromptTokenCache::encode_plain_shared(
+            &serving.prompt_tokens,
+            &serving.tokenizer,
+            "abcdefghijkl".to_string(),
+        )
+        .expect("encode 12 tokens");
+        assert_eq!(ids12.len(), 12);
+        let chain12 = serving
+            .prompt_tokens
+            .lock()
+            .unwrap()
+            .chain_for(&ids12, 4, domain);
+        let _chain16 = serving
+            .prompt_tokens
+            .lock()
+            .unwrap()
+            .chain_for(&ids16, 4, domain);
+
+        // Seed root at span 8 (slot 1).
+        let mut lease1 = pool.lease(2).expect("lease 2");
+        let pages1: Vec<i32> = lease1.pages().iter().map(|&p| p as i32).collect();
+        assert!(serving.prefix_store_with_dense_and_salt_shared(
+            &ids16,
+            8,
+            8,
+            false,
+            1,
+            0,
+            &pages1,
+            Some(&mut lease1),
+            pages1.len(),
+            StateArm::Dense,
+            &[],
+            false,
+            false,
+            None,
+        ));
+
+        // 1. Non-duplicate exact-span hit extension (slot 1 -> slot 2, span 12 == ids12.len())
+        //    must succeed AND reuse the exact prebuilt BlockChain Arc from `prompt_tokens`.
+        let mut suffix2 = pool.lease(1).expect("lease 1");
+        let mut pages2 = pages1.clone();
+        pages2.extend(suffix2.pages().iter().map(|&p| p as i32));
+        serving.cached.mutate_metadata_by_slot(
+            1,
+            &mut serving.resident_chain_index,
+            CachedPrefix::claim_reader,
+        );
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, 4);
+        assert!(
+            serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+                None,
+                8,
+                1,
+                2,
+                &ids12,
+                12,
+                12,
+                &pages2,
+                Some(&mut suffix2),
+                false,
+                false,
+                StateArm::Dense,
+                false,
+                None,
+            )
+        );
+        let slot2 = serving.cached_entry_by_slot(2).expect("slot 2 stored");
+        assert!(
+            Arc::ptr_eq(slot2.chain.as_ref().expect("slot 2 chain"), &chain12),
+            "exact-span chain hit must reuse prebuilt prompt_tokens BlockChain Arc"
+        );
+
+        // 2. Duplicate exact-span hit (slot 1 -> slot 3, span 12 == ids12.len())
+        //    with synced index must refuse via indexed endpoint probe ("equal_span").
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, 4);
+        assert!(serving
+            .resident_chain_index
+            .is_synced_to_ring_for_page(&serving.cached, 4));
+        let mut suffix3 = pool.lease(1).expect("lease 1");
+        let mut pages3 = pages1.clone();
+        pages3.extend(suffix3.pages().iter().map(|&p| p as i32));
+        serving.cached.mutate_metadata_by_slot(
+            1,
+            &mut serving.resident_chain_index,
+            CachedPrefix::claim_reader,
+        );
+        assert!(
+            !serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+                None,
+                8,
+                1,
+                3,
+                &ids12,
+                12,
+                12,
+                &pages3,
+                Some(&mut suffix3),
+                false,
+                false,
+                StateArm::Dense,
+                false,
+                None,
+            ),
+            "synced endpoint probe must refuse exact-span duplicate"
+        );
+        assert!(serving.cached_entry_by_slot(3).is_none());
+
+        // 3. Duplicate sub-prompt prefix span (span 12 < ids16.len()) must also
+        //    refuse via indexed endpoint probe using `chain16.hashes()[2]`.
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, 4);
+        let mut suffix4 = pool.lease(1).expect("lease 1");
+        let mut pages4 = pages1.clone();
+        pages4.extend(suffix4.pages().iter().map(|&p| p as i32));
+        serving.cached.mutate_metadata_by_slot(
+            1,
+            &mut serving.resident_chain_index,
+            CachedPrefix::claim_reader,
+        );
+        assert!(
+            !serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+                None,
+                8,
+                1,
+                4,
+                &ids16,
+                12,
+                12,
+                &pages4,
+                Some(&mut suffix4),
+                false,
+                false,
+                StateArm::Dense,
+                false,
+                None,
+            ),
+            "synced endpoint probe must refuse sub-prompt prefix duplicate"
+        );
+        assert!(serving.cached_entry_by_slot(4).is_none());
+
+        // 4. Unindexed (chainless) duplicate resident at slot 2 must still be caught
+        //    through `unindexed_slots` even when `resident_chain_index` is synced.
+        serving
+            .cached
+            .iter_mut()
+            .find(|e| e.slot == 2)
+            .expect("slot 2")
+            .chain = None;
+        serving
+            .resident_chain_index
+            .ensure_synced(&serving.cached, 4);
+        let mut suffix5 = pool.lease(1).expect("lease 1");
+        let mut pages5 = pages1.clone();
+        pages5.extend(suffix5.pages().iter().map(|&p| p as i32));
+        serving.cached.mutate_metadata_by_slot(
+            1,
+            &mut serving.resident_chain_index,
+            CachedPrefix::claim_reader,
+        );
+        assert!(
+            !serving.prefix_finish_hit_session_with_dense_and_salt_shared(
+                None,
+                8,
+                1,
+                5,
+                &ids12,
+                12,
+                12,
+                &pages5,
+                Some(&mut suffix5),
+                false,
+                false,
+                StateArm::Dense,
+                false,
+                None,
+            ),
+            "chainless resident in unindexed_slots must still refuse equal_span duplicate"
+        );
+        assert!(serving.cached_entry_by_slot(5).is_none());
     }
 }

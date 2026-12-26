@@ -89,6 +89,12 @@ mod wire;
 // Zero-recompute multi-choice (n > 1) fan-out on /v1/chat/completions.
 mod chat_group;
 pub(crate) use self::chat_group::*;
+// Single-box interactive QoS request priority (`Interactive`, `Normal`, `Background`).
+pub(crate) mod qos;
+pub(crate) use qos::{
+    apply_header_priority_to_req, apply_header_priority_to_shared_req, carry_priority,
+    parse_priority_json, priority_from_req, RequestPriority,
+};
 // SIM4: the four-rank CPU replay simulator (tests only).
 #[cfg(test)]
 pub(crate) mod sim4;
@@ -107,6 +113,8 @@ mod request;
 pub(crate) mod raw_body_cache;
 // Live host-cache byte gauges appended to /metrics by the front.
 mod host_cache_metrics;
+// Live per-GPU NVML hardware telemetry appended to /metrics by the front.
+mod gpu_telemetry;
 
 pub(crate) use self::prefix_guard::*;
 pub(crate) use self::request::*;
@@ -150,7 +158,7 @@ mod warm;
 pub(crate) use self::pages::*;
 mod contract;
 mod ladder;
-mod mtp;
+pub(crate) mod mtp;
 pub(crate) use self::contract::*;
 pub(crate) use self::mtp::packed_mask::MaskLane;
 #[cfg(test)]
@@ -1179,7 +1187,7 @@ pub(crate) struct Serving {
     /// counter or bypasses `next_generation` (docs/384).
     last_admitted_epoch: std::collections::HashMap<i64, i64>,
     /// The PX1 package/session identity, boot facts and capacity. `None` when
-    /// `--prefix-cache` is off, where no cache decision or prefix metric exists.
+    /// resident prefix caching is off, where no cache decision or prefix metric exists.
     prefix_boot: Option<PrefixBoot>,
     /// PX2's serving lifecycle: tickets and the truthful counters they move.
     prefix_hook: ServingPrefixHook,
@@ -1533,6 +1541,10 @@ pub(crate) struct Serving {
     /// The grouped wave's readbacks, enqueued behind its launch before the
     /// wait (`mtp::WaveAhead`). Its arenas are kept for the process.
     wave_ahead: mtp::WaveAhead,
+    /// Dedicated narrow-decode completion-header read-ahead slab, isolated from
+    /// `wave_ahead` so narrow decode settles owner headers behind the cohort
+    /// graph's single `stream_sync` without a second round-trip sync.
+    narrow_header_ahead: crate::session::readback::NarrowHeaderAhead,
     /// Scratch stream for the successor's H2D copies, gated on the current
     /// round's completion event so the copies cannot race its reads. Created
     /// at boot before the KV pool claims remaining VRAM and kept for the process.

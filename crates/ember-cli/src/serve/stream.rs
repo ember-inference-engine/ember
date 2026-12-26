@@ -1136,11 +1136,11 @@ pub(crate) fn flush_completion_logprob_stream(
         None => full.len(),
     };
     let text = if limit > *sent {
-        let text = full[*sent..limit].to_string();
+        let text = &full[*sent..limit];
         *sent = limit;
         text
     } else {
-        String::new()
+        ""
     };
     let owed = stream.take_pending();
     if text.is_empty() && owed.is_empty() {
@@ -1154,16 +1154,8 @@ pub(crate) fn flush_completion_logprob_stream(
     )?;
     *offset += used;
     let include_usage = false;
-    if write_completions_delta_with_logprobs(
-        conn,
-        chunk,
-        0,
-        &text,
-        Some(&wire),
-        include_usage,
-        None,
-    )
-    .is_err()
+    if write_completions_delta_with_logprobs(conn, chunk, 0, text, Some(&wire), include_usage, None)
+        .is_err()
     {
         *gone = true;
         serve_err!("[  warn  ] client hung up before the final completion logprob delta");
@@ -1217,11 +1209,11 @@ pub(crate) fn flush_logprob_stream(
         (false, None) => full.len(),
     };
     if limit > *sent {
-        let delta = full[*sent..limit].to_string();
+        let delta = &full[*sent..limit];
         *sent = limit;
         let entries = stream.take_pending();
         let wire = projected_logprobs_wire(&entries, request, tokenizer)?;
-        if write_sse_delta_with_logprobs(writer, &delta, chunk, !*role_sent, Some(&wire), usage)
+        if write_sse_delta_with_logprobs(writer, delta, chunk, !*role_sent, Some(&wire), usage)
             .is_err()
         {
             *gone = true;

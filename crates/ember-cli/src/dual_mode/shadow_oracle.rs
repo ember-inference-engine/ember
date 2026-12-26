@@ -88,9 +88,17 @@ pub(crate) struct ShadowOracleReport {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ShadowOracleCache {
     cached: Option<ShadowOracleReport>,
+    #[cfg(test)]
+    compute_count: usize,
 }
 
 impl ShadowOracleCache {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn compute_count(&self) -> usize {
+        self.compute_count
+    }
+
     #[inline]
     pub(crate) fn invalidate(&mut self) {
         self.cached = None;
@@ -107,16 +115,23 @@ impl ShadowOracleCache {
         slots_for_layer: impl Fn(usize) -> usize,
         layout: EpExpertLayout,
     ) -> &ShadowOracleReport {
-        self.cached.get_or_insert_with(|| {
-            compute_shadow_oracle_report(
+        if self.cached.is_none() {
+            #[cfg(test)]
+            {
+                self.compute_count += 1;
+            }
+            self.cached = Some(compute_shadow_oracle_report(
                 banks,
                 num_layers,
                 world_size,
                 local_experts,
                 slots_for_layer,
                 layout,
-            )
-        })
+            ));
+        }
+        self.cached
+            .as_ref()
+            .expect("oracle report just materialized")
     }
 }
 

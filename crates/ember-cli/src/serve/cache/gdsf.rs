@@ -199,6 +199,12 @@ impl<'a> EvictionContext<'a> {
 
     #[inline]
     #[must_use]
+    pub(crate) fn is_pin_key_pinned(&self, key: AnchorPinKey) -> bool {
+        self.pinned_anchors.is_some_and(|pins| pins.contains(&key))
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn is_preparked(&self, seq: u64) -> bool {
         seq != 0 && self.preparked_seqs.contains(&seq)
     }

@@ -350,26 +350,6 @@ pub(crate) fn cohort_lane_ceiling(lane: &Live, policy: &VerificationPolicy) -> u
     }
 }
 
-/// Put one cohort group's lanes back into their wave slots after a failed
-/// group, so the wave abort can answer every client.
-fn restore_cohort_group(
-    slots: &mut [Option<Live>],
-    indices: &[usize],
-    keys: &[i64],
-    lanes: Vec<Live>,
-) {
-    for lane in lanes {
-        let at = keys
-            .iter()
-            .position(|&slot| slot == lane.slot)
-            .filter(|&at| slots[indices[at]].is_none())
-            .or_else(|| indices.iter().position(|&index| slots[index].is_none()));
-        if let Some(at) = at {
-            slots[indices[at]] = Some(lane);
-        }
-    }
-}
-
 /// Demote exactly the lanes a priced dense group names, then run the true
 /// dense path.
 ///
@@ -2223,7 +2203,7 @@ impl Serving {
                             .copy_htod_batch_async(self.stream, arena.staged_bytes(), &copies)
                             .context("MTP round staging")
                         {
-                            if self.s.cuda.stream_sync(self.stream).is_err() {
+                            if self.sync_serving_stream().is_err() {
                                 std::mem::forget(self.mtp_upload_arena.take());
                             }
                             return Err(error);
@@ -2255,7 +2235,7 @@ impl Serving {
                             .copy_htod_async(self.stream, va, &pageable_buf[offset..offset + len])
                             .with_context(|| format!("MTP round staging at {va:#x}"))
                         {
-                            if self.s.cuda.stream_sync(self.stream).is_err() {
+                            if self.sync_serving_stream().is_err() {
                                 std::mem::forget(std::mem::take(&mut pageable_buf));
                             }
                             return Err(error);
@@ -2314,7 +2294,7 @@ impl Serving {
                         Ok(exec) => exec,
                         Err(error) => {
                             if (arena_in_flight || pageable_in_flight)
-                                && self.s.cuda.stream_sync(self.stream).is_err()
+                                && self.sync_serving_stream().is_err()
                             {
                                 if arena_in_flight {
                                     std::mem::forget(self.mtp_upload_arena.take());
@@ -3102,7 +3082,7 @@ impl Serving {
         match result {
             Ok(counts) => Ok((buffers, counts)),
             Err(error) => {
-                if !buffers.is_empty() && self.s.cuda.stream_sync(self.stream).is_err() {
+                if !buffers.is_empty() && self.sync_serving_stream().is_err() {
                     std::mem::forget(buffers);
                 }
                 Err(error)

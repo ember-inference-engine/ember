@@ -733,7 +733,9 @@ mod tests {
 
     use super::*;
     use crate::serve::dp_ep_wave::dp_ep_audit_tests::dp4_world;
-    use crate::serve::dp_ep_wave::prefill_select::{lane_in_progress, PrefillSelectContext};
+    use crate::serve::dp_ep_wave::prefill_select::{
+        lane_in_progress, FastU64Map, PrefillSelectContext,
+    };
     use crate::serve::sim4::sim::{sim_serving, SimConfig};
     use crate::serve::tests::{pair, pending_prefill_ladder, test_live};
     use crate::serve::{MtpPrefillState, NetConn};
@@ -937,7 +939,7 @@ mod tests {
         // Step 4: final 512-tok remainder is now a whole-rung coexec_prefill512 (not a sub-chunk!).
         assert!(!serving.is_coexec_subchunk_rung(&lane, "coexec_prefill512"));
         let mut lanes = vec![lane];
-        let mut first_seen = std::collections::HashMap::new();
+        let mut first_seen = FastU64Map::default();
         first_seen.insert(701, 0);
         let ctx = PrefillSelectContext::continuous_with(&first_seen, 5);
         serving
@@ -1615,7 +1617,8 @@ mod tests {
                             st.next = 0;
                             lane.prefill = Some(Box::new(st));
                             let mut lanes = vec![lane];
-                            let first_seen = std::collections::HashMap::from([(1001u64, 0u64)]);
+                            let first_seen: FastU64Map<u64> =
+                                [(1001u64, 0u64)].into_iter().collect();
                             for (step_idx, &(graph, fp)) in steps.iter().enumerate() {
                                 serving.launch_fingerprint = Some(fp);
                                 serving.launch_gate_graph = Some(graph.to_string());
@@ -1728,7 +1731,7 @@ mod tests {
         lane_600.prefill = Some(Box::new(st_600));
 
         // Verify offer emission + lane selection parity under `tbo_min = 1024`.
-        let mut first_seen = std::collections::HashMap::new();
+        let mut first_seen = FastU64Map::default();
         let mut rep = crate::rank_group::DpEpRankStepReport::default();
         rep.ep_coexec_prefill_max_tokens = 2_048;
         rep.ep_prefill_tbo_min_tokens = 1_024;

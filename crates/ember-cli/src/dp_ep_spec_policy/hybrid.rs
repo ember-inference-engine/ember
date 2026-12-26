@@ -22,17 +22,19 @@ use std::sync::Arc;
 
 use ember_core::{
     build_tree_ancestor_masks, query_batch_multi_source_inline_consistent,
-    query_multi_source_after_dspark_inline_consistent, BatchSaQuery, BatchSaSource,
+    query_multi_source_with_corpus_inline_consistent, BatchSaQuery, BatchSaSource, FleetCorpusSa,
     InlineSuffixExtension, LaneHazardResidual, MatchLenHazardTable, PromptSelfSuffixAutomaton,
-    SaHazardRegime, SharedPrefixSaCache, SuffixHazardEstimator, DEFAULT_MAX_QUERY_CONTEXT,
-    DEFAULT_MAX_WINDOW_TOKENS, DEFAULT_MIN_MATCH_LEN, DEFAULT_SHARED_HEAD_PREFIX_TOKENS,
-    DEFAULT_SHARED_PREFIX_SA_ENTRIES, DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS,
-    SA_IMMEDIATE_RECENCY_TOKENS, SUFFIX_AGREE_SINGLE,
+    SaHazardRegime, SharedPrefixSaCache, SuffixHazardEstimator, DEFAULT_FLEET_CORPUS_MAX_TOKENS,
+    DEFAULT_MAX_QUERY_CONTEXT, DEFAULT_MAX_WINDOW_TOKENS, DEFAULT_MIN_MATCH_LEN,
+    DEFAULT_SHARED_HEAD_PREFIX_TOKENS, DEFAULT_SHARED_PREFIX_SA_ENTRIES,
+    DEFAULT_SHARED_PREFIX_SA_MAX_TOKENS, FLEET_MIN_INGEST_TOKENS, SA_IMMEDIATE_RECENCY_TOKENS,
+    SUFFIX_AGREE_SINGLE,
 };
 #[cfg(test)]
 use ember_core::{query_dual_source_after_dspark_inline, SuffixExtension};
 
 use super::{HAZARD_MAX, HAZARD_MIN};
+use crate::prefix_cache::CacheSalt;
 
 /// Maximum immutable shared-prefix automatons retained per rank (`0 B` GPU VRAM).
 /// Sized above both the 82-trace agent ladder corpus and 225-task Aider suites
@@ -64,7 +66,69 @@ const RECENT_PROMPT_FINGERPRINTS: usize = 128;
 /// Stack-backed lane budget covering 100% of Wide C1024/DP4 cohorts (`B <= 256`)
 /// with zero per-round scratch `Vec` heap allocations in Phase-2 waterfill.
 pub(crate) const INLINE_HYBRID_LANES: usize = 256;
+/// Maximum per-slot mutable SAM backing capacity retained across slot releases
+/// or small-delta reseeds (`2 MiB`). Steady Turn-2+ continuations (`<= 8k`
+/// delta tokens, `< 1.5 MiB`) stay zero-malloc, while rare `100k–256k`
+/// unshared-prompt spikes (`25–60 MiB`) release their slack instead of
+/// ratcheting every physical slot to its all-time peak.
+pub(crate) const SLOT_SAM_MAX_RETAIN_BYTES: usize = 2 * 1024 * 1024;
+/// Multiplier relating a new `local_seed` length to the maximum retained
+/// per-slot SAM capacity before shrinking on reseed (~2.5–3x an uncompacted
+/// SAM's ~160–220 B/token footprint). Prevents a `25–60 MiB` spike from
+/// sticking across subsequent `10k–30k`-token reseeds while keeping
+/// zero-malloc reuse for repeated similar-size or `<= 2 MiB` turns.
+const SLOT_SAM_RESEED_RETAIN_BYTES_PER_TOKEN: usize = 512;
 
+/// Maximum distinct tenant scopes (`(auth_token, cache_salt)`) retaining a
+/// live [`FleetCorpusSa`] sliding window per rank (`8 * ~16 MiB` upper bound,
+/// `~16 MiB` on single-tenant boots, `0 B` GPU VRAM).
+const FLEET_CORPUS_MAX_SCOPES: usize = 8;
+
+/// Default tenant scope ID used on unauthenticated, unsalted local boots so
+/// concurrent agent sessions on one host share one bounded [`FleetCorpusSa`].
+pub(crate) const DEFAULT_FLEET_CORPUS_SCOPE_ID: u64 = 0;
+
+/// Compute a collision-resistant tenant scope ID isolating [`FleetCorpusSa`]
+/// strictly by `(auth_token, cache_salt)`.
+///
+/// Unauthenticated, unsalted requests map to [`DEFAULT_FLEET_CORPUS_SCOPE_ID`];
+/// any non-empty API key token name or `CacheSalt` hashes into a distinct
+/// non-zero namespace so tenants never share cross-session drafts.
+#[inline]
+pub(crate) fn compute_fleet_scope_id(
+    auth_token: Option<&str>,
+    cache_salt: Option<crate::prefix_cache::CacheSalt>,
+) -> u64 {
+    if auth_token.is_none() && cache_salt.is_none() {
+        return DEFAULT_FLEET_CORPUS_SCOPE_ID;
+    }
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(b"ember-fleet-corpus-scope-v1");
+    match auth_token {
+        Some(tok) => {
+            hasher.update(&[1u8]);
+            hasher.update(&(tok.len() as u64).to_le_bytes());
+            hasher.update(tok.as_bytes());
+        }
+        None => hasher.update(&[0u8]),
+    }
+    match cache_salt {
+        Some(salt) => {
+            hasher.update(&[1u8]);
+            hasher.update(salt.as_bytes());
+        }
+        None => hasher.update(&[0u8]),
+    }
+    let h = hasher.digest();
+    if h == DEFAULT_FLEET_CORPUS_SCOPE_ID {
+        1
+    } else {
+        h
+    }
+}
+
+#[cfg(test)]
+mod fleet_corpus_tests;
 #[cfg(test)]
 mod window_tests;
 
@@ -209,6 +273,11 @@ struct SlotSuffixEntry {
     /// (`window_start > 0`), preserving early system-prompt / tool-schema
     /// motifs with zero extra per-lane RAM.
     head_prefix: Option<Arc<PromptSelfSuffixAutomaton>>,
+    /// Tenant scope ID (`(auth_token, cache_salt)`) gating read/write access
+    /// to [`LaneSuffixTable::fleet_corpora`], or `None` when cross-session
+    /// corpus fallback is disabled for this lane (`--deterministic` or
+    /// unauthenticated lane on an authenticated boot).
+    fleet_scope: Option<u64>,
     /// Mutable per-lane automaton storing either the full short prompt or the
     /// `[prefix_len - 64 ..]` delta tail plus this request's committed outputs.
     sam: PromptSelfSuffixAutomaton,
@@ -232,6 +301,9 @@ pub(crate) struct LaneSuffixTable {
     prefix_cache: SharedPrefixSaCache,
     prefix_index: Vec<PrefixIndexEntry>,
     recent_prompts: VecDeque<RecentPromptBlocks>,
+    fleet_corpus_enabled: bool,
+    fleet_corpus_max_tokens: usize,
+    fleet_corpora: Vec<(u64, Option<CacheSalt>, FleetCorpusSa)>,
 }
 
 impl Clone for LaneSuffixTable {
@@ -248,6 +320,9 @@ impl Clone for LaneSuffixTable {
             ),
             prefix_index: Vec::new(),
             recent_prompts: VecDeque::new(),
+            fleet_corpus_enabled: self.fleet_corpus_enabled,
+            fleet_corpus_max_tokens: self.fleet_corpus_max_tokens,
+            fleet_corpora: Vec::new(),
         }
     }
 }
@@ -266,7 +341,136 @@ impl LaneSuffixTable {
             ),
             prefix_index: Vec::with_capacity(SHARED_PREFIX_CACHE_ENTRIES),
             recent_prompts: VecDeque::with_capacity(RECENT_PROMPT_FINGERPRINTS),
+            fleet_corpus_enabled: true,
+            fleet_corpus_max_tokens: DEFAULT_FLEET_CORPUS_MAX_TOKENS,
+            fleet_corpora: Vec::new(),
         }
+    }
+
+    /// Enable or disable tenant-scoped cross-session [`FleetCorpusSa`]
+    /// ingestion and fallback queries (disabled unconditionally under
+    /// `--deterministic`).
+    pub(crate) fn set_fleet_corpus_enabled(&mut self, enabled: bool) {
+        self.fleet_corpus_enabled = enabled;
+        if !enabled {
+            self.fleet_corpora.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fleet_corpus_max_tokens(&mut self, max_tokens: usize) {
+        self.fleet_corpus_max_tokens = max_tokens.max(64);
+        self.fleet_corpora.clear();
+    }
+
+    #[inline]
+    fn fleet_corpus_for_scope(&self, scope: Option<u64>) -> Option<&PromptSelfSuffixAutomaton> {
+        if !self.fleet_corpus_enabled {
+            return None;
+        }
+        let scope_id = scope?;
+        self.fleet_corpora
+            .iter()
+            .find(|(id, _, _)| *id == scope_id)
+            .and_then(|(_, _, corpus)| (!corpus.is_empty()).then_some(corpus.sam()))
+    }
+
+    /// Update the tenant scope attached to an already-seeded `(slot, generation)`.
+    #[inline]
+    pub(crate) fn set_slot_fleet_scope(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        fleet_scope: Option<u64>,
+    ) {
+        if let Some(Some(entry)) = self.entries.get_mut(slot) {
+            if entry.generation == generation {
+                entry.fleet_scope = if self.fleet_corpus_enabled {
+                    fleet_scope
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    /// Ingest a completed committed completion segment into `scope`'s bounded
+    /// [`FleetCorpusSa`] sliding window (zero work during active decode steps).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn ingest_fleet_corpus_segment(
+        &mut self,
+        scope: Option<u64>,
+        tokens: &[u32],
+    ) -> bool {
+        self.ingest_fleet_corpus_segment_with_salt(scope, None, tokens)
+    }
+
+    /// Salt-tagged variant of [`Self::ingest_fleet_corpus_segment`] recording
+    /// the owning `Option<CacheSalt>` so `DELETE /v1/sessions/{id}` immediately
+    /// purges the affected tenant's cross-session corpus.
+    pub(crate) fn ingest_fleet_corpus_segment_with_salt(
+        &mut self,
+        scope: Option<u64>,
+        salt: Option<CacheSalt>,
+        tokens: &[u32],
+    ) -> bool {
+        if !self.fleet_corpus_enabled || tokens.len() < FLEET_MIN_INGEST_TOKENS {
+            return false;
+        }
+        let Some(scope_id) = scope else {
+            return false;
+        };
+        if let Some(pos) = self
+            .fleet_corpora
+            .iter()
+            .position(|(id, _, _)| *id == scope_id)
+        {
+            if pos + 1 < self.fleet_corpora.len() {
+                let entry = self.fleet_corpora.remove(pos);
+                self.fleet_corpora.push(entry);
+            }
+            return self
+                .fleet_corpora
+                .last_mut()
+                .is_some_and(|(_, entry_salt, corpus)| {
+                    *entry_salt = salt;
+                    corpus.ingest_segment(tokens)
+                });
+        }
+        let mut corpus = FleetCorpusSa::new(self.fleet_corpus_max_tokens);
+        if !corpus.ingest_segment(tokens) {
+            return false;
+        }
+        if self.fleet_corpora.len() >= FLEET_CORPUS_MAX_SCOPES {
+            self.fleet_corpora.remove(0);
+        }
+        self.fleet_corpora.push((scope_id, salt, corpus));
+        true
+    }
+
+    /// Purge every [`FleetCorpusSa`] window tagged with `salt` (invoked on
+    /// `DELETE /v1/sessions/{id}` so deleted sessions' outputs can never linger
+    /// in cross-session speculative drafting). Returns count of purged scopes.
+    pub(crate) fn purge_fleet_corpus_for_salt(&mut self, salt: Option<CacheSalt>) -> usize {
+        let before = self.fleet_corpora.len();
+        self.fleet_corpora
+            .retain(|(_, entry_salt, _)| *entry_salt != salt);
+        before.saturating_sub(self.fleet_corpora.len())
+    }
+
+    /// Live host heap bytes owned by tenant-scoped [`FleetCorpusSa`] windows.
+    #[inline]
+    pub(crate) fn fleet_corpus_bytes(&self) -> usize {
+        self.fleet_corpora
+            .iter()
+            .map(|(_, _, corpus)| corpus.heap_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn fleet_corpus_scope_count(&self) -> usize {
+        self.fleet_corpora.len()
     }
 
     #[cfg(test)]
@@ -666,8 +870,28 @@ impl LaneSuffixTable {
     /// or Turn-2+ hits and seed only the `[prefix_len - 64 ..]` delta tail;
     /// prompts exceeding `max_window_tokens` additionally retain their shared
     /// `[0..32k]` head prefix via `Arc` (`0 B` extra per-lane RAM).
+    /// Unscoped entry point fails closed (`fleet_scope = None`) so callers that
+    /// have not proved `(auth_token, cache_salt)` tenant isolation can never
+    /// accidentally read or pollute a shared corpus scope.
     pub(crate) fn seed_prompt(&mut self, slot: usize, generation: u64, prompt_tokens: &[u32]) {
+        self.seed_prompt_with_scope(slot, generation, prompt_tokens, None);
+    }
+
+    /// Initialize or reset `slot` for a new request `generation` with its
+    /// committed prompt tokens and tenant-isolated [`FleetCorpusSa`] scope.
+    pub(crate) fn seed_prompt_with_scope(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        prompt_tokens: &[u32],
+        fleet_scope: Option<u64>,
+    ) {
         self.ensure_capacity(slot);
+        let eff_scope = if self.fleet_corpus_enabled {
+            fleet_scope
+        } else {
+            None
+        };
         let (window, window_start) =
             Self::aligned_prompt_window_with_start(prompt_tokens, self.max_window_tokens);
         let head_prefix = if window_start > 0 {
@@ -687,7 +911,13 @@ impl LaneSuffixTable {
                 entry.generation = generation;
                 entry.shared_prefix = shared_prefix;
                 entry.head_prefix = head_prefix;
-                entry.sam.clear();
+                entry.fleet_scope = eff_scope;
+                let retain_bytes = SLOT_SAM_MAX_RETAIN_BYTES.max(
+                    local_seed
+                        .len()
+                        .saturating_mul(SLOT_SAM_RESEED_RETAIN_BYTES_PER_TOKEN),
+                );
+                entry.sam.clear_and_shrink_if_oversized(retain_bytes);
                 entry.sam.extend_slice(local_seed);
                 entry.hazard.reset();
                 entry.residual.reset();
@@ -697,6 +927,7 @@ impl LaneSuffixTable {
                     generation,
                     shared_prefix,
                     head_prefix,
+                    fleet_scope: eff_scope,
                     sam: PromptSelfSuffixAutomaton::from_prompt(local_seed, self.max_window_tokens),
                     hazard: SuffixHazardEstimator::new(0.80, 4.0, self.sa_prior_hazard),
                     residual: LaneHazardResidual::default(),
@@ -913,20 +1144,41 @@ impl LaneSuffixTable {
         }
     }
 
-    /// Clear `slot` when a request departs (retaining allocated backing buffers
-    /// inside `entry.sam` for zero-malloc reuse and releasing its shared-prefix
-    /// `Arc` reference immediately).
+    /// Clear `slot` when a request departs, releasing its shared-prefix `Arc`
+    /// references immediately and shrinking oversized (`> SLOT_SAM_MAX_RETAIN_BYTES`)
+    /// per-slot SAM buffers while keeping steady small-delta buffers for
+    /// zero-malloc reuse.
     pub(crate) fn release_slot(&mut self, slot: usize, generation: u64) {
         if let Some(Some(entry)) = self.entries.get_mut(slot) {
             if entry.generation == generation {
                 entry.generation = u64::MAX;
                 entry.shared_prefix = None;
                 entry.head_prefix = None;
-                entry.sam.clear();
+                entry.fleet_scope = None;
+                entry
+                    .sam
+                    .clear_and_shrink_if_oversized(SLOT_SAM_MAX_RETAIN_BYTES);
                 entry.hazard.reset();
                 entry.residual.reset();
             }
         }
+    }
+
+    /// Tracked host bytes owned by this rank's [`SharedPrefixSaCache`].
+    #[inline]
+    pub(crate) fn prefix_cache_bytes(&self) -> usize {
+        self.prefix_cache.total_bytes()
+    }
+
+    /// Live heap bytes owned by mutable per-slot `SlotSuffixEntry::sam`
+    /// buffers across all slots in this rank's table.
+    #[inline]
+    pub(crate) fn slot_table_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .map(|entry| entry.sam.heap_bytes())
+            .sum()
     }
 
     /// Append committed tokens to an already-seeded `(slot, generation)` entry
@@ -998,35 +1250,43 @@ impl LaneSuffixTable {
         mut ext: InlineSuffixExtension,
         source: BatchSaSource,
         regime: SaHazardRegime,
-    ) -> (InlineSuffixExtension, f64, f64) {
-        match source {
-            BatchSaSource::Local => {}
+    ) -> (InlineSuffixExtension, f64, f64, SaHazardRegime) {
+        let eff_regime = match source {
+            BatchSaSource::Local => regime,
             BatchSaSource::SharedPrefix => {
                 let local_extra =
                     u32::try_from(entry.sam.len().saturating_sub(SHARED_PREFIX_OVERLAP_TOKENS))
                         .unwrap_or(u32::MAX);
                 ext.recency_distance = ext.recency_distance.saturating_add(local_extra);
+                regime
             }
             BatchSaSource::HeadPrefix => {
                 // Early `[0..32k]` prompt head sits strictly before the active
                 // tail window (`window_start >= 512` / `64k`), never inside
                 // immediate recency (`<= 256` tokens).
                 ext.recency_distance = u32::MAX;
+                regime
             }
-        }
+            BatchSaSource::FleetCorpus => {
+                // Cross-session corpus hits sit outside the lane's own context
+                // and calibrate strictly under `SaHazardRegime::FleetCorpus`.
+                ext.recency_distance = u32::MAX;
+                SaHazardRegime::FleetCorpus
+            }
+        };
         let near_recency = ext.recency_distance <= SA_IMMEDIATE_RECENCY_TOKENS;
         let rec_mult = self
             .match_len_hazards
-            .recency_multiplier(regime, near_recency);
+            .recency_multiplier(eff_regime, near_recency);
         let cons_bucket = (self.match_len_hazards.consistent_hazard_for_regime(
-            regime,
+            eff_regime,
             usize::from(ext.match_len),
             ext.agree_len,
         ) * rec_mult)
             .clamp(HAZARD_MIN, HAZARD_MAX);
         let div_bucket = (self
             .match_len_hazards
-            .diverged_hazard_for_regime_with_agree(regime, ext.agree_len)
+            .diverged_hazard_for_regime_with_agree(eff_regime, ext.agree_len)
             * rec_mult)
             .clamp(HAZARD_MIN, HAZARD_MAX);
         let h_cons = entry
@@ -1038,18 +1298,13 @@ impl LaneSuffixTable {
             .combined_hazard(div_bucket)
             .clamp(HAZARD_MIN, HAZARD_MAX)
             .min(h_cons);
-        (ext, h_cons, h_div)
+        (ext, h_cons, h_div, eff_regime)
     }
 
     /// Zero-allocation multi-source strictly causal SA tail query across
-    /// `local_sa`, optional `shared_prefix`, and optional `[0..32k]` `head_prefix`
-    /// with repeated consistent-bigram fallback (`match_len == 2 && agree_len >= 1`),
-    /// returning `(InlineSuffixExtension, h_consistent, h_diverged)`.
-    ///
-    /// Positions `0..ext.agree_len` are priced with `h_consistent` (matching
-    /// the `(regime, match_len)` bucket), while post-divergence positions
-    /// `ext.agree_len..` (where the two most recent occurrences branched) are
-    /// priced with `h_diverged <= h_consistent`.
+    /// `local_sa`, optional `shared_prefix`, optional `[0..32k]` `head_prefix`,
+    /// and optional tenant-scoped `fleet_corpus`, returning
+    /// `(InlineSuffixExtension, h_consistent, h_diverged)`.
     #[inline]
     pub(crate) fn query_candidate_with_hazards_in_regime(
         &self,
@@ -1060,6 +1315,31 @@ impl LaneSuffixTable {
         min_match_len: usize,
         regime: SaHazardRegime,
     ) -> Option<(InlineSuffixExtension, f64, f64)> {
+        let (ext, h_cons, h_div, _) = self.query_candidate_with_hazards_and_regime_in_regime(
+            slot,
+            generation,
+            dspark_drafts,
+            max_ext,
+            min_match_len,
+            regime,
+        )?;
+        Some((ext, h_cons, h_div))
+    }
+
+    /// Variant of [`Self::query_candidate_with_hazards_in_regime`] that also
+    /// returns the effective [`SaHazardRegime`] used to price the winning
+    /// source (`SaHazardRegime::FleetCorpus` when the cross-session corpus won)
+    /// so post-commit calibration attributes outcomes to the exact regime.
+    #[inline]
+    pub(crate) fn query_candidate_with_hazards_and_regime_in_regime(
+        &self,
+        slot: usize,
+        generation: u64,
+        dspark_drafts: &[u32],
+        max_ext: usize,
+        min_match_len: usize,
+        regime: SaHazardRegime,
+    ) -> Option<(InlineSuffixExtension, f64, f64, SaHazardRegime)> {
         if max_ext == 0 || dspark_drafts.is_empty() {
             return None;
         }
@@ -1067,10 +1347,11 @@ impl LaneSuffixTable {
         if entry.generation != generation {
             return None;
         }
-        let (ext, source) = query_multi_source_after_dspark_inline_consistent(
+        let (ext, source) = query_multi_source_with_corpus_inline_consistent(
             &entry.sam,
             entry.shared_prefix.as_deref(),
             entry.head_prefix.as_deref(),
+            self.fleet_corpus_for_scope(entry.fleet_scope),
             dspark_drafts,
             max_ext,
             min_match_len,
@@ -1109,6 +1390,54 @@ impl LaneSuffixTable {
         }
         const SMALL_TILE: usize = 32;
         if n <= SMALL_TILE {
+            let mut full = [None; SMALL_TILE];
+            self.query_batch_tile::<SMALL_TILE>(lanes, &mut full[..n]);
+            for (dst, src) in out[..n].iter_mut().zip(&full[..n]) {
+                *dst = src.map(|(e, c, d, _)| (e, c, d));
+            }
+        } else {
+            let mut full = [None; INLINE_HYBRID_LANES];
+            let mut offset = 0usize;
+            while offset < n {
+                let chunk = (n - offset).min(INLINE_HYBRID_LANES);
+                self.query_batch_tile::<INLINE_HYBRID_LANES>(
+                    &lanes[offset..offset + chunk],
+                    &mut full[..chunk],
+                );
+                for (dst, src) in out[offset..offset + chunk].iter_mut().zip(&full[..chunk]) {
+                    *dst = src.map(|(e, c, d, _)| (e, c, d));
+                }
+                offset += chunk;
+            }
+        }
+    }
+
+    /// Batched multi-source SA tail query returning each lane's effective
+    /// [`SaHazardRegime`] alongside `(extension, h_consistent, h_diverged)`.
+    pub(crate) fn query_batch_with_hazards_and_regime_in_regime(
+        &self,
+        lanes: &[BatchSaLaneQuery<'_>],
+        out: &mut [Option<(InlineSuffixExtension, f64, f64, SaHazardRegime)>],
+    ) {
+        let n = lanes.len();
+        debug_assert!(out.len() >= n);
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            let l = lanes[0];
+            out[0] = self.query_candidate_with_hazards_and_regime_in_regime(
+                l.slot,
+                l.generation,
+                l.dspark_drafts,
+                l.max_ext,
+                l.min_match_len,
+                l.regime,
+            );
+            return;
+        }
+        const SMALL_TILE: usize = 32;
+        if n <= SMALL_TILE {
             self.query_batch_tile::<SMALL_TILE>(lanes, &mut out[..n]);
         } else {
             let mut offset = 0usize;
@@ -1126,7 +1455,7 @@ impl LaneSuffixTable {
     fn query_batch_tile<const CAP: usize>(
         &self,
         lanes: &[BatchSaLaneQuery<'_>],
-        out: &mut [Option<(InlineSuffixExtension, f64, f64)>],
+        out: &mut [Option<(InlineSuffixExtension, f64, f64, SaHazardRegime)>],
     ) {
         let n = lanes.len();
         debug_assert!(n <= CAP);
@@ -1148,6 +1477,7 @@ impl LaneSuffixTable {
             local: seed_sam,
             shared: None,
             head: None,
+            corpus: None,
             dspark_drafts: &[],
             max_ext: 0,
             min_match_len: 1,
@@ -1168,6 +1498,7 @@ impl LaneSuffixTable {
                 local: &entry.sam,
                 shared: entry.shared_prefix.as_deref(),
                 head: entry.head_prefix.as_deref(),
+                corpus: self.fleet_corpus_for_scope(entry.fleet_scope),
                 dspark_drafts: l.dspark_drafts,
                 max_ext: l.max_ext,
                 min_match_len: l.min_match_len,
@@ -3162,6 +3493,94 @@ mod tests {
         assert!(
             (table.match_len_hazard_in_regime(SaHazardRegime::Prose, 5) - prose_before).abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn lane_suffix_table_shrinks_oversized_slot_on_release_and_small_reseed_and_tracks_bytes() {
+        let mut table = LaneSuffixTable::new(4, HybridSpecConfig::default());
+        assert_eq!(table.prefix_cache_bytes(), 0);
+        assert_eq!(table.slot_table_bytes(), 0);
+
+        // Seed a shared 2,048-token prefix in slot 0 so `prefix_cache` holds it,
+        // then simulate a long unshared tail (`24k` unique tokens) on slot 1 that
+        // hits only the 2,048-token prefix -> slot 1's mutable `entry.sam` spikes
+        // well past `SLOT_SAM_MAX_RETAIN_BYTES` (2 MiB).
+        let base: Vec<u32> = (0..2_048u32).map(|i| i + 100).collect();
+        table.seed_prompt(0, 1, &base);
+        let cache_bytes_after_base = table.prefix_cache_bytes();
+        assert!(cache_bytes_after_base > 0);
+
+        let mut spike_prompt = base.clone();
+        spike_prompt.extend((0..32_000u32).map(|i| (i.wrapping_mul(2654435761) >> 18) + 50_000));
+        table.seed_prompt(1, 2, &spike_prompt);
+        let slot1_peak = table.entries[1]
+            .as_ref()
+            .expect("slot 1 populated")
+            .sam
+            .heap_bytes();
+        assert!(
+            slot1_peak > SLOT_SAM_MAX_RETAIN_BYTES,
+            "expected slot 1 SAM spike > 2 MiB, got {slot1_peak}"
+        );
+        assert!(table.slot_table_bytes() >= slot1_peak);
+
+        // 1. Small-delta reseed on slot 1 (hits shared `base` with tiny delta)
+        //    shrinks the oversized slot SAM immediately.
+        let mut small_follow = base.clone();
+        small_follow.extend_from_slice(&[7, 8, 9, 10]);
+        table.seed_prompt(1, 3, &small_follow);
+        let slot1_after_reseed = table.entries[1]
+            .as_ref()
+            .expect("slot 1 populated")
+            .sam
+            .heap_bytes();
+        assert!(
+            slot1_after_reseed < 256 * 1024,
+            "small-delta reseed must shrink oversized slot SAM, got {slot1_after_reseed}"
+        );
+
+        // 2. Medium-delta reseed (`10k` tokens > old `8k` cliff) after a huge
+        //    `100k`-token spike must still shrink proportionally instead of
+        //    ratcheting the slot to its prior spike capacity (re `rv11483`).
+        let mut huge_spike = base.clone();
+        huge_spike.extend((0..100_000u32).map(|i| (i.wrapping_mul(2654435761) >> 16) + 90_000));
+        table.seed_prompt(1, 4, &huge_spike);
+        let huge_peak = table.entries[1].as_ref().unwrap().sam.heap_bytes();
+        assert!(
+            huge_peak > 6 * 1024 * 1024,
+            "expected 100k-token spike > 6 MiB, got {huge_peak}"
+        );
+        let mut medium_follow = base.clone();
+        medium_follow.extend((0..10_000u32).map(|i| (i.wrapping_mul(1103515245) >> 18) + 70_000));
+        table.seed_prompt(1, 5, &medium_follow);
+        let medium_after = table.entries[1].as_ref().unwrap().sam.heap_bytes();
+        assert!(
+            medium_after < huge_peak / 2,
+            "10k-token reseed must shrink prior 100k spike (before={huge_peak}, after={medium_after})"
+        );
+
+        // 3. Re-spike slot 1 with a distinct unshared tail, then release_slot:
+        //    drops shared Arcs AND shrinks the oversized slot SAM back down.
+        let mut spike_prompt_2 = base.clone();
+        spike_prompt_2.extend((0..32_000u32).map(|i| (i.wrapping_mul(1664525) >> 18) + 110_000));
+        table.seed_prompt(1, 6, &spike_prompt_2);
+        assert!(table.entries[1].as_ref().unwrap().sam.heap_bytes() > SLOT_SAM_MAX_RETAIN_BYTES);
+        assert!(table.entries[1].as_ref().unwrap().shared_prefix.is_some());
+
+        // Mismatched generation must be ignored.
+        table.release_slot(1, 999);
+        assert!(table.entries[1].as_ref().unwrap().shared_prefix.is_some());
+
+        // Matching generation releases Arcs and shrinks oversized buffer.
+        table.release_slot(1, 6);
+        let slot1 = table.entries[1].as_ref().expect("slot 1 entry retained");
+        assert!(slot1.shared_prefix.is_none());
+        assert!(slot1.head_prefix.is_none());
+        assert!(
+            slot1.sam.heap_bytes() < 4_096,
+            "release_slot must shrink oversized SAM, got {}",
+            slot1.sam.heap_bytes()
         );
     }
 }

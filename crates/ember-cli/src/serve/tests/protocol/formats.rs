@@ -754,12 +754,7 @@ fn legacy_grammar_call_ids_fit_hosted_history_without_changing_the_response_id()
 #[test]
 fn tools_are_advertised_only_with_a_grammar_boot_and_an_imstart_template() {
     use ember_core::chat::ChatFormat;
-    for format in [
-        ChatFormat::ImStart,
-        ChatFormat::Gemma,
-        ChatFormat::Mistral,
-        ChatFormat::Gemma4,
-    ] {
+    for format in [ChatFormat::ImStart, ChatFormat::Gemma4] {
         assert_eq!(
             advertises_tools(true, false, true, format, false),
             format == ChatFormat::ImStart,

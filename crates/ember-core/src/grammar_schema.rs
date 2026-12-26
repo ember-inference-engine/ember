@@ -51,7 +51,9 @@ use serde_json::Value;
 
 mod exact_bounds;
 mod simd;
-pub use exact_bounds::validate_raw_request_schema_bounds;
+pub use exact_bounds::{
+    validate_raw_continuation_fork_schema_bounds, validate_raw_request_schema_bounds,
+};
 
 /// The largest canonical schema this crate will hand to the grammar compiler.
 ///

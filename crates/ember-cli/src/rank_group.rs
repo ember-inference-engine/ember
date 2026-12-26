@@ -36,6 +36,7 @@ pub(crate) mod dp_ep_prefill;
 pub(crate) mod duration_cache;
 mod duration_staging;
 mod split_grammar;
+mod stall_slicer_wiring;
 
 use self::duration_staging::PendingDurationSlot;
 
@@ -48,8 +49,9 @@ use dp_ep_decode::{decide_dp_ep_decode_step, DecodeTurn};
 #[cfg(test)]
 use dp_ep_prefill::ep_single_strip;
 use dp_ep_prefill::{
-    should_accept_coexec_prefill, try_decide_coexec_packed_prefill, try_decide_coexec_prefill,
-    try_decide_hetero_packed_prefill, try_decide_hetero_prefill, EpStripPolicy,
+    should_accept_coexec_prefill, try_decide_coexec_packed_prefill,
+    try_decide_coexec_prefill_with_stall, try_decide_hetero_packed_prefill,
+    try_decide_hetero_prefill, EpStripPolicy,
 };
 
 static INSTALLED: OnceLock<Arc<RankWorld>> = OnceLock::new();
@@ -430,6 +432,10 @@ pub(crate) struct DpEpGraphDurationTracker {
     hetero_entries: std::collections::HashMap<String, (u64, u64)>,
     live_observations: u64,
     coexec_ctx_ema: dp_ep_prefill::CoexecContextEmaTable,
+    stall_slicer: crate::prefill_policy::stall_slicer::StallBoundedPrefillSlicer,
+    stall_yield_streak: u32,
+    last_wave_stall_meta: Option<stall_slicer_wiring::WaveStallMeta>,
+    last_observed_stall_step: Option<(u64, u64)>,
     /// Optional cache-line-padded per-rank lock-free duration staging slots
     /// owned by [`RankWorld`] and drained before any tracker read/mutation.
     staged_durations: Option<Arc<[PendingDurationSlot]>>,
@@ -514,133 +520,6 @@ impl DpEpGraphDurationTracker {
             .map(|&(ema, _)| ema.round().max(1.0) as u64)
             .filter(|&v| v > 0)
     }
-
-    pub(crate) fn record_coexec_context(
-        &mut self,
-        graph: &str,
-        kv_context_tokens: usize,
-        run_tokens: usize,
-        us: u64,
-        sibling_decode_us: Option<u64>,
-    ) {
-        self.record(graph, us, false);
-        self.coexec_ctx_ema
-            .record(graph, kv_context_tokens, run_tokens, us, sibling_decode_us);
-    }
-
-    pub(crate) fn coexec_duration_us(&self, graph: &str, kv_context_tokens: usize) -> Option<u64> {
-        self.coexec_ctx_ema
-            .lookup_us_or_lower(graph, kv_context_tokens)
-            .or_else(|| self.duration_us(graph))
-    }
-
-    pub(super) fn coexec_ctx_snapshot(&self) -> dp_ep_prefill::CoexecContextTable<u64> {
-        self.coexec_ctx_ema.snapshot()
-    }
-
-    /// Snapshot all non-expired graph duration entries in deterministic
-    /// graph-name order for persistence by [`duration_cache::save_duration_cache`].
-    ///
-    /// Both `homog_ema_us` and `hetero_min_us` carry their own per-observation
-    /// timestamps (stamped when observed, never re-dated at shutdown) and are
-    /// independently pruned once past `ttl_secs` or forward clock skew.
-    pub(crate) fn export_cached_entries(
-        &self,
-        now_secs: u64,
-        ttl_secs: u64,
-    ) -> Vec<duration_cache::CachedGraphDuration> {
-        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for k in self.homog_entries.keys() {
-            names.insert(k.as_str());
-        }
-        for k in self.hetero_entries.keys() {
-            names.insert(k.as_str());
-        }
-        names
-            .into_iter()
-            .filter_map(|graph| {
-                let (homog_ema_us, homog_observed_at_secs) = self
-                    .homog_entries
-                    .get(graph)
-                    .copied()
-                    .filter(|&(v, ts)| {
-                        v.is_finite()
-                            && v > 0.0
-                            && duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
-                    })
-                    .map_or((None, None), |(v, ts)| {
-                        (Some(v.round().max(1.0) as u64), Some(ts))
-                    });
-                let (hetero_min_us, hetero_observed_at_secs) = self
-                    .hetero_entries
-                    .get(graph)
-                    .copied()
-                    .filter(|&(v, ts)| {
-                        v > 0 && duration_cache::is_fresh_timestamp(ts, now_secs, ttl_secs)
-                    })
-                    .map_or((None, None), |(v, ts)| (Some(v), Some(ts)));
-                // Conservative combined timestamp for legacy v1 readers.
-                let observed_at_secs = match (homog_observed_at_secs, hetero_observed_at_secs) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                };
-                (homog_ema_us.is_some() || hetero_min_us.is_some()).then(|| {
-                    duration_cache::CachedGraphDuration {
-                        graph: graph.to_owned(),
-                        homog_ema_us,
-                        hetero_min_us,
-                        observed_at_secs,
-                        homog_observed_at_secs,
-                        hetero_observed_at_secs,
-                    }
-                })
-            })
-            .collect()
-    }
-
-    /// Seed missing graph duration entries from a verified on-disk cache without
-    /// overwriting any fresher live in-process measurement. Returns the count of
-    /// graphs that gained at least one seeded timing.
-    pub(crate) fn import_cached_entries(
-        &mut self,
-        entries: &[duration_cache::CachedGraphDuration],
-        fallback_saved_at_secs: u64,
-    ) -> usize {
-        let mut seeded = 0usize;
-        for entry in entries {
-            if entry.graph.is_empty() {
-                continue;
-            }
-            let mut updated = false;
-            if let Some(homog) = entry.homog_ema_us.filter(|&v| v > 0) {
-                if !self.homog_entries.contains_key(&entry.graph) {
-                    let ts = entry
-                        .homog_observed_at_secs
-                        .or(entry.observed_at_secs)
-                        .unwrap_or(fallback_saved_at_secs);
-                    self.homog_entries
-                        .insert(entry.graph.clone(), (homog as f64, ts));
-                    updated = true;
-                }
-            }
-            if let Some(hetero) = entry.hetero_min_us.filter(|&v| v > 0) {
-                if !self.hetero_entries.contains_key(&entry.graph) {
-                    let ts = entry
-                        .hetero_observed_at_secs
-                        .or(entry.observed_at_secs)
-                        .unwrap_or(fallback_saved_at_secs);
-                    self.hetero_entries
-                        .insert(entry.graph.clone(), (hetero, ts));
-                    updated = true;
-                }
-            }
-            if updated {
-                seeded += 1;
-            }
-        }
-        seeded
-    }
 }
 
 /// Per-rank action executed inside a heterogeneous [`DpEpStepKind::HeteroMain`]
@@ -695,6 +574,11 @@ pub(crate) struct DpEpRankStepReport {
     /// to `prefill_candidates`. Empty when wait tracking is unused, in which
     /// case every candidate has wait `0`.
     pub(crate) prefill_candidate_waits: Vec<u32>,
+    /// Compact bitmask aligned 1:1 with `prefill_candidates`: bit `i` (`i < 64`)
+    /// is set iff candidate `i` serves at least one ready native
+    /// `RequestPriority::Interactive` lane (`0` when no interactive prefill is
+    /// present).
+    pub(crate) prefill_candidate_interactive_mask: u64,
     /// First pending native row on an auto-packed owner. It may join a
     /// peer's winning homogeneous single graph, but cannot nominate one.
     pub(crate) packed_owner_native: Option<(String, usize)>,
@@ -706,6 +590,10 @@ pub(crate) struct DpEpRankStepReport {
     /// `packed_prefill` and `packed_prefill_candidates` (`0` when absent or
     /// untracked).
     pub(crate) packed_prefill_max_wait: u32,
+    /// Compact bitmask over packed prefill offers: bit `0` is set iff
+    /// `packed_prefill` contains a ready `RequestPriority::Interactive` lane;
+    /// bit `i + 1` (`i < 63`) is set iff `packed_prefill_candidates[i]` does.
+    pub(crate) packed_prefill_interactive_mask: u64,
     /// All declared packed prefill graphs for which this rank has `>= 1`
     /// packable lane ready so sibling ranks can piggyback on another rank's
     /// triggered packed prefill collective instead of running zero-live.
@@ -843,6 +731,10 @@ pub(crate) struct DpEpRankStepReport {
     /// Per-candidate post-chunk KV context length (`prompt_end`) aligned 1:1
     /// with `coexec_prefill_candidates` for context-aware ITL pacing.
     pub(crate) coexec_prefill_candidate_kv_contexts: Vec<usize>,
+    /// Compact bitmask aligned 1:1 with `coexec_prefill_candidates`: bit `i`
+    /// (`i < 64`) is set iff candidate `i` serves at least one ready
+    /// `RequestPriority::Interactive` lane.
+    pub(crate) coexec_prefill_candidate_interactive_mask: u64,
     /// Minimum even local token count at which prefill graphs execute two EP
     /// strips per MoE layer (`0` = disabled), stamped by
     /// [`RankWorld::dp_ep_agree_step`] from `world.parallelism()`.
@@ -869,6 +761,7 @@ pub(crate) struct DpEpRankStepReport {
     pub(crate) cp_prefill_max_tokens: usize,
     /// Signed bitmask of supported CP group sizes (`CP_GROUP_BIT_2` / `CP_GROUP_BIT_4`).
     pub(crate) cp_group_sizes_mask: u8,
+    pub(crate) qos_flags: u8,
     /// Signed Zig-Zag half-chunk reversal flag (`true` by default when CP is enabled).
     pub(crate) cp_prefill_zigzag: bool,
     /// Non-terminal `CP4-EP4` prefill candidates (`cp4_prefill{T}[-no-mtp]`).
@@ -1449,6 +1342,21 @@ fn decide_dp_ep_prefill_step(
         }
     }
     let strip_policy = EpStripPolicy::from_reports(reports);
+    let stall_decision = stall_slicer_wiring::evaluate_fleet_stall_slice(reports, strip_policy);
+    if stall_decision.is_some_and(|d| {
+        d.reason == crate::prefill_policy::stall_slicer::StallSliceReason::YieldToInteractiveDecode
+    }) {
+        if let Some(decode) = decide_dp_ep_decode_step(
+            reports,
+            generation,
+            world_step,
+            DecodeTurn::FleetDue,
+            policy.as_deref_mut(),
+        ) {
+            stall_slicer_wiring::note_stall_yield(reports);
+            return Some(decode);
+        }
+    }
     let any_hetero_budget = hetero_cap > 0 || strip_policy.ep_tbo_hetero_recv_tokens > 0;
     let mut elected = crate::dp_ep_schedule::elect_dp_ep_prefill(
         reports,
@@ -1601,13 +1509,14 @@ fn decide_dp_ep_prefill_step(
         if has_zero_live_decode_sibling {
             let coexec_candidate = match &elected {
                 crate::dp_ep_schedule::ElectedDpEpPrefill::Single { .. } => {
-                    try_decide_coexec_prefill(
+                    try_decide_coexec_prefill_with_stall(
                         reports,
                         enc_live,
                         generation,
                         world_step,
                         hetero_cap,
                         strip_policy,
+                        stall_decision,
                     )
                 }
                 crate::dp_ep_schedule::ElectedDpEpPrefill::Packed { .. } => {
@@ -1632,7 +1541,18 @@ fn decide_dp_ep_prefill_step(
                     strip_policy.ep_ping_pong,
                 );
                 let accept_coexec = coexec_upgraded.as_ref().is_some_and(|d| {
-                    should_accept_coexec_prefill(reports, enc_live, d, strip_policy)
+                    let stall_bounded_qos = stall_slicer_wiring::should_force_accept_stall_coexec(
+                        &elected,
+                        d,
+                        stall_decision,
+                    );
+                    should_accept_coexec_prefill(
+                        reports,
+                        enc_live,
+                        d,
+                        strip_policy,
+                        stall_bounded_qos,
+                    )
                 });
                 if accept_coexec {
                     elected = coexec_elected;
@@ -1676,7 +1596,7 @@ fn decide_dp_ep_prefill_step(
         {
             // `DP2-CP2` (`cp2_prefill{4096,8192}`) may execute on a decode-free
             // pair while the sibling pair holds parked active decoders. Enforce
-            // continuous prefill-vs-decode deferral (`#2516 c141094`) so heavy
+            // continuous prefill-vs-decode deferral so heavy
             // CP prefill chunks cannot starve sibling decoders across a whole
             // cold prompt.
             let defer_cp = reports
@@ -1688,14 +1608,23 @@ fn decide_dp_ep_prefill_step(
                         &elected,
                         hetero.as_ref(),
                     ));
-            if defer_cp {
+            if defer_cp
+                || stall_slicer_wiring::should_yield_oversized_prefill_for_interactive(
+                    reports,
+                    &cp_decision,
+                    stall_decision,
+                )
+            {
                 if let Some(decode) = decide_dp_ep_decode_step(
                     reports,
                     generation,
                     world_step,
                     DecodeTurn::FleetDue,
-                    policy,
+                    policy.as_deref_mut(),
                 ) {
+                    if !defer_cp {
+                        stall_slicer_wiring::note_stall_yield(reports);
+                    }
                     return Some(decode);
                 }
             }
@@ -1709,13 +1638,29 @@ fn decide_dp_ep_prefill_step(
                 generation,
                 world_step,
                 DecodeTurn::FleetDue,
-                policy,
+                policy.as_deref_mut(),
             ) {
                 return Some(decode);
             }
         }
-        if hetero.is_some() {
-            return hetero;
+        if let Some(h) = hetero {
+            if stall_slicer_wiring::should_yield_oversized_prefill_for_interactive(
+                reports,
+                &h,
+                stall_decision,
+            ) {
+                if let Some(decode) = decide_dp_ep_decode_step(
+                    reports,
+                    generation,
+                    world_step,
+                    DecodeTurn::FleetDue,
+                    policy.as_deref_mut(),
+                ) {
+                    stall_slicer_wiring::note_stall_yield(reports);
+                    return Some(decode);
+                }
+            }
+            return Some(h);
         }
     } else if crate::dp_ep_schedule::should_defer_continuous_prefill_elected(
         reports, &elected, hetero_cap,
@@ -1735,7 +1680,7 @@ fn decide_dp_ep_prefill_step(
     };
     let active_ranks = local_live_tokens.iter().map(|&t| t > 0).collect();
     let fingerprint = dp_ep_step_fingerprint(tag, world_step, &graph, &local_live_tokens);
-    Some(DpEpStepDecision {
+    let decision = DpEpStepDecision {
         kind,
         generation,
         world_step,
@@ -1749,7 +1694,24 @@ fn decide_dp_ep_prefill_step(
         fleet_live_lanes: 0,
         hetero_split: None,
         cp_prefill: None,
-    })
+    };
+    if stall_slicer_wiring::should_yield_oversized_prefill_for_interactive(
+        reports,
+        &decision,
+        stall_decision,
+    ) {
+        if let Some(decode) = decide_dp_ep_decode_step(
+            reports,
+            generation,
+            world_step,
+            DecodeTurn::FleetDue,
+            policy,
+        ) {
+            stall_slicer_wiring::note_stall_yield(reports);
+            return Some(decode);
+        }
+    }
+    Some(decision)
 }
 
 pub(crate) fn decide_dp_ep_step(reports: &[DpEpRankStepReport]) -> DpEpStepDecision {
@@ -1761,6 +1723,7 @@ pub(crate) fn decide_dp_ep_step(reports: &[DpEpRankStepReport]) -> DpEpStepDecis
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.drain_staged();
+        guard.drain_staged_stall();
     }
     let mut policy_guard = reports
         .iter()
@@ -1801,6 +1764,7 @@ pub(crate) fn decide_dp_ep_step(reports: &[DpEpRankStepReport]) -> DpEpStepDecis
                     .map(|r| r.spec_lanes.saturating_add(r.decode_lanes))
                     .sum();
             }
+            stall_slicer_wiring::note_wave_decision(reports, &decision);
             return decision;
         }
     }
@@ -1812,6 +1776,7 @@ pub(crate) fn decide_dp_ep_step(reports: &[DpEpRankStepReport]) -> DpEpStepDecis
         DecodeTurn::NoPrefill,
         policy_guard.as_deref_mut(),
     ) {
+        stall_slicer_wiring::note_wave_decision(reports, &decode);
         return decode;
     }
     drop(policy_guard);
@@ -4101,26 +4066,6 @@ impl RankWorld {
             }
         }
         self.record_dp_ep_graph_duration_us(graph, us, homogeneous);
-    }
-
-    /// Record a context-bucketed `coexec_prefill` execution duration (`Refs #2516`).
-    pub(crate) fn record_dp_ep_coexec_duration_us(
-        &self,
-        graph: &str,
-        kv_context_tokens: usize,
-        run_tokens: usize,
-        us: u64,
-        sibling_decode_us: Option<u64>,
-    ) {
-        if us == 0 || graph.is_empty() {
-            return;
-        }
-        let mut tracker = self
-            .dp_ep_graph_durations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.drain_staged();
-        tracker.record_coexec_context(graph, kv_context_tokens, run_tokens, us, sibling_decode_us);
     }
 
     /// Look up the standalone homogeneous EMA duration in microseconds for `graph`.

@@ -50,6 +50,9 @@ pub(crate) fn messages_plan_stamped(
     if let Err(message) = parse_prefix_requirement_json(body) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_priority_json(body) {
+        return Err(ProtocolError::bad_request(message));
+    }
     let (mut canonical, stop_sequences) =
         protocols::parse_messages_to_chat_body(body, true, deepseek_surface)?;
     let (id, _) = stamp.request_id("msg");
@@ -57,6 +60,7 @@ pub(crate) fn messages_plan_stamped(
     TestControls::carry(body, &mut canonical);
     carry_cache_salt(body, &mut canonical);
     carry_prefix_requirement(body, &mut canonical);
+    carry_priority(body, &mut canonical);
     Ok((canonical, plan))
 }
 
@@ -492,9 +496,13 @@ pub(crate) fn responses_chat_body(
     if let Err(message) = parse_prefix_requirement_json(original) {
         return Err(ProtocolError::bad_request(message));
     }
+    if let Err(message) = parse_priority_json(original) {
+        return Err(ProtocolError::bad_request(message));
+    }
     TestControls::carry(original, &mut body);
     carry_cache_salt(original, &mut body);
     carry_prefix_requirement(original, &mut body);
+    carry_priority(original, &mut body);
     let plan = ResponsesPlan {
         id: new_responses_id(stamp),
         created_at: responses_now(stamp),
@@ -655,6 +663,7 @@ pub(super) struct ResponsesFastControls<'a> {
     pub(super) raw_cache_salt: Option<&'a serde_json::Value>,
     pub(super) raw_require_exact_prefix: Option<&'a serde_json::Value>,
     pub(super) raw_min_cached_tokens: Option<&'a serde_json::Value>,
+    pub(super) raw_priority: Option<&'a serde_json::Value>,
     pub(super) sampling: [Option<&'a serde_json::Value>; 10],
 }
 
@@ -681,6 +690,7 @@ pub(super) fn parse_responses_fast_controls(
     let mut raw_cache_salt: Option<&Value> = None;
     let mut raw_require_exact_prefix: Option<&Value> = None;
     let mut raw_min_cached_tokens: Option<&Value> = None;
+    let mut raw_priority: Option<&Value> = None;
     let mut sampling: [Option<&Value>; 10] = [None; 10];
 
     for (k, v) in object {
@@ -722,6 +732,15 @@ pub(super) fn parse_responses_fast_controls(
                     return None;
                 }
                 raw_min_cached_tokens = Some(v);
+            }
+            "priority" => {
+                if !v.is_null() {
+                    let s = v.as_str()?;
+                    if qos::parse_priority_str(s).is_err() {
+                        return None;
+                    }
+                }
+                raw_priority = Some(v);
             }
             "prompt"
             | "max_tokens"
@@ -841,6 +860,7 @@ pub(super) fn parse_responses_fast_controls(
         raw_cache_salt,
         raw_require_exact_prefix,
         raw_min_cached_tokens,
+        raw_priority,
         sampling,
     })
 }
@@ -1160,6 +1180,9 @@ pub(super) fn build_responses_chat_and_plan(
     }
     if let Some(val) = controls.raw_min_cached_tokens.filter(|v| !v.is_null()) {
         chat.insert(MIN_CACHED_TOKENS_FIELD.into(), val.clone());
+    }
+    if let Some(val) = controls.raw_priority.filter(|v| !v.is_null()) {
+        chat.insert(qos::PRIORITY_FIELD.into(), val.clone());
     }
 
     let plan = ResponsesPlan {
@@ -2583,5 +2606,61 @@ mod tests {
             wire_done.reasoning_tokens_override.unwrap(),
             crate::serve_log::reply_reasoning_tokens(&dom_done.body)
         );
+    }
+
+    #[test]
+    fn responses_fast_path_validates_and_preserves_priority() {
+        use serde_json::json;
+
+        let serving = crate::serve::tests::replay_serving(false, &[], false);
+        let stamp = RequestStamp::from_headers("X-Ember-Request-Stamp: 1.99\r\n");
+
+        for (raw_prio, expected) in [
+            (json!("interactive"), RequestPriority::Interactive),
+            (json!("HIGH"), RequestPriority::Interactive),
+            (json!("background"), RequestPriority::Background),
+            (json!("flex"), RequestPriority::Background),
+            (json!("normal"), RequestPriority::Normal),
+            (json!(""), RequestPriority::Normal),
+            (serde_json::Value::Null, RequestPriority::Normal),
+        ] {
+            let body = json!({
+                "model": "dsv41",
+                "input": "hello",
+                "priority": raw_prio,
+            });
+            let (fast_chat, _) = try_responses_parse_and_build_chat(&body, &stamp)
+                .expect("valid priority should stay on fast path");
+            assert_eq!(
+                priority_from_req(&fast_chat),
+                expected,
+                "fast-path chat body must preserve priority={raw_prio}"
+            );
+            let (chat, _, _) = responses_input_with(&serving, &serving.tokenizer, &body, &stamp)
+                .expect("valid priority should admit");
+            assert_eq!(
+                priority_from_req(&chat),
+                expected,
+                "responses_input_with must preserve priority={raw_prio}"
+            );
+        }
+
+        // Invalid priority values must bail out of fast path and fail with 400.
+        for bad in [json!("ultra"), json!(42), json!(true), json!({})] {
+            let body = json!({
+                "model": "dsv41",
+                "input": "hello",
+                "priority": bad,
+            });
+            assert!(
+                try_responses_parse_and_build_chat(&body, &stamp).is_none(),
+                "invalid priority {bad} must fail closed out of fast path"
+            );
+            let err = responses_input_with(&serving, &serving.tokenizer, &body, &stamp)
+                .err()
+                .expect("invalid priority must return 400");
+            assert_eq!(err.status, 400);
+            assert!(err.message.contains("priority"), "{}", err.message);
+        }
     }
 }

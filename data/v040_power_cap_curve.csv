@@ -1,0 +1,5 @@
+power_cap_w_per_card,window_label,window_utc,duration_min,context_cap_tokens,decode_tok_s,prefill_tok_s,requests_total,requests_per_s,active_min,active_max,queue_max,device_ms_per_step,stall_ms_per_step,stalls_gt_250ms,fleet_gpu_power_avg_w,fleet_gpu_power_max_w,max_gpu_temp_c
+325,steady_230k,16:12:55-19:40:42,207.7,230000,4216,10023,54515,4.37,171,234,31,86.2,12.6,74,1279,1352,63
+375,steady_230k,20:11:16-20:45:16,34.0,230000,4695,10579,10555,5.17,127,226,19,72.5,12.0,2,1456,1543,70
+450,steady_300k_to_230k,10:26:00-16:12:53,346.9,230000,4448,12886,106066,5.10,99,239,58,71.5,12.6,107,1637,1840,68
+525,steady_230k,19:40:44-20:11:14,30.5,230000,5142,11585,9958,5.45,162,226,30,75.1,11.7,5,1779,2075,75

@@ -667,6 +667,9 @@ impl Serving {
         fallback_page: &mut u32,
     ) -> bool {
         if self.kv_pool.is_none() {
+            if self.s.session.is_some() {
+                return false;
+            }
             for _ in 0..missing {
                 lane.pages.push(*fallback_page as i32);
                 *fallback_page = fallback_page.saturating_add(1);
@@ -739,7 +742,7 @@ impl Serving {
         // issuing peer BAR1 reads on `p2p_stream` so any prior async page clears
         // or decode KV writes on `self.stream` are globally visible first.
         if self.s.session.is_some() {
-            self.s.cuda.stream_sync(self.stream)?;
+            self.sync_serving_stream()?;
         }
         let world_size = epoch.dual_mode.policy().world_size.max(1);
 
@@ -1239,7 +1242,11 @@ impl Serving {
         }
         let _ = dm;
         if self.s.session.is_some() {
-            self.s.cuda.stream_sync(stream)?;
+            if stream == self.stream {
+                self.sync_serving_stream()?;
+            } else {
+                self.s.cuda.stream_sync(stream)?;
+            }
         }
         Ok(())
     }

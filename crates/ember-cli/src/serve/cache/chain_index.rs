@@ -642,15 +642,19 @@ impl CachedRing {
         self.digest_epoch = self.digest_epoch.wrapping_add(1);
         self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
         if was_synced {
-            index_state.on_rekey_slot(self, index, old_slot, new_slot);
+            if old_slot != new_slot && index_state.parent_count(old_slot) != 0 {
+                index_state.synced_ring_id = 0;
+            } else {
+                index_state.on_rekey_slot(self, index, old_slot, new_slot);
+            }
         }
         true
     }
 
     /// Rekey every resident entry at `old_slot` to `new_slot` and rewrite every
     /// child's `link.parent == Some(old_slot)` to `Some(new_slot)`, keeping
-    /// `index_state` incrementally synchronized whenever `old_slot` is unique
-    /// (`link.parent` is not indexed by [`ResidentChainIndex`]).
+    /// `index_state` (including its `reply_slots` and `parent_counts` topology)
+    /// incrementally synchronized whenever `old_slot` is unique or absent.
     pub(crate) fn rekey_slot_and_children_in_place(
         &mut self,
         old_slot: i64,
@@ -660,6 +664,7 @@ impl CachedRing {
         let was_synced = index_state.is_ring_synced(self) && !index_state.has_duplicate_slots;
         let mut rekeyed_idx: Option<usize> = None;
         let mut rekey_count = 0usize;
+        let mut rewritten_children: u32 = 0;
         let (front, back) = self.deque.as_mut_slices();
         let front_len = front.len();
         for (i, entry) in front.iter_mut().enumerate() {
@@ -671,6 +676,7 @@ impl CachedRing {
             if let Some(link) = entry.link.as_mut() {
                 if link.parent == Some(old_slot) {
                     link.parent = Some(new_slot);
+                    rewritten_children = rewritten_children.saturating_add(1);
                 }
             }
         }
@@ -683,6 +689,7 @@ impl CachedRing {
             if let Some(link) = entry.link.as_mut() {
                 if link.parent == Some(old_slot) {
                     link.parent = Some(new_slot);
+                    rewritten_children = rewritten_children.saturating_add(1);
                 }
             }
         }
@@ -693,10 +700,18 @@ impl CachedRing {
         if was_synced {
             if rekey_count == 1 {
                 if let Some(idx) = rekeyed_idx {
-                    index_state.on_rekey_slot(self, idx, old_slot, new_slot);
+                    index_state.on_rekey_slot_with_children(
+                        self,
+                        idx,
+                        old_slot,
+                        new_slot,
+                        rewritten_children,
+                    );
+                } else {
+                    index_state.synced_ring_id = 0;
                 }
             } else if rekey_count == 0 {
-                index_state.sync_epoch_only(self);
+                index_state.on_rekey_children_only(self, old_slot, new_slot, rewritten_children);
             } else {
                 index_state.synced_ring_id = 0;
             }
@@ -803,11 +818,18 @@ pub(crate) struct ResidentChainIndex {
     present_blocks: [u64; BLOCK_WORDS],
     overflow_blocks: Vec<usize>,
     unindexed_slots: Vec<i64>,
+    /// Superset of resident slots with `link.reply == true` (may retain a slot
+    /// whose `link.reply` was cleared in-place during a reply-to-reply
+    /// continuation until the next `rebuild()`; readers check `entry.is_reply()`).
+    reply_slots: Vec<i64>,
+    /// Exact count of resident entries whose `link.parent == Some(slot)`.
+    parent_counts: SlotMap<u32>,
     dense_pos: Vec<i64>,
     sparse_pos: SlotMap<i64>,
     poisoned_count: usize,
     non_chain_count: usize,
     min_nonzero_span: usize,
+    max_span: usize,
     uniform_model_identity: bool,
     cached_domain: Option<[u8; 32]>,
 }
@@ -856,6 +878,31 @@ impl ResidentChainIndex {
         self.is_ring_synced(ring) && self.poisoned_count == 0
     }
 
+    /// Superset of resident slots stamped as reply checkpoints (`link.reply`).
+    #[inline]
+    pub(crate) fn reply_slots(&self) -> &[i64] {
+        &self.reply_slots
+    }
+
+    /// Exact number of resident entries whose `link.parent == Some(slot)`.
+    #[inline]
+    pub(crate) fn parent_count(&self, slot: i64) -> u32 {
+        self.parent_counts.get(&slot).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn rename_reply_slot(&mut self, old_slot: i64, new_slot: i64) -> bool {
+        if old_slot == new_slot {
+            return true;
+        }
+        if !self.reply_slots.contains(&old_slot) {
+            return false;
+        }
+        self.reply_slots.retain(|&s| s != old_slot && s != new_slot);
+        self.reply_slots.push(new_slot);
+        true
+    }
+
     /// Number of resident entries with `!entry.in_chain()` (always `0` on a
     /// pooled `--session-cache` boot), allowing O(1) skip of the legacy
     /// non-chain predecessor scan in `store_prefix_checkpoint`.
@@ -891,9 +938,133 @@ impl ResidentChainIndex {
         self.is_ring_synced(ring)
     }
 
+    /// Whether this index is synced to `ring` at `page_tokens`' exact block width.
+    #[inline]
+    pub(crate) fn is_synced_to_ring_for_page(&self, ring: &CachedRing, page_tokens: usize) -> bool {
+        self.is_synced(ring, page_tokens.max(1))
+    }
+
     #[inline]
     pub(crate) fn has_duplicate_slots(&self) -> bool {
         self.has_duplicate_slots
+    }
+
+    /// Maximum `entry.key.span()` across all entries in `ring` (indexed and
+    /// unindexed) when `self` is synced to `ring`, or `None` when unsynced.
+    #[inline]
+    pub(crate) fn max_span_if_synced(&self, ring: &CachedRing) -> Option<usize> {
+        self.is_ring_synced(ring).then_some(self.max_span)
+    }
+
+    /// Uniform `domain_digest()` shared by every entry in `ring` when `self`
+    /// is synced to `(ring, page_tokens)` without duplicate slots, or `None`
+    /// when unsynced, duplicate-slotted, empty, or multi-domain.
+    #[inline]
+    pub(crate) fn cached_domain_if_synced(
+        &self,
+        ring: &CachedRing,
+        page_tokens: usize,
+    ) -> Option<[u8; 32]> {
+        let page = page_tokens.max(1);
+        if !self.is_synced(ring, page) || self.has_duplicate_slots {
+            return None;
+        }
+        self.cached_domain
+    }
+
+    /// Whether any indexed entry in `ring` has strictly more than `blocks`
+    /// whole `BlockChain` blocks (`entry_blocks > blocks`), returning `None`
+    /// when `self` is unsynced to `(ring, page_tokens)` or has duplicate slots.
+    #[inline]
+    pub(crate) fn has_indexed_blocks_gt(
+        &self,
+        ring: &CachedRing,
+        page_tokens: usize,
+        blocks: usize,
+    ) -> Option<bool> {
+        let page = page_tokens.max(1);
+        if !self.is_synced(ring, page) || self.has_duplicate_slots {
+            return None;
+        }
+        if !self.overflow_blocks.is_empty()
+            && self.overflow_blocks.last().copied().unwrap_or(0) > blocks
+        {
+            return Some(true);
+        }
+        if blocks >= BITSET_MAX_BLOCKS {
+            return Some(false);
+        }
+        let start_word = blocks >> 6;
+        let start_bit = blocks & 63;
+        let first_mask = u64::MAX << start_bit;
+        if (self.present_blocks[start_word] & first_mask) != 0 {
+            return Some(true);
+        }
+        for &w in &self.present_blocks[start_word + 1..] {
+            if w != 0 {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// O(1)-accelerated prefix residency check over `ring` for a `span`-token
+    /// prefix with `full_blocks = span / page_tokens`.
+    ///
+    /// Callers' `matches_entry` predicate MUST reject entries with
+    /// `entry.key.span() < span`. Returns:
+    /// - `Some(true)` on an O(1) exact-block endpoint hit (or `unindexed_slots`
+    ///   hit),
+    /// - `Some(false)` when `ring` is empty, `span > max_span`, or the synced
+    ///   uniform-domain index proves no entry at `blocks >= full_blocks`
+    ///   matches,
+    /// - `None` when a strictly longer indexed entry exists or the index is
+    ///   unsynced / multi-domain / duplicate-slotted (caller falls back to a
+    ///   linear scan).
+    #[inline]
+    pub(crate) fn try_has_resident_prefix(
+        &self,
+        ring: &CachedRing,
+        page_tokens: usize,
+        span: usize,
+        local_domain: Option<[u8; 32]>,
+        expected_block_hash: Option<&[u8; 16]>,
+        mut matches_entry: impl FnMut(&CachedPrefix) -> bool,
+    ) -> Option<bool> {
+        if ring.is_empty() {
+            return Some(false);
+        }
+        if let Some(max_span) = self.max_span_if_synced(ring) {
+            if span > max_span {
+                return Some(false);
+            }
+        }
+        let page = page_tokens.max(1);
+        let full_blocks = span / page;
+        if full_blocks == 0 {
+            return None;
+        }
+        let expected = expected_block_hash?;
+        let mut found = false;
+        let probed = self.for_each_endpoint_match(ring, page, expected, |idx| {
+            if !found && matches_entry(&ring[idx]) {
+                found = true;
+            }
+        });
+        if !probed {
+            return None;
+        }
+        if found {
+            return Some(true);
+        }
+        if let Some(domain) = local_domain {
+            if self.cached_domain_if_synced(ring, page) == Some(domain)
+                && self.has_indexed_blocks_gt(ring, page, full_blocks) == Some(false)
+            {
+                return Some(false);
+            }
+        }
+        None
     }
 
     /// O(bucket_size) endpoint-digest probe over `ring` when `self` is synced
@@ -1117,6 +1288,10 @@ impl ResidentChainIndex {
                         .get_mut(&key64)
                         .is_some_and(|bucket| bucket.replace_slot(old_slot, new_slot))
                     {
+                        if ring[idx].is_reply() && !self.rename_reply_slot(old_slot, new_slot) {
+                            self.synced_ring_id = 0;
+                            return;
+                        }
                         self.sync_epoch_only(ring);
                     } else {
                         self.synced_ring_id = 0;
@@ -1127,10 +1302,63 @@ impl ResidentChainIndex {
         }
         if let Some(slot_ref) = self.unindexed_slots.iter_mut().find(|s| **s == old_slot) {
             *slot_ref = new_slot;
+            if ring[idx].is_reply() && !self.rename_reply_slot(old_slot, new_slot) {
+                self.synced_ring_id = 0;
+                return;
+            }
             self.sync_epoch_only(ring);
         } else {
             self.synced_ring_id = 0;
         }
+    }
+
+    fn on_rekey_slot_with_children(
+        &mut self,
+        ring: &CachedRing,
+        idx: usize,
+        old_slot: i64,
+        new_slot: i64,
+        rewritten_children: u32,
+    ) {
+        self.on_rekey_slot(ring, idx, old_slot, new_slot);
+        if !self.is_ring_synced(ring) {
+            return;
+        }
+        if !self.transfer_parent_count(old_slot, new_slot, rewritten_children) {
+            self.synced_ring_id = 0;
+            return;
+        }
+        self.sync_epoch_only(ring);
+    }
+
+    fn on_rekey_children_only(
+        &mut self,
+        ring: &CachedRing,
+        old_slot: i64,
+        new_slot: i64,
+        rewritten_children: u32,
+    ) {
+        // Called only from the `was_synced` branch after the ring epoch advanced.
+        if !self.transfer_parent_count(old_slot, new_slot, rewritten_children) {
+            self.synced_ring_id = 0;
+            return;
+        }
+        self.sync_epoch_only(ring);
+    }
+
+    fn transfer_parent_count(&mut self, old_slot: i64, new_slot: i64, rewritten: u32) -> bool {
+        let old_count = self.parent_counts.get(&old_slot).copied().unwrap_or(0);
+        if old_count != rewritten {
+            return false;
+        }
+        if old_slot != new_slot {
+            self.parent_counts.remove(&old_slot);
+            if old_count > 0 {
+                let slot = self.parent_counts.entry(new_slot).or_insert(0);
+                *slot = slot.saturating_add(old_count);
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1157,6 +1385,9 @@ impl ResidentChainIndex {
         let span = entry.key.span();
         if span > 0 && (self.min_nonzero_span == 0 || span < self.min_nonzero_span) {
             self.min_nonzero_span = span;
+        }
+        if span > self.max_span {
+            self.max_span = span;
         }
         if let Some(chain) = entry.chain.as_deref() {
             let blocks = chain.blocks();
@@ -1191,11 +1422,14 @@ impl ResidentChainIndex {
         self.present_blocks = [0u64; BLOCK_WORDS];
         self.overflow_blocks.clear();
         self.unindexed_slots.clear();
+        self.reply_slots.clear();
+        self.parent_counts.clear();
         self.dense_pos.fill(POS_ABSENT);
         self.sparse_pos.clear();
         self.poisoned_count = 0;
         self.non_chain_count = 0;
         self.min_nonzero_span = 0;
+        self.max_span = 0;
         self.uniform_model_identity = true;
         self.cached_domain = None;
 
@@ -1232,6 +1466,13 @@ impl ResidentChainIndex {
                 }
             };
             self.index_entry(entry, page, domain);
+            if entry.is_reply() {
+                self.reply_slots.push(entry.slot);
+            }
+            if let Some(parent) = entry.parent_slot() {
+                let count = self.parent_counts.entry(parent).or_insert(0);
+                *count = count.saturating_add(1);
+            }
         }
         self.cached_domain = uniform_domain.then_some(first_domain);
     }
@@ -1325,6 +1566,17 @@ impl ResidentChainIndex {
             d
         };
         self.index_entry(entry, page, domain);
+        if entry.is_reply() {
+            self.reply_slots.push(entry.slot);
+        }
+        if let Some(parent) = entry.parent_slot() {
+            let count = self.parent_counts.entry(parent).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        if self.reply_slots.len() > ring.len() {
+            self.synced_ring_id = 0;
+            return;
+        }
         self.synced_epoch = ring.epoch();
         self.synced_structural_epoch = ring.structural_epoch();
     }
@@ -3448,5 +3700,301 @@ mod tests {
                 legacy_us / fast_us.max(1e-9)
             );
         }
+    }
+
+    #[test]
+    fn try_has_resident_prefix_matches_linear_oracle_across_edge_cases() {
+        let page = 16usize;
+        let boot = test_boot(0x61, page as u32);
+        let domain = meta_only(&boot).domain_digest();
+        let pool = ember_core::PagePool::new(4_096);
+        let mut ring = CachedRing::new();
+        let mut idx = ResidentChainIndex::new();
+
+        // 1. Empty ring short-circuits immediately.
+        assert_eq!(
+            idx.try_has_resident_prefix(&ring, page, 16, Some(domain), None, |_| true),
+            Some(false)
+        );
+
+        let sys_a = make_prompt(1, 32, 0, 0); // 2 blocks
+        let sys_b = make_prompt(2, 16, 0, 0); // 1 block
+        let long_a = make_prompt(1, 32, 7, 16); // 3 blocks (starts with sys_a)
+        let miss_same_len = make_prompt(9, 48, 0, 0); // 3 blocks, absent
+        let longer_miss = make_prompt(1, 32, 7, 32); // 4 blocks (> max_span)
+
+        ring.push_front(make_entry_with_pool(
+            &boot,
+            Some(&pool),
+            sys_a.clone(),
+            10,
+            1,
+            1,
+            StateArm::Speculative,
+            true,
+            true,
+        ));
+        // Unsynced ring returns None so caller falls back safely.
+        let chain_a = BlockChain::new(page, domain, &sys_a);
+        assert_eq!(
+            idx.try_has_resident_prefix(
+                &ring,
+                page,
+                sys_a.len(),
+                Some(domain),
+                Some(&chain_a.hashes()[1]),
+                |e| e.key.span() >= sys_a.len() && e.key.prefix.tokens.starts_with(&sys_a),
+            ),
+            None
+        );
+
+        idx.ensure_synced(&ring, page);
+        assert_eq!(idx.max_span_if_synced(&ring), Some(32));
+        assert_eq!(idx.cached_domain_if_synced(&ring, page), Some(domain));
+        assert_eq!(idx.has_indexed_blocks_gt(&ring, page, 1), Some(true));
+        assert_eq!(idx.has_indexed_blocks_gt(&ring, page, 2), Some(false));
+
+        // 2. Push a 3-block entry via incremental `on_push_front` and verify
+        //    `max_span` + `present_blocks` update without rebuild.
+        let pre_struct = ring.structural_epoch();
+        ring.push_front(make_entry_with_pool(
+            &boot,
+            Some(&pool),
+            long_a.clone(),
+            11,
+            2,
+            2,
+            StateArm::Speculative,
+            true,
+            true,
+        ));
+        idx.on_push_front(&ring, page, pre_struct);
+        assert!(idx.is_synced_to_ring_for_page(&ring, page));
+        assert_eq!(idx.max_span_if_synced(&ring), Some(48));
+        assert_eq!(idx.has_indexed_blocks_gt(&ring, page, 2), Some(true));
+        assert_eq!(idx.has_indexed_blocks_gt(&ring, page, 3), Some(false));
+
+        // 3. Exact-block hit resolves in O(1) (`Some(true)`) even when strictly
+        //    longer indexed entries exist (`has_indexed_blocks_gt == Some(true)`).
+        let check = |ring: &CachedRing,
+                     idx: &ResidentChainIndex,
+                     tokens: &[u32],
+                     span: usize,
+                     dom: Option<[u8; 32]>,
+                     hash: Option<&[u8; 16]>|
+         -> (Option<bool>, bool) {
+            let head = &tokens[..span];
+            let pred = |e: &CachedPrefix| {
+                !e.poisoned
+                    && e.lease.is_some()
+                    && e.key.span() >= span
+                    && e.key.prefix.tokens.starts_with(head)
+            };
+            let fast = idx.try_has_resident_prefix(ring, page, span, dom, hash, pred);
+            let oracle = ring.iter().any(pred);
+            if let Some(v) = fast {
+                assert_eq!(v, oracle, "fast path diverged from linear oracle");
+            }
+            (fast, oracle)
+        };
+
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &sys_a,
+                32,
+                Some(domain),
+                Some(&chain_a.hashes()[1])
+            ),
+            (Some(true), true)
+        );
+
+        // 4. `span > max_span` resolves in O(1) (`Some(false)`) even with `hash = None`.
+        assert_eq!(
+            check(&ring, &idx, &longer_miss, 64, Some(domain), None),
+            (Some(false), false)
+        );
+
+        // 5. Uniform-domain miss at `blocks == max_blocks` resolves in O(1) (`Some(false)`).
+        let chain_miss = BlockChain::new(page, domain, &miss_same_len);
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &miss_same_len,
+                48,
+                Some(domain),
+                Some(&chain_miss.hashes()[2])
+            ),
+            (Some(false), false)
+        );
+
+        // 6. Probing a 1-block prefix of `sys_a` (2-block entry exists, no 1-block
+        //    endpoint entry) must return `None` so fallback finds the longer entry.
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &sys_a,
+                16,
+                Some(domain),
+                Some(&chain_a.hashes()[0])
+            ),
+            (None, true)
+        );
+
+        // 7. Chainless (unindexed) entry still hits via `unindexed_slots` in `Some(true)`.
+        ring.push_front(make_entry_with_pool(
+            &boot,
+            Some(&pool),
+            sys_b.clone(),
+            12,
+            3,
+            3,
+            StateArm::Speculative,
+            false,
+            true,
+        ));
+        idx.ensure_synced(&ring, page);
+        let chain_b = BlockChain::new(page, domain, &sys_b);
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &sys_b,
+                16,
+                Some(domain),
+                Some(&chain_b.hashes()[0])
+            ),
+            (Some(true), true)
+        );
+
+        // 8. Multi-domain ring (`cached_domain == None`): same-domain hit still
+        //    returns `Some(true)`, while miss at `blocks == max_blocks` must NOT
+        //    short-circuit past a different-domain entry with identical tokens!
+        let other_boot = test_boot(0x77, page as u32);
+        ring.push_front(make_entry_with_pool(
+            &other_boot,
+            Some(&pool),
+            miss_same_len.clone(),
+            13,
+            4,
+            4,
+            StateArm::Speculative,
+            true,
+            true,
+        ));
+        idx.ensure_synced(&ring, page);
+        assert_eq!(idx.cached_domain_if_synced(&ring, page), None);
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &sys_a,
+                32,
+                Some(domain),
+                Some(&chain_a.hashes()[1])
+            ),
+            (Some(true), true)
+        );
+        assert_eq!(
+            check(
+                &ring,
+                &idx,
+                &miss_same_len,
+                48,
+                Some(domain),
+                Some(&chain_miss.hashes()[2])
+            ),
+            (None, true)
+        );
+
+        // 9. `has_indexed_blocks_gt` bitset word boundaries (63, 64, 1023, 1024)
+        //    and `overflow_blocks` (> 1024).
+        let mut boundary_idx = ResidentChainIndex::new();
+        let mut boundary_ring = CachedRing::new();
+        boundary_ring.push_front(make_entry_with_pool(
+            &boot,
+            Some(&pool),
+            sys_b.clone(),
+            20,
+            10,
+            10,
+            StateArm::Speculative,
+            true,
+            true,
+        ));
+        boundary_idx.ensure_synced(&boundary_ring, page);
+        for &b in &[64usize, 1024, 1025] {
+            boundary_idx.present_blocks = [0u64; BLOCK_WORDS];
+            boundary_idx.overflow_blocks.clear();
+            boundary_idx.mark_block_present(b);
+            assert_eq!(
+                boundary_idx.has_indexed_blocks_gt(&boundary_ring, page, b - 1),
+                Some(true),
+                "blocks={b} must satisfy > {}",
+                b - 1
+            );
+            assert_eq!(
+                boundary_idx.has_indexed_blocks_gt(&boundary_ring, page, b),
+                Some(false),
+                "blocks={b} must not satisfy > {b}"
+            );
+        }
+
+        // 10. C512 `--snapshot-overflow` scale (3,328 resident entries):
+        //     exact-boundary hit and longer-turn miss resolve in O(1).
+        let mut big_ring = CachedRing::new();
+        let mut target_tokens = Vec::new();
+        for slot in 1..=3_328i64 {
+            let toks = make_prompt(100, 16, slot as u32, 16); // 32 tokens = 2 blocks
+            if slot == 2_500 {
+                target_tokens = toks.clone();
+            }
+            big_ring.push_front(make_entry_with_pool(
+                &boot,
+                Some(&pool),
+                toks,
+                slot,
+                slot as u64,
+                slot as u64,
+                StateArm::Speculative,
+                true,
+                true,
+            ));
+        }
+        let mut big_idx = ResidentChainIndex::new();
+        big_idx.ensure_synced(&big_ring, page);
+        let target_chain = BlockChain::new(page, domain, &target_tokens);
+        assert_eq!(
+            check(
+                &big_ring,
+                &big_idx,
+                &target_tokens,
+                32,
+                Some(domain),
+                Some(&target_chain.hashes()[1])
+            ),
+            (Some(true), true)
+        );
+        let absent_32 = make_prompt(999, 16, 99_999, 16);
+        let absent_chain = BlockChain::new(page, domain, &absent_32);
+        assert_eq!(
+            check(
+                &big_ring,
+                &big_idx,
+                &absent_32,
+                32,
+                Some(domain),
+                Some(&absent_chain.hashes()[1])
+            ),
+            (Some(false), false)
+        );
+        let longer_48 = make_prompt(100, 16, 2_500, 32);
+        assert_eq!(
+            check(&big_ring, &big_idx, &longer_48, 48, Some(domain), None),
+            (Some(false), false)
+        );
     }
 }

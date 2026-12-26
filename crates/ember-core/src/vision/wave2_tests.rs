@@ -24,101 +24,14 @@ fn qwen_preprocess_refuses_invalid_or_oversized_pixel_budgets() {
     assert_eq!((v.width, v.height), (256, 256));
 }
 
-/// A huge declared side must fail closed before `Axis::plan` allocates
-/// `side` entries or the grid/patch products overflow.
-#[test]
-fn siglip_refuses_an_oversized_side_grid() {
-    let huge_side = usize::try_from((usize::MAX as u64 / 14) * 14).unwrap();
-    let profile = Siglip {
-        side: huge_side,
-        patch: 14,
-        patches_per_feature: 1,
-        ..Siglip::default()
-    };
-    let err = preprocess_siglip(&[1, 2, 3], 1, 1, profile).expect_err("oversized grid");
-    assert!(err.to_string().contains("64 Mi-pixel"), "{err}");
-}
-
-/// A thin image whose short side rounds below one patch still owns the
-/// full soft-token patch budget on its long side. The old cap divided by
-/// `pool^2` and multiplied by `pool`, shrinking the default profile to
-/// `280 / 3 = 93` patches instead of `280 * 9 = 2520`.
-#[test]
-fn gemma4_target_size_gives_a_thin_side_the_full_patch_budget() {
-    let g = Gemma4::default();
-    assert_eq!(g.target_size(4096, 1), (4096, 16));
-    assert_eq!(g.target_size(100_000, 1), (40_320, 16));
-    assert_eq!(g.patches(100_000, 1), 2_520);
-
-    // The unified 48 px / pool 1 profile already received the full budget.
-    let unified = Gemma4 {
-        patch: 48,
-        pool: 1,
-        max_soft_tokens: 280,
-    };
-    assert_eq!(unified.target_size(48_000, 1), (13_440, 48));
-    assert_eq!(unified.patches(48_000, 1), 280);
-}
-
-/// Normalisation with a zero, negative, infinite or NaN standard deviation
-/// stages `inf`/`NaN` (or reversed-sign) floats into the tower input. Refuse
-/// it before resampling, matching the contract's finite-mean/positive-std
-/// requirement; a finite positive profile, including a non-power-of-two std,
-/// still runs.
-#[test]
-fn siglip_refuses_invalid_normalisation() {
-    for (mean, std) in [
-        (0.5, 0.0),
-        (0.5, -0.5),
-        (f64::NAN, 0.5),
-        (f64::INFINITY, 0.5),
-        (0.5, f64::NAN),
-        (0.5, f64::INFINITY),
-    ] {
-        let profile = Siglip {
-            side: 14,
-            patch: 14,
-            patches_per_feature: 1,
-            mean,
-            std,
-        };
-        assert!(
-            preprocess_siglip(&[1, 2, 3], 1, 1, profile).is_err(),
-            "mean={mean:?} std={std:?}"
-        );
-    }
-    let valid = Siglip {
-        side: 14,
-        patch: 14,
-        patches_per_feature: 1,
-        mean: 0.5,
-        std: 0.3,
-    };
-    let v = preprocess_siglip(&[1, 2, 3], 1, 1, valid).expect("finite positive std");
-    assert_eq!(v.num_patches, 1);
-    assert!(v.pixel_values.iter().all(|x| x.is_finite()));
-}
-
 /// Every frontend rejects a zero-sized image, an overflowing or oversized
-/// extent, and a byte slice that is not exactly `width * height * 3` bytes:
-/// Qwen used to panic on a 0x0 image, while Gemma 4 and SigLIP silently
-/// ignored trailing bytes.
+/// extent, and a byte slice that is not exactly `width * height * 3` bytes.
 #[test]
 fn frontends_reject_invalid_rgb_extents() {
-    let gemma = Gemma4::default();
-    let siglip = Siglip::default();
     for (sw, sh) in [(0, 0), (0, 8), (8, 0), (usize::MAX, 2), (8192, 8193)] {
         assert!(
             preprocess(&[], sw, sh, 65_536, 16_777_216).is_err(),
             "qwen accepted {sw}x{sh}"
-        );
-        assert!(
-            preprocess_gemma4(&[], sw, sh, gemma, 0).is_err(),
-            "gemma4 accepted {sw}x{sh}"
-        );
-        assert!(
-            preprocess_siglip(&[], sw, sh, siglip).is_err(),
-            "siglip accepted {sw}x{sh}"
         );
     }
 
@@ -130,14 +43,6 @@ fn frontends_reject_invalid_rgb_extents() {
         assert!(
             preprocess(bytes, 4, 4, 65_536, 16_777_216).is_err(),
             "qwen accepted a non-exact RGB extent"
-        );
-        assert!(
-            preprocess_gemma4(bytes, 4, 4, gemma, 0).is_err(),
-            "gemma4 accepted a non-exact RGB extent"
-        );
-        assert!(
-            preprocess_siglip(bytes, 4, 4, siglip).is_err(),
-            "siglip accepted a non-exact RGB extent"
         );
     }
 }

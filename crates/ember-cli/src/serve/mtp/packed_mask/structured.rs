@@ -27,6 +27,134 @@ const DSML_OUTER_OPEN: [&str; 4] = [
 
 const DSML_TOKEN: &str = "｜DSML｜";
 
+/// Inline capacity for [`InlineForcedTokens`]. Covers 100% of DeepSeek V4.1
+/// SA-extended verifiers (`sa_ext_d = 10`, `width <= 16`) without heap
+/// allocation, spilling transparently to a `Vec<u32>` only for wider graphs
+/// (`> 16` forced tokens).
+pub(crate) const INLINE_FORCED_TOKENS: usize = 16;
+
+/// Small-buffer-optimized token sequence for [`ForcedDraftExtension`]: avoids
+/// per-lane heap `Vec<u32>` alloc/free churn across `MaskWorkerPool` threads on
+/// structured Wide waves.
+#[derive(Clone)]
+pub(crate) enum InlineForcedTokens {
+    Inline {
+        buf: [u32; INLINE_FORCED_TOKENS],
+        len: u8,
+    },
+    Heap(Vec<u32>),
+}
+
+impl Default for InlineForcedTokens {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            buf: [0; INLINE_FORCED_TOKENS],
+            len: 0,
+        }
+    }
+}
+
+impl InlineForcedTokens {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, token: u32) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n < INLINE_FORCED_TOKENS {
+                    buf[n] = token;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_FORCED_TOKENS * 2);
+                    v.extend_from_slice(&buf[..n]);
+                    v.push(token);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(token),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+}
+
+impl std::ops::Deref for InlineForcedTokens {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for InlineForcedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl PartialEq for InlineForcedTokens {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineForcedTokens {}
+
+/// Deterministic grammar-forced speculative draft extension computed from
+/// `llguidance`'s Earley forced-byte lookahead beyond Phase-1 `prop_drafts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForcedDraftExtension {
+    /// Grammar-verified canonical BPE tokens to stage into
+    /// `sa_extension_drafts` immediately after Phase-1 `prop_drafts`.
+    pub(crate) tokens: InlineForcedTokens,
+    /// Number of deterministic forced bytes discovered by `llguidance` at the
+    /// extension boundary (0 when no forced prefix exists).
+    pub(crate) forced_bytes_len: usize,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ForcedDraftExtension {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.tokens.len()
+    }
+}
+
 /// Immutable tokenizer-derived bitmaps shared across all ranks booted with the
 /// same `Arc<Tokenizer>` (built once per process in ~5 ms).
 pub(super) struct StructuredVocab {
@@ -631,14 +759,42 @@ impl StructuredMaskState {
         out: &mut [u32],
         words: usize,
     ) -> Result<DraftMaskRows> {
+        let (rows, _ext) = self.prepare_draft_masks_with_forced_ext_inplace(
+            tokenizer, svocab, stop_ids, drafts, 0, out, words,
+        )?;
+        Ok(rows)
+    }
+
+    /// Single-pass Wide DP-EP in-place midpoint fill + deterministic
+    /// grammar-forced speculative extension (`0..=max_ext` tokens beyond
+    /// `drafts`).
+    ///
+    /// Writes exact `llguidance` target mask rows for `0..=(drafts.len() +
+    /// ext.len())` into `out` while pushing both `drafts` and `ext.tokens` onto
+    /// `self.spec_tokens` so the next round's `catch_up` reuses accepted forced
+    /// tokens in place with zero re-parsing or `deep_clone()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_draft_masks_with_forced_ext_inplace(
+        &mut self,
+        tokenizer: &Tokenizer,
+        svocab: &StructuredVocab,
+        stop_ids: &[u32],
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
         self.flush_speculative()?;
-        let limit = drafts.len() + 1;
+        let base_limit = drafts.len() + 1;
         if self.in_reasoning
             && self
                 .reasoning
                 .drafts_stay_stops_only(tokenizer, stop_ids, drafts)
         {
-            return Ok(DraftMaskRows::StopsOnly(limit));
+            return Ok((
+                DraftMaskRows::StopsOnly(base_limit),
+                ForcedDraftExtension::default(),
+            ));
         }
         if !self.in_reasoning {
             self.ensure_pos0_cached()?;
@@ -671,8 +827,8 @@ impl StructuredMaskState {
                 || stop_ids.contains(&draft)
                 || self.req.eos_ids().contains(&draft)
             {
-                out[next_start..limit * words].fill(u32::MAX);
-                return Ok(DraftMaskRows::Written);
+                out[next_start..base_limit * words].fill(u32::MAX);
+                return Ok((DraftMaskRows::Written, ForcedDraftExtension::default()));
             }
             let dst = &mut out[next_start..next_start + words];
             if probe_in_reasoning {
@@ -706,7 +862,47 @@ impl StructuredMaskState {
                 }
             }
         }
-        Ok(DraftMaskRows::Written)
+
+        let mut ext = ForcedDraftExtension::default();
+        if max_ext > 0 && !prev_complete && !probe_in_reasoning && probe_ws_rem == 0 {
+            let max_fit = (out.len() / words).saturating_sub(base_limit).min(max_ext);
+            if max_fit > 0 {
+                let initial_row = &out[drafts.len() * words..(drafts.len() + 1) * words];
+                let (candidates, _raw_forced_bytes) = self.req.forced_draft_tokens_with_mask(
+                    tokenizer,
+                    max_fit,
+                    stop_ids,
+                    Some(initial_row),
+                )?;
+                for (j, &tok) in candidates.iter().enumerate() {
+                    let k = drafts.len() + j;
+                    let prev_row = &out[k * words..(k + 1) * words];
+                    if prev_complete
+                        || !bit_is_set(prev_row, tok)
+                        || stop_ids.contains(&tok)
+                        || self.req.eos_ids().contains(&tok)
+                    {
+                        break;
+                    }
+                    self.req.consume(tok).with_context(|| {
+                        format!("speculative forced-draft consume({tok}) failed")
+                    })?;
+                    self.spec_tokens.push(tok);
+                    ext.tokens.push(tok);
+                    ext.forced_bytes_len += tokenizer.token_bytes_slice(tok).map_or(0, <[u8]>::len);
+                    let next_start = (k + 1) * words;
+                    let dst = &mut out[next_start..next_start + words];
+                    match self.req.write_mask_into(dst)? {
+                        GrammarMaskWrite::Tokens => {}
+                        GrammarMaskWrite::Complete => {
+                            self.req.write_eos_only_mask(dst);
+                            prev_complete = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((DraftMaskRows::Written, ext))
     }
 
     /// Narrow TP4 read-only midpoint fill (`&StructuredMaskState` shared across
@@ -721,13 +917,35 @@ impl StructuredMaskState {
         out: &mut [u32],
         words: usize,
     ) -> Result<DraftMaskRows> {
-        let limit = drafts.len() + 1;
+        let (rows, _ext) = self.prepare_draft_masks_with_forced_ext_shared(
+            tokenizer, svocab, stop_ids, drafts, 0, out, words,
+        )?;
+        Ok(rows)
+    }
+
+    /// Narrow TP4 read-only midpoint fill + deterministic grammar-forced
+    /// speculative extension (`0..=max_ext` tokens beyond `drafts`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_draft_masks_with_forced_ext_shared(
+        &self,
+        tokenizer: &Tokenizer,
+        svocab: &StructuredVocab,
+        stop_ids: &[u32],
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
+        let base_limit = drafts.len() + 1;
         if self.in_reasoning
             && self
                 .reasoning
                 .drafts_stay_stops_only(tokenizer, stop_ids, drafts)
         {
-            return Ok(DraftMaskRows::StopsOnly(limit));
+            return Ok((
+                DraftMaskRows::StopsOnly(base_limit),
+                ForcedDraftExtension::default(),
+            ));
         }
         let mut probe_in_reasoning = self.in_reasoning;
         let mut probe_ws_rem = self.leading_ws_remaining;
@@ -756,8 +974,8 @@ impl StructuredMaskState {
                 || stop_ids.contains(&draft)
                 || self.req.eos_ids().contains(&draft)
             {
-                out[next_start..limit * words].fill(u32::MAX);
-                return Ok(DraftMaskRows::Written);
+                out[next_start..base_limit * words].fill(u32::MAX);
+                return Ok((DraftMaskRows::Written, ForcedDraftExtension::default()));
             }
             let dst = &mut out[next_start..next_start + words];
             if probe_in_reasoning {
@@ -793,7 +1011,52 @@ impl StructuredMaskState {
                 }
             }
         }
-        Ok(DraftMaskRows::Written)
+
+        let mut ext = ForcedDraftExtension::default();
+        if max_ext > 0 && !prev_complete && !probe_in_reasoning && probe_ws_rem == 0 {
+            let max_fit = (out.len() / words).saturating_sub(base_limit).min(max_ext);
+            if max_fit > 0 {
+                let req = probe_req.get_or_insert_with(|| {
+                    let mut cloned = self.req.deep_clone();
+                    if !self.spec_tokens.is_empty() {
+                        let _ = cloned.rollback(self.spec_tokens.len());
+                    }
+                    cloned
+                });
+                let initial_row = &out[drafts.len() * words..(drafts.len() + 1) * words];
+                let (candidates, _raw_forced_bytes) = req.forced_draft_tokens_with_mask(
+                    tokenizer,
+                    max_fit,
+                    stop_ids,
+                    Some(initial_row),
+                )?;
+                for (j, &tok) in candidates.iter().enumerate() {
+                    let k = drafts.len() + j;
+                    let prev_row = &out[k * words..(k + 1) * words];
+                    if prev_complete
+                        || !bit_is_set(prev_row, tok)
+                        || stop_ids.contains(&tok)
+                        || req.eos_ids().contains(&tok)
+                    {
+                        break;
+                    }
+                    req.consume(tok)
+                        .with_context(|| format!("narrow forced-draft consume({tok}) failed"))?;
+                    ext.tokens.push(tok);
+                    ext.forced_bytes_len += tokenizer.token_bytes_slice(tok).map_or(0, <[u8]>::len);
+                    let next_start = (k + 1) * words;
+                    let dst = &mut out[next_start..next_start + words];
+                    match req.write_mask_into(dst)? {
+                        GrammarMaskWrite::Tokens => {}
+                        GrammarMaskWrite::Complete => {
+                            req.write_eos_only_mask(dst);
+                            prev_complete = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok((DraftMaskRows::Written, ext))
     }
 }
 
@@ -1253,17 +1516,38 @@ impl ToolsOrStructuredState {
         out: &mut [u32],
         words: usize,
     ) -> Result<DraftMaskRows> {
+        let (rows, _ext) = self.prepare_draft_masks_with_forced_ext_inplace(
+            vocab, tokenizer, svocab, stop_ids, drafts, 0, out, words,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_draft_masks_with_forced_ext_inplace(
+        &mut self,
+        vocab: &Vocabulary,
+        tokenizer: &Tokenizer,
+        svocab: &StructuredVocab,
+        stop_ids: &[u32],
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
         if let ChoiceStage::Json(json) = &mut self.stage {
-            return json
-                .prepare_draft_masks_inplace(tokenizer, svocab, stop_ids, drafts, out, words);
+            return json.prepare_draft_masks_with_forced_ext_inplace(
+                tokenizer, svocab, stop_ids, drafts, max_ext, out, words,
+            );
         }
         // Fast path during pure `<think>` reasoning.
         if let Some(fast) = self.classify_drafts(vocab, tokenizer, stop_ids, drafts) {
-            return Ok(fast);
+            return Ok((fast, ForcedDraftExtension::default()));
         }
         // For `Reasoning` / `Choose` / `DsmlOpener` / `Dsml` / `AfterDsmlCall`,
         // clone only the tiny non-JSON or transition probe state.
-        self.prepare_draft_masks_shared(vocab, tokenizer, svocab, stop_ids, drafts, out, words)
+        self.prepare_draft_masks_with_forced_ext_shared(
+            vocab, tokenizer, svocab, stop_ids, drafts, max_ext, out, words,
+        )
     }
 
     pub(super) fn prepare_draft_masks_shared(
@@ -1276,17 +1560,36 @@ impl ToolsOrStructuredState {
         out: &mut [u32],
         words: usize,
     ) -> Result<DraftMaskRows> {
+        let (rows, _ext) = self.prepare_draft_masks_with_forced_ext_shared(
+            vocab, tokenizer, svocab, stop_ids, drafts, 0, out, words,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_draft_masks_with_forced_ext_shared(
+        &self,
+        vocab: &Vocabulary,
+        tokenizer: &Tokenizer,
+        svocab: &StructuredVocab,
+        stop_ids: &[u32],
+        drafts: &[u32],
+        max_ext: usize,
+        out: &mut [u32],
+        words: usize,
+    ) -> Result<(DraftMaskRows, ForcedDraftExtension)> {
         if let ChoiceStage::Json(json) = &self.stage {
-            return json
-                .prepare_draft_masks_shared(tokenizer, svocab, stop_ids, drafts, out, words);
+            return json.prepare_draft_masks_with_forced_ext_shared(
+                tokenizer, svocab, stop_ids, drafts, max_ext, out, words,
+            );
         }
         if let Some(fast) = self.classify_drafts(vocab, tokenizer, stop_ids, drafts) {
-            return Ok(fast);
+            return Ok((fast, ForcedDraftExtension::default()));
         }
-        let limit = drafts.len() + 1;
+        let base_limit = drafts.len() + 1;
         self.write_prefill_mask(vocab, svocab, stop_ids, &mut out[..words]);
-        if limit <= 1 {
-            return Ok(DraftMaskRows::Written);
+        if base_limit <= 1 {
+            return Ok((DraftMaskRows::Written, ForcedDraftExtension::default()));
         }
         let mut probe = self.clone();
         let mut prev_complete = false;
@@ -1298,12 +1601,12 @@ impl ToolsOrStructuredState {
                 || stop_ids.contains(&draft)
                 || self.eos_ids.contains(&draft)
             {
-                out[next_start..limit * words].fill(u32::MAX);
-                return Ok(DraftMaskRows::Written);
+                out[next_start..base_limit * words].fill(u32::MAX);
+                return Ok((DraftMaskRows::Written, ForcedDraftExtension::default()));
             }
             if probe.advance_one(vocab, tokenizer, stop_ids, draft)? {
-                out[next_start..limit * words].fill(u32::MAX);
-                return Ok(DraftMaskRows::Written);
+                out[next_start..base_limit * words].fill(u32::MAX);
+                return Ok((DraftMaskRows::Written, ForcedDraftExtension::default()));
             }
             let dst = &mut out[next_start..next_start + words];
             if let ChoiceStage::Json(json) = &mut probe.stage {
@@ -1314,7 +1617,49 @@ impl ToolsOrStructuredState {
                 probe.write_prefill_mask(vocab, svocab, stop_ids, dst);
             }
         }
-        Ok(DraftMaskRows::Written)
+
+        let mut ext = ForcedDraftExtension::default();
+        if max_ext > 0 && !prev_complete {
+            if let ChoiceStage::Json(json) = &mut probe.stage {
+                let max_fit = (out.len() / words).saturating_sub(base_limit).min(max_ext);
+                if max_fit > 0 {
+                    let initial_row = &out[drafts.len() * words..(drafts.len() + 1) * words];
+                    let (candidates, _raw_forced_bytes) = json.req.forced_draft_tokens_with_mask(
+                        tokenizer,
+                        max_fit,
+                        stop_ids,
+                        Some(initial_row),
+                    )?;
+                    for (j, &tok) in candidates.iter().enumerate() {
+                        let k = drafts.len() + j;
+                        let prev_row = &out[k * words..(k + 1) * words];
+                        if prev_complete
+                            || !bit_is_set(prev_row, tok)
+                            || stop_ids.contains(&tok)
+                            || json.req.eos_ids().contains(&tok)
+                        {
+                            break;
+                        }
+                        json.req.consume(tok).with_context(|| {
+                            format!("tools+json forced-draft consume({tok}) failed")
+                        })?;
+                        ext.tokens.push(tok);
+                        ext.forced_bytes_len +=
+                            tokenizer.token_bytes_slice(tok).map_or(0, <[u8]>::len);
+                        let next_start = (k + 1) * words;
+                        let dst = &mut out[next_start..next_start + words];
+                        match json.req.write_mask_into(dst)? {
+                            GrammarMaskWrite::Tokens => {}
+                            GrammarMaskWrite::Complete => {
+                                json.req.write_eos_only_mask(dst);
+                                prev_complete = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((DraftMaskRows::Written, ext))
     }
 }
 
@@ -1331,6 +1676,10 @@ fn write_opener_prefix_mask(svocab: &StructuredVocab, prefix: &str, row: &mut [u
         row.fill(u32::MAX);
     }
 }
+
+#[cfg(test)]
+#[path = "forced_draft_tests.rs"]
+mod forced_draft_tests;
 
 #[cfg(test)]
 #[path = "structured_tests.rs"]

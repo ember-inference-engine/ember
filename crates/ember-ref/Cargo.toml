@@ -3,7 +3,7 @@ name = "ember-ref"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CPU reference implementations of the operations Flare's graphs execute"
+description = "CPU reference implementations of Ember graph operations"
 
 [dependencies]
 ember-core = { path = "../ember-core" }

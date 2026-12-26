@@ -110,33 +110,49 @@ const GLM_VALUE_CLOSE: &str = "</arg_value>";
 /// real close; counting that open would move the boundary into the reasoning.
 fn native_close_inside_value(text: &str, tool: usize, close_at: usize) -> bool {
     let prefix = text.get(tool..close_at).unwrap_or("");
-    let mut fences: Vec<usize> = Vec::new();
-    let mut fence_end = 0usize;
-    while let Some(offset) = prefix.get(fence_end..).and_then(|tail| tail.find("```")) {
-        let at = fence_end + offset;
-        fences.push(at);
-        fence_end = at + 3;
-        while prefix[fence_end..].starts_with('`') {
-            fence_end += 1;
+    let bytes = prefix.as_bytes();
+    let mut fence_scan_from = 0usize;
+    let mut next_fence: Option<usize> = None;
+    let mut fence_eof = false;
+    let mut in_fence = false;
+    let mut in_open_fence = |pos: usize| -> bool {
+        loop {
+            if let Some(at) = next_fence {
+                if at < pos {
+                    in_fence = !in_fence;
+                    next_fence = None;
+                } else {
+                    return in_fence;
+                }
+            }
+            if fence_eof || fence_scan_from >= pos {
+                return in_fence;
+            }
+            match memchr::memmem::find(&bytes[fence_scan_from..], b"```") {
+                Some(rel) => {
+                    let at = fence_scan_from + rel;
+                    let mut end = at + 3;
+                    while bytes.get(end) == Some(&b'`') {
+                        end += 1;
+                    }
+                    fence_scan_from = end;
+                    next_fence = Some(at);
+                }
+                None => {
+                    fence_eof = true;
+                    return in_fence;
+                }
+            }
         }
-    }
-    let quoted = |pos: usize| {
-        pos.checked_sub(1)
-            .and_then(|before| prefix.as_bytes().get(before))
-            == Some(&b'`')
-            || fences.partition_point(|fence| *fence < pos) % 2 == 1
     };
     let mut dsml = 0i32;
     let mut qwen = 0i32;
     let mut glm = 0i32;
-    let mut at = 0usize;
-    while let Some(offset) = prefix[at..].find('<') {
-        let pos = at + offset;
-        let rest = &prefix[pos..];
-        if quoted(pos) {
-            at = pos + 1;
+    for pos in memchr::memchr_iter(b'<', bytes) {
+        if (pos > 0 && bytes[pos - 1] == b'`') || in_open_fence(pos) {
             continue;
         }
+        let rest = &prefix[pos..];
         if DSML_VALUE_OPENS
             .iter()
             .any(|marker| rest.starts_with(marker))
@@ -156,7 +172,6 @@ fn native_close_inside_value(text: &str, tool: usize, close_at: usize) -> bool {
         } else if rest.starts_with(GLM_VALUE_CLOSE) {
             glm = (glm - 1).max(0);
         }
-        at = pos + 1;
     }
     dsml > 0 || qwen > 0 || glm > 0
 }
@@ -237,10 +252,12 @@ pub(crate) fn native_close_splits(
 pub(crate) const NATIVE_TOOL_MARKERS: [&str; 2] = ["<tool_call>", "<｜DSML｜"];
 
 pub(crate) fn native_tool_marker(text: &str) -> Option<usize> {
-    NATIVE_TOOL_MARKERS
-        .iter()
-        .filter_map(|marker| text.find(marker))
-        .min()
+    memchr::memchr_iter(b'<', text.as_bytes()).find(|&at| {
+        let rest = &text[at..];
+        NATIVE_TOOL_MARKERS
+            .iter()
+            .any(|marker| rest.starts_with(marker))
+    })
 }
 
 pub(super) fn uses_dsml_provenance(
@@ -267,9 +284,20 @@ pub(super) fn native_tool_marker_marked(
     added: Option<&[std::ops::Range<usize>]>,
 ) -> Option<usize> {
     match added {
-        Some(spans) => text
-            .match_indices("<｜DSML｜")
-            .find_map(|(at, _)| dsml_marker_added(at + 1, spans).then_some(at)),
+        Some(spans) => {
+            const DSML: &str = "｜DSML｜";
+            let bytes = text.as_bytes();
+            spans.iter().enumerate().find_map(|(i, r)| {
+                if r.len() != DSML.len() || r.start == 0 || r.end > bytes.len() {
+                    return None;
+                }
+                if i > 0 && spans[i - 1].end >= r.start {
+                    return None;
+                }
+                let at = r.start - 1;
+                (bytes[at] == b'<' && &bytes[r.start..r.end] == DSML.as_bytes()).then_some(at)
+            })
+        }
         None => native_tool_marker(text),
     }
 }
@@ -489,13 +517,14 @@ pub(crate) fn reply_content(resp: &serde_json::Value) -> &str {
 
 /// Count native tool-frame opening markers in an assistant content slice.
 pub(crate) fn count_frame_markers(content: &str) -> u32 {
-    if !content.as_bytes().contains(&b'<') {
-        return 0;
-    }
-    let total = NATIVE_TOOL_MARKERS
-        .iter()
-        .map(|marker| content.matches(marker).count())
-        .sum::<usize>();
+    let total = memchr::memchr_iter(b'<', content.as_bytes())
+        .filter(|&at| {
+            let rest = &content[at..];
+            NATIVE_TOOL_MARKERS
+                .iter()
+                .any(|marker| rest.starts_with(marker))
+        })
+        .count();
     u32::try_from(total).unwrap_or(u32::MAX)
 }
 
@@ -2083,4 +2112,156 @@ pub(crate) fn stream_native_sse_into<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod native_scan_tests {
+    use super::*;
+
+    fn legacy_native_close_inside_value(text: &str, tool: usize, close_at: usize) -> bool {
+        let prefix = text.get(tool..close_at).unwrap_or("");
+        let mut fences: Vec<usize> = Vec::new();
+        let mut fence_end = 0usize;
+        while let Some(offset) = prefix.get(fence_end..).and_then(|tail| tail.find("```")) {
+            let at = fence_end + offset;
+            fences.push(at);
+            fence_end = at + 3;
+            while prefix[fence_end..].starts_with('`') {
+                fence_end += 1;
+            }
+        }
+        let quoted = |pos: usize| {
+            pos.checked_sub(1)
+                .and_then(|before| prefix.as_bytes().get(before))
+                == Some(&b'`')
+                || fences.partition_point(|fence| *fence < pos) % 2 == 1
+        };
+        let mut dsml = 0i32;
+        let mut qwen = 0i32;
+        let mut glm = 0i32;
+        let mut at = 0usize;
+        while let Some(offset) = prefix[at..].find('<') {
+            let pos = at + offset;
+            let rest = &prefix[pos..];
+            if quoted(pos) {
+                at = pos + 1;
+                continue;
+            }
+            if DSML_VALUE_OPENS
+                .iter()
+                .any(|marker| rest.starts_with(marker))
+            {
+                dsml += 1;
+            } else if DSML_VALUE_CLOSES
+                .iter()
+                .any(|marker| rest.starts_with(marker))
+            {
+                dsml = (dsml - 1).max(0);
+            } else if rest.starts_with(QWEN_VALUE_OPEN) {
+                qwen += 1;
+            } else if rest.starts_with(QWEN_VALUE_CLOSE) {
+                qwen = (qwen - 1).max(0);
+            } else if rest.starts_with(GLM_VALUE_OPEN) {
+                glm += 1;
+            } else if rest.starts_with(GLM_VALUE_CLOSE) {
+                glm = (glm - 1).max(0);
+            }
+            at = pos + 1;
+        }
+        dsml > 0 || qwen > 0 || glm > 0
+    }
+
+    #[test]
+    fn native_close_inside_value_zero_alloc_and_matches_legacy_oracle() {
+        let cases = [
+            "plain text without markers or fences",
+            "```rust\n<｜DSML｜parameter name=\"x\">\n```",
+            "`````python\n<parameter=a>\n`````\n<parameter=b>",
+            "`<｜DSML｜parameter name=\"x\">` ok",
+            "<｜DSML｜parameter name=\"a\">val</｜DSML｜parameter>after",
+            "<｜DSML｜parameter name=\"a\">```<｜DSML｜/parameter>```still open",
+            "<arg_value>foo```</arg_value>```bar</arg_value>done",
+            "思考中 ```\n<arg_value>\n``` `<parameter=x>` <arg_value>open",
+            "```a```b```<｜DSML｜parameter name=\"k\">```<｜DSML｜parameter>",
+        ];
+        for (i, text) in cases.iter().enumerate() {
+            for close_at in 0..=text.len() {
+                if !text.is_char_boundary(close_at) {
+                    continue;
+                }
+                let got = native_close_inside_value(text, 0, close_at);
+                let want = legacy_native_close_inside_value(text, 0, close_at);
+                assert_eq!(got, want, "case {i} close_at={close_at} text={text:?}");
+            }
+        }
+        let rich =
+            "```rust\n<｜DSML｜parameter name=\"a\">\n```\n<｜DSML｜parameter name=\"b\">val";
+        let (allocs, inside) = crate::serve::tests::count_allocations(|| {
+            native_close_inside_value(rich, 0, rich.len())
+        });
+        assert!(inside);
+        assert_eq!(
+            allocs.allocations, 0,
+            "native_close_inside_value must not heap-allocate (allocated {} bytes)",
+            allocs.bytes
+        );
+    }
+
+    #[test]
+    fn simd_native_tool_marker_marked_and_frame_counter_match_legacy() {
+        let text = "思考中 <｜DSML｜fake> < <tool_call> <｜DSML｜real> <tool_call>";
+        let want_marker = NATIVE_TOOL_MARKERS
+            .iter()
+            .filter_map(|m| text.find(m))
+            .min();
+        assert_eq!(native_tool_marker(text), want_marker);
+        assert_eq!(native_tool_marker("no opener here < x"), None);
+
+        let want_count = NATIVE_TOOL_MARKERS
+            .iter()
+            .map(|m| text.matches(m).count())
+            .sum::<usize>() as u32;
+        assert_eq!(count_frame_markers(text), want_count);
+        assert_eq!(count_frame_markers("plain text"), 0);
+        assert_eq!(count_frame_markers("a < b < c"), 0);
+
+        // Provenance-checked `native_tool_marker_marked`:
+        let first_dsml = text.find("<｜DSML｜").unwrap();
+        let second_dsml = text.rfind("<｜DSML｜").unwrap();
+        let dsml_len = "｜DSML｜".len();
+        let span_sets: Vec<Vec<std::ops::Range<usize>>> = vec![
+            vec![],
+            // Preceding added token abuts `<` (i.e. `<` itself was added -> rejected)
+            vec![
+                first_dsml..first_dsml + 1,
+                first_dsml + 1..first_dsml + 1 + dsml_len,
+            ],
+            // First DSML rejected by adjacent added token, second DSML accepted
+            vec![
+                first_dsml..first_dsml + 1,
+                first_dsml + 1..first_dsml + 1 + dsml_len,
+                second_dsml + 1..second_dsml + 1 + dsml_len,
+            ],
+            // Span pointing at non-DSML bytes before a valid DSML span and out-of-bounds span after
+            vec![
+                0..dsml_len,
+                second_dsml + 1..second_dsml + 1 + dsml_len,
+                text.len()..text.len() + dsml_len,
+            ],
+            // Out-of-bounds span alone
+            vec![text.len()..text.len() + dsml_len],
+            // Duplicate start where first entry has wrong length
+            vec![
+                second_dsml + 1..second_dsml + 2,
+                second_dsml + 1..second_dsml + 1 + dsml_len,
+            ],
+        ];
+        for (i, spans) in span_sets.iter().enumerate() {
+            let legacy = text
+                .match_indices("<｜DSML｜")
+                .find_map(|(at, _)| dsml_marker_added(at + 1, spans).then_some(at));
+            let fast = native_tool_marker_marked(text, Some(spans));
+            assert_eq!(fast, legacy, "span set {i} mismatch: spans={spans:?}");
+        }
+    }
 }
