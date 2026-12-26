@@ -25,6 +25,12 @@ All measurements below were taken on `4× NVIDIA RTX PRO 6000 Workstation` (`PCI
 - **Aider Polyglot & 11.5-hour live soak (`240` agents):** `900/900` single-batch Aider (`51.7% pass@1` / `89.6% pass@2`); 11.5 h continuous 240-agent soak (`198,584` requests, `26.79B` prompt tokens at `98.1%` cached, `4,223` decode + `12,057` prefill simultaneously, `52.79M` VMM migrations, `223,614` shadow swaps, `0` faults).
 - **Exactness & Self-Export:** `58/58` (`0` flips) first-token logits parity (`median 3e-6 / max 1.2e-4`), **`57/58` (`98.3%`)** GSM8K, `35/36` agentic, `32/32` wide tools+JSON, `2/2` vision, **`8/8` (`100%`)** `32k–256k` NIAH; **`1h23m32s`** warm-cache open SM120a self-export (`16m47s` warm P5).
 
+### Ember Mission Control (`v0.4.1` Live 240-Agent Soak)
+
+![Ember v0.4.1 Mission Control — live 240-agent DeepSeek-V4.1-Flash soak](./docs/assets/ember_v041_mission_control.png)
+
+*Zero-dependency live telemetry dashboard (`tools/observability/ember_live.py`), designed as a tribute to the late Gérald Genta (1931–2011) and his timeless ultra-thin octagonal engineering aesthetic. Captured during a live 240-agent `v0.4.1` soak: `7,149 tok/s` decode (`31.9 tok/s/lane` across `224` active lanes), `97.2%` prefix cache hit, `63.0 / 179.8M` live Two-Tier KV tokens (`VRAM 94.0%` + `Host-NUMA VMM 17.9%`), `17.7%` live Shadow EPLB remote deflection, `0 / 0` errors/rejects across `14,274` requests (`63 °C` max; 1h rolling charts span 46 min at `325 W/card` + 14 min after raising the cap to `375 W/card`, `+250 / +6000 MHz` NVML VF offsets).*
+
 ## Quickstart
 
 ```bash

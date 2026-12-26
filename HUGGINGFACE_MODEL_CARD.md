@@ -47,6 +47,10 @@ Measured on `4× RTX PRO 6000 Workstation` (`PCIe Gen4 ×16` direct CPU root por
 
 ![Ember v0.4.1 Dual-Catalog Pareto Curve](https://raw.githubusercontent.com/ember-inference-engine/ember/v0.4.1/docs/assets/ember_v041_pareto_hero.svg)
 
+![Ember v0.4.1 Mission Control — live 240-agent DeepSeek-V4.1-Flash soak](https://raw.githubusercontent.com/ember-inference-engine/ember/v0.4.1/docs/assets/ember_v041_mission_control.png)
+
+*Live `v0.4.1` 240-agent soak in Ember Mission Control (`tools/observability/ember_live.py`, tribute to the late Gérald Genta): `7,149 tok/s` decode (`31.9 tok/s/lane`, `224` active lanes), `97.2%` cached, `63.0 / 179.8M` Two-Tier KV tokens (`VRAM 94.0%` + `Host-NUMA VMM 17.9%`), `17.7%` live Shadow EPLB deflection, `0 / 0` errors/rejects across `14,274` requests (`63 °C` max; 1h charts span 46 min at `325 W/card` + 14 min at `375 W/card`, `+250 / +6000 MHz` NVML VF offsets).*
+
 ## Quickstart & Self-Export
 ```bash
 ember serve ./model.safetensors \

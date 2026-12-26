@@ -20,6 +20,11 @@
    - Exposes per-rank GPU power draw, board power cap, SM/memory clocks, temperature, utilization, VRAM, and live NVML VF offsets (`+250 / +6000 MHz`) directly from `/metrics` with zero `nvidia-smi` subprocess polling.
 4. **Redesigned Ember Mission Control (`tools/observability/ember_live.py`):**
    - Single-file zero-dependency live dashboard redesigned as a tribute to the late **Gérald Genta (1931–2011)** and his timeless ultra-thin octagonal engineering aesthetic: obsidian canvas, brushed-titanium `1px` octagonal-chamfered monobloc KPI deck, *Petite Tapisserie* chart wells with hover crosshair readouts, multi-hour `1m`–`24h` window selector, an inline SVG analog telemetry chronometer tracking live decode velocity + split-seconds peak, GPU power envelope, prefix-cache warmth, and coaxial two-tier KV fill (VRAM jade + Host-NUMA chalcedony), and raw `--target` URL/IP hiding by default (`--display-target` for safe labels, `--show-target` opt-in).
+
+   ![Ember v0.4.1 Mission Control — live 240-agent DeepSeek-V4.1-Flash soak](https://raw.githubusercontent.com/ember-inference-engine/ember/v0.4.1/docs/assets/ember_v041_mission_control.png)
+
+   *Live 240-agent `v0.4.1` soak in Ember Mission Control: `7,149 tok/s` decode (`31.9 tok/s/lane`, `224` active lanes), `97.2%` cached, `63.0 / 179.8M` Two-Tier KV tokens (`VRAM 94.0%` + `Host-NUMA VMM 17.9%`), `17.7%` live Shadow EPLB deflection, `0 / 0` errors/rejects across `14,274` requests (`63 °C` max; 1h rolling charts span 46 min at `325 W/card` + 14 min at `375 W/card`, `+250 / +6000 MHz` NVML VF offsets).*
+
 5. **DeepSeek-Focused Cleanup:**
    - Removed legacy non-DeepSeek chat renderers, retired image preprocessors (`-2,268` net lines), and the legacy `--prefix-cache` CLI switch (the paged block-chain session cache is always on for non-deterministic boots), cleaned CLI `--help` / `README` branding, and bumped workspace crate versions cleanly to `0.4.1`.
 
